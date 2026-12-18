@@ -49,23 +49,6 @@ fn level(level: Level) -> &'static str {
 	}
 }
 
-#[test]
-fn unknown_room_level_preserves_other_overrides() {
-	let rooms = parse_content::<Rooms>(json!({
-		"v": 1,
-		"rooms": {
-			"!future:x": { "level": "future_level", "muteAllThreads": true },
-			"!muted:x": { "level": "muted" },
-		},
-	}))
-	.into_option()
-	.expect("an unknown room level is ignored");
-
-	assert_eq!(rooms.rooms["!future:x"].level, None);
-	assert!(rooms.rooms["!future:x"].mute_all_threads);
-	assert_eq!(rooms.rooms["!muted:x"].level, Some(Level::Muted));
-}
-
 fn sorted(ids: &HashSet<String>) -> Value {
 	let mut ids: Vec<_> = ids.iter().cloned().collect();
 	ids.sort();

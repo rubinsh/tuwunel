@@ -51,9 +51,7 @@ The guard reads four global account-data keys of the pushing user:
 key falls back to its own defaults when it is absent, over its size budget, of
 a `v` other than 1, or has any invalid field. The parser matches the app's
 field by field: numbers are JavaScript numbers (`120.0` is `120`), `null` is
-valid only where the spec shows it, and IDs are checked by their sigil. An
-unknown room level inherits the effective default for that room. Its other
-settings and the other rooms’ overrides still apply.
+valid only where the spec shows it, and IDs are checked by their sigil.
 
 The size budget is 65,536 bytes of `content`, counted as the UTF-8 length of
 `JSON.stringify(content)`, which is how the app measures a value before it

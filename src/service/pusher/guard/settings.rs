@@ -2,9 +2,10 @@
 //!
 //! Four keys, each parsed on its own. A key that is missing, over its size
 //! budget, of an unknown version, or with any invalid field yields that key's
-//! defaults and leaves the other keys in force; the one exception is an
-//! unusable timezone, which only turns quiet hours off. The shapes and limits
-//! are frozen by the notification guard spec (§5.7) and pinned by fixtures
+//! defaults and leaves the other keys in force. An unusable timezone only
+//! turns quiet hours off. An unknown room level inherits the default without
+//! affecting other room settings. The notification guard spec (§5.7) defines
+//! the shapes and limits, which are pinned by fixtures
 //! shared with the clients that write them, whose parser this one matches:
 //! numbers are JavaScript numbers (`120.0` is `120`), and `null` is valid only
 //! where the spec shows it.
@@ -57,6 +58,8 @@ const MAX_SAFE_FLOAT: f64 = 9_007_199_254_740_991.0;
 pub(super) enum Level {
 	All,
 	Humans,
+	#[serde(rename = "humans_mentions")]
+	HumansMentions,
 	Mentions,
 	Muted,
 }
@@ -310,7 +313,8 @@ fn present_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64
 }
 
 fn present_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Level>, D::Error> {
-	Level::deserialize(deserializer).map(Some)
+	let level = String::deserialize(deserializer)?;
+	Ok(Level::deserialize(Value::String(level)).ok())
 }
 
 fn burst_window<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {

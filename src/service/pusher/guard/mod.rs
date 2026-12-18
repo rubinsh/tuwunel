@@ -226,6 +226,9 @@ async fn guard_verdict<E: Event>(
 	match level {
 		| Level::Humans if is_bot_sender(settings, sender, &content) =>
 			return Verdict::Drop(Reason::BotFiltered),
+		| Level::HumansMentions
+			if is_bot_sender(settings, sender, &content) && !is_mentioned(user_id, &content) =>
+			return Verdict::Drop(Reason::BotFiltered),
 		| Level::Mentions if !is_mentioned(user_id, &content) =>
 			return Verdict::Drop(Reason::NotMentioned),
 		| _ => {},

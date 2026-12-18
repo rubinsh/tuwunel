@@ -165,6 +165,51 @@
       }
     },
     {
+      "name": "defaults: humans_mentions at both levels",
+      "key": "com.chat-harness.notify.defaults",
+      "content": {
+        "v": 1,
+        "accountLevel": "humans_mentions",
+        "botRoomLevel": "humans_mentions",
+        "burstWindowSec": 0
+      },
+      "expected": {
+        "v": 1,
+        "updatedAt": 0,
+        "accountLevel": "humans_mentions",
+        "botRoomLevel": "humans_mentions",
+        "burstWindowSec": 0,
+        "activeDeviceSuppression": false
+      }
+    },
+    {
+      "name": "rooms: humans_mentions preserves neighboring overrides",
+      "key": "com.chat-harness.notify.rooms",
+      "content": {
+        "v": 1,
+        "rooms": {
+          "!abc:shai.matrix": {
+            "level": "humans_mentions"
+          },
+          "!def:shai.matrix": {
+            "level": "muted"
+          }
+        }
+      },
+      "expected": {
+        "v": 1,
+        "updatedAt": 0,
+        "rooms": {
+          "!abc:shai.matrix": {
+            "level": "humans_mentions"
+          },
+          "!def:shai.matrix": {
+            "level": "muted"
+          }
+        }
+      }
+    },
+    {
       "name": "rooms: valid",
       "key": "com.chat-harness.notify.rooms",
       "content": {

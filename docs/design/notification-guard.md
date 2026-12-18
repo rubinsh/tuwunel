@@ -29,7 +29,7 @@ The first rule that matches drops the push.
 | `room_muted` | the room's effective level is `muted` |
 | `room_snoozed` | the room's `snoozeUntil` is in the future |
 | `thread_muted` | the event's thread root is muted, or all the room's threads are |
-| `bot_filtered` | the level is `humans` and the sender is on the bot list or marks itself `sender_kind: "bot"` |
+| `bot_filtered` | the sender is on the bot list or marks itself `sender_kind: "bot"`, and the level is `humans` or is `humans_mentions` without a mention of the user |
 | `not_mentioned` | the level is `mentions` and `m.mentions.user_ids` lacks the user (body fallback only without `m.mentions`) |
 | `paused` | `pauseUntil` is in the future; break-through does not apply |
 | `quiet_hours` | a window covers now in the schedule's timezone, and neither room nor sender breaks through |
@@ -51,7 +51,9 @@ The guard reads four global account-data keys of the pushing user:
 key falls back to its own defaults when it is absent, over its size budget, of
 a `v` other than 1, or has any invalid field. The parser matches the app's
 field by field: numbers are JavaScript numbers (`120.0` is `120`), `null` is
-valid only where the spec shows it, and IDs are checked by their sigil.
+valid only where the spec shows it, and IDs are checked by their sigil. An
+unknown room level inherits the effective default for that room. Its other
+settings and the other rooms’ overrides still apply.
 
 The size budget is 65,536 bytes of `content`, counted as the UTF-8 length of
 `JSON.stringify(content)`, which is how the app measures a value before it
@@ -70,7 +72,8 @@ exists without `burstWindowSec`, the window is 120 s.
 
 `GET /_matrix/client/versions` lists `com.chat-harness.notify_guard: true` in
 `unstable_features`. Clients show guard settings and send activity only when
-it is there, so the app and the server can ship in either order.
+it is there. Clients offer writing `humans_mentions` only when
+`com.chat-harness.notify_guard.humans_mentions: true` is also advertised.
 
 ## Device activity
 

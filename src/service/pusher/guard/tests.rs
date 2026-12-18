@@ -43,9 +43,27 @@ fn level(level: Level) -> &'static str {
 	match level {
 		| Level::All => "all",
 		| Level::Humans => "humans",
+		| Level::HumansMentions => "humans_mentions",
 		| Level::Mentions => "mentions",
 		| Level::Muted => "muted",
 	}
+}
+
+#[test]
+fn unknown_room_level_preserves_other_overrides() {
+	let rooms = parse_content::<Rooms>(json!({
+		"v": 1,
+		"rooms": {
+			"!future:x": { "level": "future_level", "muteAllThreads": true },
+			"!muted:x": { "level": "muted" },
+		},
+	}))
+	.into_option()
+	.expect("an unknown room level is ignored");
+
+	assert_eq!(rooms.rooms["!future:x"].level, None);
+	assert!(rooms.rooms["!future:x"].mute_all_threads);
+	assert_eq!(rooms.rooms["!muted:x"].level, Some(Level::Muted));
 }
 
 fn sorted(ids: &HashSet<String>) -> Value {

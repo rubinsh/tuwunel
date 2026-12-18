@@ -57,6 +57,8 @@ const MAX_SAFE_FLOAT: f64 = 9_007_199_254_740_991.0;
 pub(super) enum Level {
 	All,
 	Humans,
+	#[serde(rename = "humans_mentions")]
+	HumansMentions,
 	Mentions,
 	Muted,
 }

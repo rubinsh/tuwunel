@@ -178,9 +178,12 @@ async fn advertised(fx: &Fixture<'_>) -> Result {
 		.json::<Value>()
 		.await?;
 
-	let flag = &versions["unstable_features"]["com.chat-harness.notify_guard"];
-	if flag != &json!(true) {
-		return Err!("/versions does not advertise the guard: {flag}");
+	for feature in
+		["com.chat-harness.notify_guard", "com.chat-harness.notify_guard.humans_mentions"]
+	{
+		if versions["unstable_features"][feature] != json!(true) {
+			return Err!("/versions does not advertise {feature}");
+		}
 	}
 
 	Ok(())
@@ -286,6 +289,22 @@ async fn room_levels(fx: &Fixture<'_>) -> Result {
 	fx.expect(&mut gw, "$lvl-marked:x", OTHER_HUMAN, marked, false)
 		.await?;
 	fx.expect(&mut gw, "$lvl-human:x", HUMAN, json!({ "body": "hi" }), true)
+		.await?;
+
+	fx.room_settings(json!({ "level": "humans_mentions" }))
+		.await?;
+	fx.expect(&mut gw, "$lvl-hm-human:x", HUMAN, json!({ "body": "hi" }), true)
+		.await?;
+	fx.expect(&mut gw, "$lvl-hm-bot:x", fx.bot.as_str(), json!({ "body": "hi" }), false)
+		.await?;
+	fx.expect(&mut gw, "$lvl-hm-mention:x", fx.bot.as_str(), mention.clone(), true)
+		.await?;
+	let marked_mention = json!({
+		"body": "hi",
+		"com.chat-harness.sender_kind": "bot",
+		"m.mentions": { "user_ids": [fx.user] },
+	});
+	fx.expect(&mut gw, "$lvl-hm-marked:x", OTHER_HUMAN, marked_mention, true)
 		.await?;
 
 	fx.room_settings(json!({ "level": "muted" }))

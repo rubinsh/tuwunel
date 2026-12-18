@@ -43,6 +43,7 @@ fn level(level: Level) -> &'static str {
 	match level {
 		| Level::All => "all",
 		| Level::Humans => "humans",
+		| Level::HumansMentions => "humans_mentions",
 		| Level::Mentions => "mentions",
 		| Level::Muted => "muted",
 	}

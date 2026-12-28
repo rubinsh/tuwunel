@@ -22,7 +22,9 @@ use tuwunel_database::{
 	Ignore, IgnoreAll, Interfix, SEP, deserialize_from_slice, serialize_to_vec,
 };
 
-use super::{ExtractRelatesTo, registration_key, should_remove_for_append};
+use super::{
+	ExtractRelatesTo, notification::is_thread_key, registration_key, should_remove_for_append,
+};
 
 const ROOM: &str = "!room:example.com";
 const USER: &str = "@user:example.com";
@@ -54,6 +56,12 @@ fn thread_key(root: &EventId) -> Vec<u8> {
 }
 fn interfix_prefix() -> Vec<u8> {
 	serialize_to_vec((user(), room(), Interfix)).expect("serialize prefix")
+}
+
+#[test]
+fn thread_key_is_told_from_main_key() {
+	assert!(!is_thread_key(&main_key()));
+	assert!(is_thread_key(&thread_key(root_a())));
 }
 
 /// Main `(user, room)` and thread `(user, room, root)` rows share a CF.

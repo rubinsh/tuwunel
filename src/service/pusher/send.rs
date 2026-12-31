@@ -111,7 +111,7 @@ pub async fn send_badge_notice(&self, user_id: &UserId, pusher: &Pusher) -> Resu
 		return Ok(());
 	}
 
-	let unread = UInt::new(self.global_notification_count(user_id).await).unwrap_or(UInt::MAX);
+	let unread = self.badge_count(user_id, http).await;
 
 	if self.sent_badge(user_id, &pusher.ids.pushkey) == Some(unread) {
 		return Ok(());
@@ -170,9 +170,7 @@ async fn send_http_event_notice<Pdu: Event>(
 
 	let unread = badge_count_disabled(http)
 		.is_false()
-		.then_async(async || {
-			UInt::new(self.global_notification_count(user_id).await).unwrap_or(UInt::MAX)
-		});
+		.then_async(|| self.badge_count(user_id, http));
 
 	let unread = if !event_id_only {
 		if *event.kind() == TimelineEventType::RoomEncrypted
@@ -278,6 +276,25 @@ async fn send_http_notice(
 	}
 
 	Ok(())
+}
+
+/// The unread total this pusher shows: every joined room's main timeline and
+/// threads, or main timelines alone when its data asks for that.
+#[implement(super::Service)]
+async fn badge_count(&self, user_id: &UserId, http: &HttpPusherData) -> UInt {
+	let unread = match badge_main_only(http) {
+		| true => self.global_main_notification_count(user_id).await,
+		| false => self.global_notification_count(user_id).await,
+	};
+
+	UInt::new(unread).unwrap_or(UInt::MAX)
+}
+
+fn badge_main_only(http: &HttpPusherData) -> bool {
+	http.data
+		.get("com.chat-harness.badge_main_only")
+		.and_then(Value::as_bool)
+		== Some(true)
 }
 
 fn badge_count_disabled(http: &HttpPusherData) -> bool {

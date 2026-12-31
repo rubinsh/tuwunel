@@ -17,7 +17,8 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_database::{
-	Deserialized, Ignore, IgnoreAll, Interfix, KeyBuf, deserialize_from_slice as deserialize_key,
+	Deserialized, Ignore, IgnoreAll, Interfix, KeyBuf, SEP,
+	deserialize_from_slice as deserialize_key,
 };
 
 use super::{Notified, append::notify_and_highlight};
@@ -449,6 +450,22 @@ pub async fn room_notification_count(&self, user_id: &UserId, room_id: &RoomId) 
 #[implement(super::Service)]
 #[tracing::instrument(level = "trace", skip(self), ret)]
 pub async fn global_notification_count(&self, user_id: &UserId) -> u64 {
+	self.joined_notification_count(user_id, false)
+		.await
+}
+
+/// Return the user's account-wide unread count without thread replies.
+///
+/// Joined main rows contribute to a saturating total.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip(self), ret)]
+pub async fn global_main_notification_count(&self, user_id: &UserId) -> u64 {
+	self.joined_notification_count(user_id, true)
+		.await
+}
+
+#[implement(super::Service)]
+async fn joined_notification_count(&self, user_id: &UserId, main_only: bool) -> u64 {
 	self.db
 		.userroomid_notificationcount
 		.stream_prefix_raw(&(user_id, Interfix))
@@ -456,7 +473,7 @@ pub async fn global_notification_count(&self, user_id: &UserId) -> u64 {
 		.ready_filter_map(|(key, count)| {
 			let count = u64_from_u8(count);
 
-			(count > 0).then(|| (KeyBuf::from(key), count))
+			(count > 0 && !(main_only && is_thread_key(key))).then(|| (KeyBuf::from(key), count))
 		})
 		.broad_filter_map(async |(key, count)| {
 			let (_, room_id, _): (Ignore, &RoomId, IgnoreAll) =
@@ -470,6 +487,15 @@ pub async fn global_notification_count(&self, user_id: &UserId) -> u64 {
 		})
 		.ready_fold(0_u64, u64::saturating_add)
 		.await
+}
+
+/// Whether a count row is `(user, room, root)` rather than `(user, room)`.
+/// `SEP` is never a UTF-8 byte, so it only occurs between key parts.
+pub(super) fn is_thread_key(key: &[u8]) -> bool {
+	key.iter()
+		.filter(|&&byte| byte == SEP)
+		.nth(1)
+		.is_some()
 }
 
 #[implement(super::Service)]

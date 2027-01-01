@@ -74,8 +74,7 @@ pub(crate) async fn get_missing_events_route(
 
 	let fetches = FuturesOrdered::new();
 
-	let events =
-		unfold((seen, pending, fetches), async |(mut seen, mut pending, mut fetches)| {
+	let events = unfold((seen, pending, fetches), async |(mut seen, mut pending, mut fetches)| {
 			let event = next_missing_event(
 				&body,
 				&fetch,
@@ -261,6 +260,7 @@ mod tests {
 			sender_device: None,
 			appservice_info: None,
 			json_body: None,
+			raw_filter: None,
 			rate_limit_ip: Err("No client address in this fixture."),
 		}
 	}

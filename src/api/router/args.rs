@@ -65,6 +65,10 @@ pub struct Args<T, const ADMIN: bool = false, const BOXED: bool = true> {
 	/// Parsed canonical JSON, absent for raw or noncanonical request bodies.
 	pub json_body: Option<CanonicalJsonValue>,
 
+	/// The raw `filter` query parameter, for the fields ruma's filter types
+	/// drop, such as MSC3874 `not_rel_types`. None when absent.
+	pub raw_filter: Option<String>,
+
 	/// Client address for password throttling, resolved independently of legacy IP hints.
 	pub rate_limit_ip: Result<IpAddr, &'static str>,
 }
@@ -327,6 +331,7 @@ where
 		sender_device: auth.sender_device,
 		appservice_info: auth.appservice_info,
 		json_body,
+		raw_filter: request.query.filter,
 		rate_limit_ip,
 	})
 }
@@ -504,6 +509,7 @@ mod tests {
 			user_id: None,
 			device_id: None,
 			msc3202_device_id: None,
+			filter: None,
 		};
 
 		Request {

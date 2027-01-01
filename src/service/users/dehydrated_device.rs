@@ -1,13 +1,15 @@
 use ruma::{
 	DeviceId, OwnedDeviceId, UserId,
 	api::client::dehydrated_device::{
-		DehydratedDeviceData, put_dehydrated_device::unstable::Request,
+		DehydratedDeviceData, put_dehydrated_device::msc3814::Request,
 	},
 	serde::Raw,
 };
 use serde::{Deserialize, Serialize};
-use tuwunel_core::{Err, Result, implement, trace};
+use tuwunel_core::{Err, Result, err, implement, trace};
 use tuwunel_database::{Deserialized, Json};
+
+use super::NewDevice;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DehydratedDevice {
@@ -45,20 +47,22 @@ pub async fn set_dehydrated_device(&self, user_id: &UserId, request: Request) ->
 		return Err!("A hydrated device already exists with that ID.");
 	}
 
+	// Checked before removing the existing device, so a refused replacement
+	// leaves it in place.
+	self.check_device_id(user_id, Some(&request.device_id))
+		.await?;
+
 	if let Ok(existing_id) = existing_id {
 		self.remove_device(user_id, &existing_id).await;
 	}
 
-	let device_id = self
-		.create_device(
-			user_id,
-			Some(&request.device_id),
-			(None, None),
-			None,
-			request.initial_device_display_name.as_deref(),
-			None,
-		)
-		.await?;
+	let new_device = NewDevice {
+		device_id: Some(&request.device_id),
+		initial_device_display_name: request.initial_device_display_name.as_deref(),
+		..Default::default()
+	};
+
+	let device_id = self.create_device(user_id, new_device).await?;
 
 	trace!(device_data = ?request.device_data);
 	self.db.userid_dehydrateddevice.raw_put(
@@ -71,7 +75,7 @@ pub async fn set_dehydrated_device(&self, user_id: &UserId, request: Request) ->
 
 	trace!(device_keys = ?request.device_keys);
 	self.add_device_keys(user_id, &device_id, &request.device_keys)
-		.await;
+		.await?;
 
 	trace!(one_time_keys = ?request.one_time_keys);
 	self.add_one_time_keys(
@@ -148,7 +152,10 @@ pub async fn get_dehydrated_device_id(&self, user_id: &UserId) -> Result<OwnedDe
 		.map(|device| device.device_id)
 }
 
-/// Get the dehydrated device private data
+/// Get the dehydrated device private data.
+///
+/// A stored record that does not decode is a database error, so a request
+/// that reads it never fails as though its own body were malformed.
 #[implement(super::Service)]
 #[tracing::instrument(
 	level = "debug",
@@ -161,6 +168,9 @@ pub async fn get_dehydrated_device(&self, user_id: &UserId) -> Result<Dehydrated
 		.userid_dehydrateddevice
 		.get(user_id)
 		.await
-		.deserialized::<String>()
-		.and_then(|raw| serde_json::from_str(&raw).map_err(Into::into))
+		.deserialized()
+		.and_then(|raw: String| {
+			serde_json::from_str(&raw)
+				.map_err(|error| err!(Database("Unreadable dehydrated device: {error}")))
+		})
 }

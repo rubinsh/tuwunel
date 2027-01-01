@@ -1,3 +1,12 @@
+//! Encodes room state snapshots as compact parent-linked deltas.
+//!
+//! Each state entry combines a short state key with a short event ID in a
+//! fixed-width record. Reconstructed parent chains are cached to make repeated
+//! state resolution inexpensive while bounding persistent diff depth.
+
+#[cfg(test)]
+mod tests;
+
 use std::{
 	collections::{BTreeSet, HashMap},
 	fmt::{Debug, Write},
@@ -11,14 +20,22 @@ use ruma::{EventId, RoomId};
 use tuwunel_core::{
 	Result,
 	arrayvec::ArrayVec,
-	at, checked, err, expected, implement, utils,
+	at, checked, err, expected, implement,
+	result::NotFound,
+	utils,
 	utils::{bytes, math::usize_from_f64, stream::IterStream},
 };
 use tuwunel_database::{Map, Txn};
 
 use crate::rooms::short::{ShortEventId, ShortId, ShortStateHash, ShortStateKey};
 
+/// Persists, reconstructs, and caches compressed room state snapshots.
+///
+/// New snapshots are stored as bounded delta chains and flattened when their
+/// depth or relative size becomes inefficient. Cached chain entries include
+/// both each frame's delta and its fully materialized state.
 pub struct Service {
+	/// Reconstructed state chains keyed by their requested short state hash.
 	pub stateinfo_cache: Mutex<StateInfoLruCache>,
 	db: Data,
 	services: Arc<crate::services::OnceServices>,
@@ -35,31 +52,80 @@ struct Data {
 /// `added` the full state.
 #[derive(Clone)]
 pub(crate) struct StateDiff {
+	/// Parent snapshot against which this delta is applied, if any.
 	pub(crate) parent: Option<ShortStateHash>,
+
+	/// Compressed entries added to the parent snapshot.
 	pub(crate) added: Arc<CompressedState>,
+
+	/// Compressed entries removed from the parent snapshot.
 	pub(crate) removed: Arc<CompressedState>,
 }
 
+/// Describes one materialized frame in a compressed state chain.
+///
+/// Frames are ordered from the root snapshot toward the requested snapshot.
+/// Each frame retains its local delta alongside the resulting full state.
 #[derive(Clone, Default)]
 pub struct ShortStateInfo {
+	/// Short hash identifying this state frame.
 	pub shortstatehash: ShortStateHash,
+
+	/// Fully materialized state after applying this frame.
 	pub full_state: Arc<CompressedState>,
+
+	/// Entries added by this frame relative to its parent.
 	pub added: Arc<CompressedState>,
+
+	/// Entries removed by this frame relative to its parent.
 	pub removed: Arc<CompressedState>,
 }
 
+/// Reports a saved snapshot and its change from the room's previous state.
+///
+/// An unchanged snapshot reuses its short hash and returns empty added and
+/// removed sets.
 #[derive(Clone, Default)]
 pub struct HashSetCompressStateEvent {
+	/// Short hash identifying the saved snapshot.
 	pub shortstatehash: ShortStateHash,
+
+	/// Entries present only in the saved snapshot.
 	pub added: Arc<CompressedState>,
+
+	/// Entries present only in the previous snapshot.
 	pub removed: Arc<CompressedState>,
+}
+
+/// A snapshot's change from its parent, to store as a delta.
+///
+/// The sibling estimate guides which layer the delta joins; it is not stored
+/// in the row.
+pub struct Delta {
+	/// Compressed entries the snapshot adds to its parent.
+	pub added: Arc<CompressedState>,
+
+	/// Compressed entries the snapshot removes from its parent.
+	pub removed: Arc<CompressedState>,
+
+	/// How many entries a sibling snapshot's delta is expected to differ by;
+	/// against it, the delta's size decides whether it layers on its parent.
+	pub diff_to_sibling: usize,
 }
 
 type StateInfoLruCache = LruCache<ShortStateHash, ShortStateInfoVec>;
 type ShortStateInfoVec = Vec<ShortStateInfo>;
-type ParentStatesVec = Vec<ShortStateInfo>;
 
+/// Ordered set of compressed state-key and event-ID pairs.
+///
+/// Ordering makes hashing, differences, and persistent serialization
+/// deterministic for the same logical state.
 pub type CompressedState = BTreeSet<CompressedStateEvent>;
+
+/// Fixed-width encoding of one short state key and short event ID.
+///
+/// The first eight big-endian bytes hold the state key and the remaining eight
+/// hold the event ID.
 pub type CompressedStateEvent = [u8; 2 * size_of::<ShortId>()];
 
 #[async_trait]
@@ -67,7 +133,8 @@ impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
 		let config = &args.server.config;
 		let cache_capacity =
-			f64::from(config.stateinfo_cache_capacity) * config.cache_capacity_modifier;
+			f64::from(config.cache.stateinfo_capacity) * config.cache.capacity_modifier;
+
 		Ok(Arc::new(Self {
 			stateinfo_cache: LruCache::new(usize_from_f64(cache_capacity)?).into(),
 			db: Data {
@@ -117,8 +184,11 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
-/// Returns a stack with info on shortstatehash, full state, added diff and
-/// removed diff for the selected shortstatehash and each parent layer.
+/// Loads and materializes the parent chain for a short state hash.
+///
+/// The returned frames are ordered root-first and include each frame's full
+/// state plus its added and removed entries. A previously reconstructed chain
+/// is returned from the LRU cache.
 #[implement(Service)]
 #[tracing::instrument(name = "load", level = "debug", skip(self))]
 pub async fn load_shortstatehash_info(
@@ -143,8 +213,9 @@ pub async fn load_shortstatehash_info(
 	Ok(stack)
 }
 
-/// Returns a stack with info on shortstatehash, full state, added diff and
-/// removed diff for the selected shortstatehash and each parent layer.
+/// Caches a reconstructed state chain under its requested short hash.
+///
+/// Lock poisoning is reported without modifying the cache.
 #[implement(Service)]
 #[tracing::instrument(
 		name = "cache",
@@ -183,7 +254,8 @@ async fn new_shortstatehash_info(
 		}]);
 	};
 
-	let mut stack = Box::pin(self.load_shortstatehash_info(parent)).await?;
+	let mut stack = Box::pin(self.load_shortstatehash_info(parent)).await?; // recursion cycle
+
 	let top = stack.last().expect("at least one frame");
 
 	let mut full_state = (*top.full_state).clone();
@@ -204,11 +276,19 @@ async fn new_shortstatehash_info(
 	Ok(stack)
 }
 
+/// Compresses a stream of state-key and event-ID pairs.
+///
+/// Missing short event IDs are allocated as the returned stream is polled, and
+/// each result packs both short IDs into the fixed-width representation.
+///
+/// # Errors
+///
+/// Yields an error for an entry whose event mapping cannot be read.
 #[implement(Service)]
 pub fn compress_state_events<'a, I>(
 	&'a self,
 	state: I,
-) -> impl Stream<Item = CompressedStateEvent> + Send + 'a
+) -> impl Stream<Item = Result<CompressedStateEvent>> + Send + 'a
 where
 	I: Iterator<Item = (&'a ShortStateKey, &'a EventId)> + Clone + Debug + Send + 'a,
 {
@@ -223,166 +303,46 @@ where
 		.stream()
 		.map(at!(0))
 		.zip(short_event_ids)
-		.map(|(shortstatekey, shorteventid)| compress_state_event(*shortstatekey, shorteventid))
+		.map(|(shortstatekey, shorteventid)| {
+			shorteventid.map(|shorteventid| compress_state_event(*shortstatekey, shorteventid))
+		})
 }
 
+/// Compresses one state key and event ID into its fixed-width representation.
+///
+/// A short event ID is allocated first when the event has not been seen.
+///
+/// # Errors
+///
+/// Returns an error when the event mapping cannot be read.
 #[implement(Service)]
 pub async fn compress_state_event(
 	&self,
 	shortstatekey: ShortStateKey,
 	event_id: &EventId,
-) -> CompressedStateEvent {
+) -> Result<CompressedStateEvent> {
 	let shorteventid = self
 		.services
 		.short
 		.get_or_create_shorteventid(event_id)
-		.await;
+		.await?;
 
-	compress_state_event(shortstatekey, shorteventid)
+	Ok(compress_state_event(shortstatekey, shorteventid))
 }
 
-/// Creates a new shortstatehash that often is just a diff to an already
-/// existing shortstatehash and therefore very efficient.
+/// Saves a complete compressed snapshot and reports its previous-state delta.
 ///
-/// There are multiple layers of diffs. The bottom layer 0 always contains
-/// the full state. Layer 1 contains diffs to states of layer 0, layer 2
-/// diffs to layer 1 and so on. If layer n > 0 grows too big, it will be
-/// combined with layer n-1 to create a new diff on layer n-1 that's
-/// based on layer n-2. If that layer is also too big, it will recursively
-/// fix above layers too.
+/// An existing content hash is reused; otherwise the short hash and delta row
+/// are created together. A room with no current snapshot has no parent, and an
+/// exactly unchanged snapshot returns empty sets.
 ///
-/// * `txn` - Caller-owned transaction that receives the StateDiff without
-///   executing it
-/// * `shortstatehash` - Shortstatehash of this state
-/// * `statediffnew` - Added to base. Each vec is shortstatekey+shorteventid
-/// * `statediffremoved` - Removed from base. Each vec is
-///   shortstatekey+shorteventid
-/// * `diff_to_sibling` - Approximately how much the diff grows each time for
-///   this layer
-/// * `parent_states` - A stack with info on shortstatehash, full state, added
-///   diff and removed diff for each parent layer
-#[implement(Service)]
-pub fn save_state_from_diff(
-	&self,
-	txn: &mut Txn,
-	shortstatehash: ShortStateHash,
-	statediffnew: Arc<CompressedState>,
-	statediffremoved: Arc<CompressedState>,
-	diff_to_sibling: usize,
-	mut parent_states: ParentStatesVec,
-) -> Result {
-	let statediffnew_len = statediffnew.len();
-	let statediffremoved_len = statediffremoved.len();
-	let diffsum = checked!(statediffnew_len + statediffremoved_len)?;
-
-	if parent_states.len() > 3 {
-		// Number of layers
-		// To many layers, we have to go deeper
-		let parent = parent_states
-			.pop()
-			.expect("parent must have a state");
-
-		let mut parent_new = (*parent.added).clone();
-		let mut parent_removed = (*parent.removed).clone();
-
-		for removed in statediffremoved.iter() {
-			if !parent_new.remove(removed) {
-				// It was not added in the parent and we removed it
-				parent_removed.insert(*removed);
-			}
-			// Else it was added in the parent and we removed it again. We
-			// can forget this change
-		}
-
-		for new in statediffnew.iter() {
-			if !parent_removed.remove(new) {
-				// It was not touched in the parent and we added it
-				parent_new.insert(*new);
-			}
-			// Else it was removed in the parent and we added it again. We
-			// can forget this change
-		}
-
-		self.save_state_from_diff(
-			txn,
-			shortstatehash,
-			Arc::new(parent_new),
-			Arc::new(parent_removed),
-			diffsum,
-			parent_states,
-		)?;
-
-		return Ok(());
-	}
-
-	if parent_states.is_empty() {
-		// There is no parent layer, create a new state
-		self.save_statediff(txn, shortstatehash, &StateDiff {
-			parent: None,
-			added: statediffnew,
-			removed: statediffremoved,
-		});
-
-		return Ok(());
-	}
-
-	// Else we have two options.
-	// 1. We add the current diff on top of the parent layer.
-	// 2. We replace a layer above
-
-	let parent = parent_states
-		.pop()
-		.expect("parent must have a state");
-
-	let parent_added_len = parent.added.len();
-	let parent_removed_len = parent.removed.len();
-	let parent_diff = checked!(parent_added_len + parent_removed_len)?;
-
-	if checked!(diffsum * diffsum)? >= checked!(2 * diff_to_sibling * parent_diff)? {
-		// Diff too big, we replace above layer(s)
-		let mut parent_new = (*parent.added).clone();
-		let mut parent_removed = (*parent.removed).clone();
-
-		for removed in statediffremoved.iter() {
-			if !parent_new.remove(removed) {
-				// It was not added in the parent and we removed it
-				parent_removed.insert(*removed);
-			}
-			// Else it was added in the parent and we removed it again. We
-			// can forget this change
-		}
-
-		for new in statediffnew.iter() {
-			if !parent_removed.remove(new) {
-				// It was not touched in the parent and we added it
-				parent_new.insert(*new);
-			}
-			// Else it was removed in the parent and we added it again. We
-			// can forget this change
-		}
-
-		self.save_state_from_diff(
-			txn,
-			shortstatehash,
-			Arc::new(parent_new),
-			Arc::new(parent_removed),
-			diffsum,
-			parent_states,
-		)?;
-	} else {
-		// Diff small enough, we add diff as layer on top of parent
-		self.save_statediff(txn, shortstatehash, &StateDiff {
-			parent: Some(parent.shortstatehash),
-			added: statediffnew,
-			removed: statediffremoved,
-		});
-	}
-
-	Ok(())
-}
-
-/// Returns the new shortstatehash, and the state diff from the previous
-/// room state
+/// # Errors
+///
+/// A missing room pointer or digest mapping is allowed. Any other lookup error
+/// returns, as does a failure to load an existing pointer's snapshot chain: a
+/// pointer or chain read as absent would store a root delta and report the whole
+/// state as added, and a mapping read as absent would store the snapshot under a
+/// second identifier.
 #[implement(Service)]
 #[tracing::instrument(skip(self, new_state_ids_compressed), level = "debug")]
 pub async fn save_state(
@@ -395,8 +355,29 @@ pub async fn save_state(
 		.state
 		.get_room_shortstatehash(room_id)
 		.await
-		.ok();
+		.present()?;
 
+	self.save_state_on(new_state_ids_compressed, previous_shortstatehash)
+		.await
+}
+
+/// Saves a complete compressed snapshot as [`Service::save_state`] does, its
+/// delta laid out on `previous_shortstatehash`, the room's snapshot as the
+/// caller read it.
+///
+/// A caller holding the room's state lock reads the pointer once and keeps it
+/// as the parent of the room's next transition.
+///
+/// # Errors
+///
+/// As [`Service::save_state`], less the pointer read.
+#[implement(Service)]
+#[tracing::instrument(skip(self, new_state_ids_compressed), level = "debug")]
+pub async fn save_state_on(
+	&self,
+	new_state_ids_compressed: Arc<CompressedState>,
+	previous_shortstatehash: Option<ShortStateHash>,
+) -> Result<HashSetCompressStateEvent> {
 	let state_hash = utils::calculate_hash(
 		new_state_ids_compressed
 			.iter()
@@ -408,7 +389,7 @@ pub async fn save_state(
 		.short
 		.get_shortstatehash(&state_hash)
 		.await
-		.ok();
+		.present()?;
 
 	if let Some(new_shortstatehash) = existing_shortstatehash
 		.filter(|&new_shortstatehash| previous_shortstatehash.eq(&Some(new_shortstatehash)))
@@ -420,9 +401,7 @@ pub async fn save_state(
 	}
 
 	let states_parents = if let Some(p) = previous_shortstatehash {
-		self.load_shortstatehash_info(p)
-			.await
-			.unwrap_or_default()
+		self.load_shortstatehash_info(p).await?
 	} else {
 		ShortStateInfoVec::new()
 	};
@@ -444,21 +423,22 @@ pub async fn save_state(
 		(new_state_ids_compressed, Arc::new(CompressedState::new()))
 	};
 
+	let save_statediff = |txn: &mut Txn, shortstatehash| {
+		let delta = Delta {
+			added: statediffnew.clone(),
+			removed: statediffremoved.clone(),
+			diff_to_sibling: 2, // every state change is 2 event changes on average
+		};
+
+		self.save_state_from_diff(txn, shortstatehash, delta, &states_parents)
+	};
+
 	let new_shortstatehash = if let Some(new_shortstatehash) = existing_shortstatehash {
 		new_shortstatehash
 	} else {
 		self.services
 			.short
-			.get_or_create_shortstatehash(&state_hash, |txn, shortstatehash| {
-				self.save_state_from_diff(
-					txn,
-					shortstatehash,
-					statediffnew.clone(),
-					statediffremoved.clone(),
-					2, // every state change is 2 event changes on average
-					states_parents,
-				)
-			})
+			.get_or_create_shortstatehash(&state_hash, save_statediff)
 			.await?
 			.0
 	};
@@ -470,10 +450,107 @@ pub async fn save_state(
 	})
 }
 
+/// Stages a snapshot's delta under its short state hash.
+///
+/// [`state_diff`] selects the parent layer. The caller commits the
+/// transaction.
+#[implement(Service)]
+pub fn save_state_from_diff(
+	&self,
+	txn: &mut Txn,
+	shortstatehash: ShortStateHash,
+	delta: Delta,
+	parents: &[ShortStateInfo],
+) -> Result {
+	let diff = state_diff(delta, parents)?;
+
+	self.save_statediff(txn, shortstatehash, &diff);
+
+	Ok(())
+}
+
+/// Lays out a snapshot's delta as the one row stored for it.
+///
+/// Chains deeper than three parent frames, or deltas too large relative to
+/// their parent, are recursively flattened into an earlier layer. The row does
+/// not depend on the short state hash it is stored under, so a caller can lay
+/// it out before taking that hash.
+pub(crate) fn state_diff(delta: Delta, parents: &[ShortStateInfo]) -> Result<StateDiff> {
+	let Delta { added, removed, diff_to_sibling } = delta;
+	let added_len = added.len();
+	let removed_len = removed.len();
+	let diffsum = checked!(added_len + removed_len)?;
+
+	let Some((parent, earlier)) = parents.split_last() else {
+		return Ok(StateDiff { parent: None, added, removed });
+	};
+
+	let parent_added_len = parent.added.len();
+	let parent_removed_len = parent.removed.len();
+	let parent_diff = checked!(parent_added_len + parent_removed_len)?;
+
+	if parents.len() > 3
+		|| checked!(diffsum * diffsum)? >= checked!(2 * diff_to_sibling * parent_diff)?
+	{
+		let (added, removed) = folded(parent, &added, &removed);
+		let delta = Delta { added, removed, diff_to_sibling: diffsum };
+
+		return state_diff(delta, earlier);
+	}
+
+	Ok(StateDiff {
+		parent: Some(parent.shortstatehash),
+		added,
+		removed,
+	})
+}
+
+/// Folds a delta into its parent's layer, giving the layer that replaces the
+/// parent's.
+///
+/// An entry the delta removes that the parent added is forgotten, as is one it
+/// adds that the parent removed.
+fn folded(
+	parent: &ShortStateInfo,
+	added: &CompressedState,
+	removed: &CompressedState,
+) -> (Arc<CompressedState>, Arc<CompressedState>) {
+	let parent_added = (*parent.added).clone();
+	let parent_removed = (*parent.removed).clone();
+	let (layer_removed, layer_added) = cancelled(parent_removed, parent_added, removed);
+	let (layer_added, layer_removed) = cancelled(layer_added, layer_removed, added);
+
+	(Arc::new(layer_added), Arc::new(layer_removed))
+}
+
+/// Adds to `kept` each of `entries` that cancels none in `opposite`, removing
+/// from `opposite` each that does.
+///
+/// Returns `(kept, opposite)` in that order; `folded` swaps the two roles
+/// between its calls.
+fn cancelled(
+	mut kept: CompressedState,
+	mut opposite: CompressedState,
+	entries: &CompressedState,
+) -> (CompressedState, CompressedState) {
+	kept.extend(
+		entries
+			.iter()
+			.copied()
+			.filter(|entry| !opposite.remove(entry)),
+	);
+
+	(kept, opposite)
+}
+
 /// Reads one state's delta row into its typed form.
 ///
 /// Rows round-trip through [`save_statediff`], the pair being the only
 /// codec for the statediff encoding.
+///
+/// # Panics
+///
+/// Panics if a stored delta row is shorter than its eight-byte parent prefix.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug", name = "get")]
 pub(crate) async fn get_statediff(&self, shortstatehash: ShortStateHash) -> Result<StateDiff> {
@@ -524,8 +601,9 @@ pub(crate) async fn get_statediff(&self, shortstatehash: ShortStateHash) -> Resu
 
 /// Serializes one state's delta into the caller's transaction.
 ///
-/// The one writer of the statediff encoding: entries emit sorted, the
-/// removed run behind its sentinel only when nonempty.
+/// Added and removed entries are emitted in sorted set order. The removed run
+/// follows an all-zero sentinel only when it is nonempty, and this method does
+/// not execute the transaction.
 #[implement(Service)]
 pub(crate) fn save_statediff(
 	&self,
@@ -564,6 +642,9 @@ pub(crate) fn save_statediff(
 	txn.insert_raw(&self.db.shortstatehash_statediff, shortstatehash.to_be_bytes(), value);
 }
 
+/// Packs a short state key and short event ID into one compressed record.
+///
+/// Both IDs use big-endian encoding so byte ordering follows numeric ordering.
 #[inline]
 #[must_use]
 pub(crate) fn compress_state_event(
@@ -580,6 +661,9 @@ pub(crate) fn compress_state_event(
 		.expect("failed to create CompressedStateEvent")
 }
 
+/// Unpacks a compressed state record into its two short IDs.
+///
+/// This is the inverse of [`compress_state_event`].
 #[inline]
 #[must_use]
 pub(crate) fn parse_compressed_state_event(

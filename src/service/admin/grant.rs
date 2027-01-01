@@ -1,27 +1,39 @@
-use futures::{FutureExt, future::join3};
+use futures::FutureExt;
 use ruma::{
 	Int, OwnedUserId, RoomId, UserId,
 	events::{
 		StateEventType,
 		room::{
 			member::{MembershipState, RoomMemberEventContent},
-			message::RoomMessageEventContent,
-			power_levels::{RoomPowerLevelsEventContent, UserPowerLevel},
+			power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent, UserPowerLevel},
 		},
 	},
 };
 use tuwunel_core::{
-	Err, Result, debug_info, debug_warn, error, implement, matrix::pdu::PduBuilder,
-	utils::stream::ReadyExt,
+	Err, Result, boxed, debug_info, debug_warn, err, error, implement,
+	result::NotFound,
+	utils::{FutureBoolExt, future::ReadyBoolExt, stream::ReadyExt},
 };
+use tuwunel_matrix::pdu::PduBuilder;
 
+use super::notices::text_markdown;
 use crate::rooms::state::RoomMutexGuard;
 
 /// Invite the user to the tuwunel admin room.
 ///
-/// This is equivalent to granting server admin privileges.
+/// This is equivalent to granting server admin privileges. A local user must
+/// already hold an account, or the grant would wait for whoever registers the
+/// name.
 #[implement(super::Service)]
-pub async fn make_user_admin(&self, user_id: &UserId) -> Result {
+// cross-crate codegen firewall, cold arm, size firewall
+#[boxed]
+pub async fn make_user_admin<'a>(&'a self, user_id: &'a UserId) -> Result {
+	let is_local = self.services.globals.user_is_local(user_id);
+
+	if is_local && !self.services.users.exists(user_id).await {
+		return Err!(Request(NotFound("User {user_id} does not exist on this server.")));
+	}
+
 	let Ok(room_id) = self.get_admin_room().await else {
 		debug_warn!(
 			"make_user_admin was called without an admin room being available or created"
@@ -92,7 +104,9 @@ pub async fn make_user_admin(&self, user_id: &UserId) -> Result {
 		.services
 		.server
 		.config
-		.admin_room_tag
+		.admin
+		.room
+		.tag
 		.as_str();
 
 	if !already_granted
@@ -106,16 +120,14 @@ pub async fn make_user_admin(&self, user_id: &UserId) -> Result {
 		error!(?room_id, ?user_id, ?room_tag, "Failed to set tag for admin grant: {e}");
 	}
 
-	if !already_member && self.services.server.config.admin_room_notices {
-		let welcome_message = String::from(
-			"## Thank you for trying out tuwunel!\n\nTuwunel is a continuation of conduwuit which was technically a hard fork of Conduit.\n\nHelpful links:\n> GitHub Repo: https://github.com/matrix-construct/tuwunel\n> Documentation: https://matrix-construct.github.io/tuwunel\n> Report issues: https://github.com/matrix-construct/tuwunel/issues\n\nFor a list of available commands, send the following message in this room: `!admin --help`",
-		);
+	if !already_member && self.services.server.config.admin.room.notices {
+		let welcome_message = "## Thank you for trying out tuwunel!\n\nTuwunel is a continuation of conduwuit which was technically a hard fork of Conduit.\n\nHelpful links:\n> GitHub Repo: https://github.com/matrix-construct/tuwunel\n> Documentation: https://matrix-construct.github.io/tuwunel\n> Report issues: https://github.com/matrix-construct/tuwunel/issues\n\nFor a list of available commands, send the following message in this room: `!admin --help`";
 
 		// Send welcome message
 		self.services
 			.timeline
 			.build_and_append_pdu(
-				PduBuilder::timeline(&RoomMessageEventContent::text_markdown(welcome_message)),
+				PduBuilder::timeline(&text_markdown(welcome_message)),
 				server_user,
 				&room_id,
 				&state_lock,
@@ -135,8 +147,6 @@ pub async fn make_user_admin(&self, user_id: &UserId) -> Result {
 /// target is neither joined nor invited, the target is invited first.
 #[implement(super::Service)]
 pub async fn make_room_admin(&self, room_id: &RoomId, target: &UserId) -> Result {
-	let state_lock = self.services.state.mutex.lock(room_id).await;
-
 	let power_levels = self
 		.services
 		.state_accessor
@@ -156,20 +166,12 @@ pub async fn make_room_admin(&self, room_id: &RoomId, target: &UserId) -> Result
 		})
 		.await;
 
-	let Some((sender, sender_level)) = sender else {
+	let Some((sender, _)) = sender else {
 		return Err!(Request(InvalidParam("Server not in room")));
 	};
 
-	if !power_levels.user_can_send_state(&sender, StateEventType::RoomPowerLevels) {
-		return Err!(Request(InvalidParam(
-			"No local admin in room with power to update power levels"
-		)));
-	}
-
-	let grant_level: Int = match sender_level {
-		| UserPowerLevel::Infinite => 100.into(),
-		| UserPowerLevel::Int(level) => level,
-	};
+	// Refuse before inviting when the chosen member cannot grant at all.
+	grantable_level(&power_levels, &sender)?;
 
 	let is_joined = self
 		.services
@@ -182,14 +184,29 @@ pub async fn make_room_admin(&self, room_id: &RoomId, target: &UserId) -> Result
 		.is_invited(target, room_id);
 
 	let is_public = self.services.metadata.is_public(room_id);
-	let (is_joined, is_invited, is_public) = join3(is_joined, is_invited, is_public).await;
 
-	if !is_joined && !is_invited && !is_public {
+	// The membership probes lead; the public check is the multi-read leg.
+	let needs_invite = is_joined
+		.is_false()
+		.and2(is_invited.is_false(), is_public.is_false());
+
+	if needs_invite.await {
 		self.services
 			.membership
 			.invite(&sender, target, room_id, None, false)
 			.await?;
 	}
+
+	// After the invite, which locks this room's state itself; levels re-read under it.
+	let state_lock = self.services.state.mutex.lock(room_id).await;
+
+	let power_levels = self
+		.services
+		.state_accessor
+		.get_power_levels(room_id)
+		.await?;
+
+	let grant_level = grantable_level(&power_levels, &sender)?;
 
 	let mut content = self
 		.services
@@ -214,6 +231,23 @@ pub async fn make_room_admin(&self, room_id: &RoomId, target: &UserId) -> Result
 		)
 		.await
 		.map(|_| ())
+}
+
+/// The power level `sender` grants, refused when it cannot send
+/// `m.room.power_levels`.
+///
+/// A room-version 12 creator's infinite power grants 100.
+fn grantable_level(power_levels: &RoomPowerLevels, sender: &UserId) -> Result<Int> {
+	if !power_levels.user_can_send_state(sender, StateEventType::RoomPowerLevels) {
+		return Err!(Request(InvalidParam(
+			"No local admin in room with power to update power levels"
+		)));
+	}
+
+	match power_levels.for_user(sender) {
+		| UserPowerLevel::Infinite => Ok(100.into()),
+		| UserPowerLevel::Int(level) => Ok(level),
+	}
 }
 
 #[implement(super::Service)]
@@ -275,38 +309,36 @@ async fn invite_new_admin(
 }
 
 /// Demote an admin, removing its rights.
+///
+/// Returns whether there was a grant to revoke. A user holding no invite, knock
+/// or join in the admin room has none, nor does anyone while there is no admin
+/// room, so the demotion is already done and nothing is written. The server
+/// user is refused, since the admin room exists only while the server user
+/// stays joined.
 #[implement(super::Service)]
-pub async fn revoke_admin(&self, user_id: &UserId) -> Result {
+pub async fn revoke_admin(&self, user_id: &UserId) -> Result<bool> {
 	use MembershipState::{Invite, Join, Knock, Leave};
 
-	let Ok(room_id) = self.get_admin_room().await else {
-		return Err!(error!("No admin room available or created."));
+	if user_id == self.services.globals.server_user {
+		return Err!(Request(InvalidParam("The server user's admin rights cannot be revoked.")));
+	}
+
+	let Some(room_id) = self.get_admin_room().await.present()? else {
+		return Ok(false);
 	};
 
 	let state_lock = self.services.state.mutex.lock(&room_id).await;
 
-	let event = match self
+	let Some(event) = self
 		.services
 		.state_accessor
 		.get_member(&room_id, user_id)
 		.await
-	{
-		| Err(e) if e.is_not_found() => return Err!("{user_id} was never an admin."),
-
-		| Err(e) => return Err!(error!(?e, "Failure occurred while attempting revoke.")),
-
-		| Ok(event) if !matches!(event.membership, Invite | Knock | Join) => {
-			return Err!("Cannot revoke {user_id} in membership state {:?}.", event.membership);
-		},
-
-		| Ok(event) => {
-			assert!(
-				matches!(event.membership, Invite | Knock | Join),
-				"Incorrect membership state to remove user."
-			);
-
-			event
-		},
+		.present()
+		.map_err(|e| err!(error!(?e, "Failure occurred while attempting revoke.")))?
+		.filter(|event| matches!(event.membership, Invite | Knock | Join))
+	else {
+		return Ok(false);
 	};
 
 	self.services
@@ -324,7 +356,7 @@ pub async fn revoke_admin(&self, user_id: &UserId) -> Result {
 			&room_id,
 			&state_lock,
 		)
-		.boxed()
+		.boxed() // size firewall
 		.await
-		.map(|_| ())
+		.map(|_| true)
 }

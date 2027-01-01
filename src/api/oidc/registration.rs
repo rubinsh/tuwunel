@@ -1,9 +1,9 @@
 use axum::{Json, body::Body, extract::State, response::IntoResponse};
 use http::{HeaderMap, Response, StatusCode, header::AUTHORIZATION};
 use serde_json::json;
-use tuwunel_core::{Err, Result, info};
+use tuwunel_core::{Err, Result, info, utils::url::is_loopback};
 use tuwunel_service::oauth::server::DcrRequest;
-use url::{Host, Url};
+use url::Url;
 
 use super::oauth_error;
 use crate::ClientIp;
@@ -37,7 +37,12 @@ pub(crate) async fn registration_route(
 	let config = &services.config;
 
 	// Initial access token (RFC 7591): gate registration when one is configured.
-	let required_token = config.oidc_registration_access_token.as_str();
+	let required_token = config
+		.authentication
+		.oidc
+		.registration_access_token
+		.as_str();
+
 	if !required_token.is_empty() {
 		let presented = headers
 			.get(AUTHORIZATION)
@@ -47,31 +52,30 @@ pub(crate) async fn registration_route(
 		if presented != Some(required_token) {
 			return Err!(Request(Forbidden(
 				"A valid initial access token is required; this server has \
-				 oidc_registration_access_token set"
+				 authentication.oidc.registration_access_token set"
 			)));
 		}
 	}
 
-	let require_client_uri = config.oidc_registration_require_client_uri;
+	let require_client_uri = config
+		.authentication
+		.oidc
+		.registration_require_client_uri;
+
 	if let Err(error) = validate_client_metadata(&body, require_client_uri) {
 		return Ok(error.into_response());
 	}
 
-	// Redirect-host allowlist (RFC 7591): every redirect_uri host must be listed.
-	let allowed = &config.oidc_registration_allowed_redirect_hosts;
-	if !allowed.is_empty() {
-		let host_allowed = |uri: &String| {
-			Url::parse(uri).is_ok_and(|url| {
-				url.host_str()
-					.is_some_and(|host| allowed.iter().any(|entry| entry.as_str() == host))
-			})
-		};
-
-		if !body.redirect_uris.iter().all(host_allowed) {
-			return Err!(Request(Forbidden(
-				"A redirect_uri host is not in the registration allowlist"
-			)));
-		}
+	// Redirect allowlist (RFC 7591): every redirect_uri must name a listed host,
+	// or a listed private-use scheme when it carries no host.
+	if !config
+		.authentication
+		.oidc
+		.registration_admits(&body.redirect_uris)
+	{
+		return Err!(Request(Forbidden(
+			"A redirect_uri host or scheme is not in the registration allowlist"
+		)));
 	}
 
 	let reg = oidc.register_client(body).await?;
@@ -209,15 +213,6 @@ fn validate_web_redirect(url: &Url, base: Option<&str>) -> Result<(), DcrError> 
 	}
 }
 
-fn is_loopback(url: &Url) -> bool {
-	match url.host() {
-		| Some(Host::Domain(domain)) => domain == "localhost",
-		| Some(Host::Ipv4(ip)) => ip.is_loopback(),
-		| Some(Host::Ipv6(ip)) => ip.is_loopback(),
-		| _ => false,
-	}
-}
-
 fn is_reverse_dns(scheme: &str, base: Option<&str>) -> bool {
 	if !scheme.contains('.') {
 		return false;
@@ -234,6 +229,8 @@ fn is_reverse_dns(scheme: &str, base: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use tuwunel_core::utils::url::redirect_allowlisted;
+
 	use super::*;
 
 	fn request(client_uri: Option<&str>, redirect_uris: &[&str]) -> DcrRequest {
@@ -404,6 +401,27 @@ mod tests {
 			validate_client_metadata(&private, true),
 			Err(DcrError::RedirectUri(_))
 		));
+	}
+
+	#[test]
+	fn allowlist_covers_hosts_and_private_use_schemes() {
+		let allowed = ["element.io".to_owned(), "io.element.android:".to_owned()];
+
+		assert!(redirect_allowlisted(&allowed, "https://element.io/oauth/ios/x"));
+		// A private-use scheme has no host, so the scheme stands in for one.
+		assert!(redirect_allowlisted(&allowed, "io.element.android:/callback"));
+		assert!(redirect_allowlisted(&["Element.IO".to_owned()], "https://element.io/cb"));
+
+		assert!(!redirect_allowlisted(&allowed, "http://element.io/cb"));
+		assert!(!redirect_allowlisted(&allowed, "attacker://element.io/cb"));
+		assert!(redirect_allowlisted(&allowed, "io.element.android://callback"));
+		assert!(!redirect_allowlisted(&allowed, "https://io.element.android/cb"));
+
+		assert!(!redirect_allowlisted(&allowed, "https://attacker.example/callback"));
+		assert!(!redirect_allowlisted(&allowed, "com.attacker.app:/callback"));
+		assert!(!redirect_allowlisted(&allowed, "https://app.element.io/cb"));
+		assert!(!redirect_allowlisted(&[], "https://element.io/cb"));
+		assert!(!redirect_allowlisted(&allowed, "not a uri"));
 	}
 
 	#[test]

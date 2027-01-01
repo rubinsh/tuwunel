@@ -1,11 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	env::var, fs::remove_dir_all, net::TcpListener, path::PathBuf, process::id as process_id,
-};
-
 use serde_json::{Value, json};
-use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{
 	Err, Result,
 	ruma::{
@@ -20,9 +15,29 @@ use tuwunel_core::{
 };
 use tuwunel_service::Services;
 
-use self::msc3664::{CONDITION_KIND, Client, highlighted, notified, register, wait_until_ready};
+use self::{
+	client::{Client, register},
+	fixture::boot,
+	msc3664::{CONDITION_KIND, highlighted, notified, public_room},
+};
 
+mod client;
+mod fixture;
 mod msc3664;
+
+#[expect(dead_code)] // Only the event PUT is used from the event add-on.
+#[path = "client/event.rs"]
+mod event;
+
+#[path = "client/get.rs"]
+mod get;
+
+#[expect(dead_code)] // Only the self-membership action is used from the add-on.
+#[path = "client/membership.rs"]
+mod membership;
+
+#[path = "client/put.rs"]
+mod put;
 
 const AUTHOR_TOKEN: &str = "msc3664-related-event-match-author-token";
 const READER_TOKEN: &str = "msc3664-related-event-match-reader-token";
@@ -39,55 +54,10 @@ const READER_TOKEN: &str = "msc3664-related-event-match-reader-token";
 /// rule shape matches nothing while the option is unset.
 #[test]
 fn reaction_to_my_message_notifies_me() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let port = listener.local_addr()?.port();
-
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path = PathBuf::from(root).join(format!("tuwunel-msc3664-reaction-{}", process_id()));
-
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-
-	args.option.extend([
-		format!("database_path={db_path:?}"),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
-		"msc3664_related_event_match=true".to_owned(),
-	]);
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-	let result = runtime.block_on(async {
-		let services = async_start(&server).await?;
-		let base = format!("http://127.0.0.1:{port}");
-
-		drop(listener);
-
-		let exercise = async {
-			let outcome = exercise(&services, &base).await;
-			let shutdown = server.server.shutdown();
-
-			outcome.and(shutdown)
-		};
-
-		let (run_result, outcome) = tokio::join!(async_run(&server), exercise);
-
-		drop(services);
-		async_stop(&server).await?;
-		run_result?;
-
-		outcome
-	});
-
-	drop(runtime);
-	remove_dir_all(&db_path).ok();
-
-	result
+	boot("msc3664-reaction", ["push.msc3664_related_event_match=true"], exercise)
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
-	wait_until_ready(services, base).await?;
-
 	let author = register(services, "msc3664author", AUTHOR_TOKEN).await?;
 
 	register(services, "msc3664reader", READER_TOKEN).await?;
@@ -97,9 +67,9 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	old_rulesets_gain_reply(services, &writer, &author).await?;
 
-	let room = writer.create_room().await?;
+	let room = writer.create_room(&public_room()).await?;
 
-	reader.join(&room).await?;
+	reader.act(&room, "join").await?;
 
 	if writer.condition_capability().await?.is_none() {
 		return Err!("the condition is evaluated but its capability is not advertised");
@@ -137,20 +107,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		.notification_count(&author, &room)
 		.await;
 
-	reader
-		.send(
-			&room,
-			"m.reaction",
-			"t2",
-			&json!({
-				"m.relates_to": {
-					"rel_type": "m.annotation",
-					"event_id": mine,
-					"key": "👍",
-				},
-			}),
-		)
-		.await?;
+	reader.react(&room, &mine, "t2").await?;
 
 	if notified(services, &author, &room, before.saturating_add(1))
 		.await
@@ -185,20 +142,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		.notification_count(&author, &room)
 		.await;
 
-	reader
-		.send(
-			&room,
-			"m.reaction",
-			"t4",
-			&json!({
-				"m.relates_to": {
-					"rel_type": "m.annotation",
-					"event_id": theirs,
-					"key": "👍",
-				},
-			}),
-		)
-		.await?;
+	reader.react(&room, &theirs, "t4").await?;
 
 	// The same rule sees a relation whose target the author did not send, so it
 	// must fall through to the default rule suppressing reactions.
@@ -207,7 +151,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	}
 
 	replies_notify(services, &reader, &author, &room, &mine).await?;
-	cross_room_relations_are_not_followed(services, &writer, &reader, &author, &room).await
+	cross_room_relations_are_not_followed(services, &writer, &reader, &author, &room).await?;
+	private_fields_are_not_matched(services, &writer, &reader, &author, &room).await
 }
 
 async fn old_rulesets_gain_reply(
@@ -247,21 +192,7 @@ async fn old_rulesets_gain_reply(
 }
 
 /// Fetch the caller's current rules, exercising the stored-ruleset repair path.
-async fn push_rules(client: &Client<'_>) -> Result<Value> {
-	client
-		.services
-		.client
-		.clients
-		.default
-		.get(format!("{}/_matrix/client/v3/pushrules/", client.base))
-		.bearer_auth(client.token)
-		.send()
-		.await?
-		.error_for_status()?
-		.json::<Value>()
-		.await
-		.map_err(Into::into)
-}
+async fn push_rules(client: &Client<'_>) -> Result<Value> { client.get("pushrules/").await }
 
 /// The default reply rule matches a reply, while a thread's fallback does not.
 ///
@@ -341,7 +272,7 @@ async fn cross_room_relations_are_not_followed(
 	author: &UserId,
 	room: &RoomId,
 ) -> Result {
-	let elsewhere = writer.create_room().await?;
+	let elsewhere = writer.create_room(&public_room()).await?;
 	let hidden = writer
 		.send(
 			&elsewhere,
@@ -359,23 +290,80 @@ async fn cross_room_relations_are_not_followed(
 		.notification_count(author, room)
 		.await;
 
-	reader
-		.send(
-			room,
-			"m.reaction",
-			"t8",
-			&json!({
-				"m.relates_to": {
-					"rel_type": "m.annotation",
-					"event_id": hidden,
-					"key": "👍",
-				},
-			}),
-		)
-		.await?;
+	reader.react(room, &hidden, "t8").await?;
 
 	if notified(services, author, room, baseline.saturating_add(1)).await {
 		return Err!("a relation into another room was followed");
+	}
+
+	Ok(())
+}
+
+/// The related event is matched without its sender's private unsigned fields.
+///
+/// A rule on the related event's device marker must never match. The same rule
+/// on a dotted content key the related event carries highlights, which shows
+/// the escaped key shape matches.
+async fn private_fields_are_not_matched(
+	services: &Services,
+	writer: &Client<'_>,
+	reader: &Client<'_>,
+	author: &UserId,
+	room: &RoomId,
+) -> Result {
+	let rule = |key: &str| {
+		json!({
+			"conditions": [{
+				"kind": CONDITION_KIND,
+				"rel_type": "m.annotation",
+				"key": key,
+				"pattern": "*",
+			}],
+			"actions": ["notify", { "set_tweak": "highlight" }],
+		})
+	};
+
+	writer
+		.set_push_rule("msc3664_marker", &rule(r"unsigned.org\.tuwunel\.device_id"))
+		.await?;
+
+	writer
+		.set_push_rule("msc3664_control", &rule(r"content.org\.example\.probe"))
+		.await?;
+
+	let control = json!({ "msgtype": "m.text", "body": "Control", "org.example.probe": "on" });
+	let control = writer
+		.send(room, "m.room.message", "t9", &control)
+		.await?;
+
+	let marked = json!({ "msgtype": "m.text", "body": "Marked" });
+	let marked = writer
+		.send(room, "m.room.message", "t10", &marked)
+		.await?;
+
+	let before = services
+		.pusher
+		.highlight_count(author, room)
+		.await;
+
+	reader.react(room, &control, "t11").await?;
+
+	if highlighted(services, author, room, before.saturating_add(1))
+		.await
+		.is_false()
+	{
+		return Err!("a rule on the related event's content key did not match");
+	}
+
+	let baseline = services
+		.pusher
+		.highlight_count(author, room)
+		.await;
+
+	reader.react(room, &marked, "t12").await?;
+
+	if highlighted(services, author, room, baseline.saturating_add(1)).await {
+		return Err!("a rule on the related event's device marker matched");
 	}
 
 	Ok(())

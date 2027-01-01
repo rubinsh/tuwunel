@@ -123,6 +123,7 @@ emit_diff_lines() {
 #   track_name   Heading text (e.g. "Complement", "Playwright").
 #   results      Path to this run's results file.
 #   baseline     Path in HEAD to diff against (default $results).
+#   board_digest Optional output path for the board as JSON (emit_digest).
 #
 # Hooks an adapter defines (all optional but classify):
 #   classify()             results file -> "status<TAB>id" rows, sorted by id.
@@ -176,7 +177,7 @@ emit_header() {
 		echo "**⚠️ The test run did not finish; this board reflects only the results captured before it stopped.**"
 		echo
 	fi
-	echo "| accept | errors | flaky | skipped | advanced | regressed | passing |"
+	echo "| accept | error | flake | skip | advance | regress | passing |"
 	echo "|---|---|---|---|---|---|---|"
 	echo "| $accept | $error | $flaky | $skip | $nprog | $nreg | $passing |"
 	if test -n "$1"; then
@@ -196,6 +197,45 @@ emit_diff() {
 	fi
 
 	emit_diff_lines "$(printf '%s\n%s' "${gate:-}" "$regress_only")" "$progress"
+}
+
+# Machine-readable copy of the board for history tooling, written to
+# $board_digest when the workflow sets it: the tally, every list the diff block
+# and grid draw from, and (interop) the top-level tests the peer filter kept.
+# The interop filter reads a log artifact too large to re-pull per run, so this
+# is the only cheap record of what that board scored.
+emit_digest() {
+	test -n "${board_digest:-}" || return 0
+
+	jq -n \
+		--arg track "$track_name" \
+		--arg run_id "${GITHUB_RUN_ID:-}" \
+		--arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
+		--arg sha "$(git rev-parse HEAD 2>/dev/null)" \
+		--arg ref "${GITHUB_REF_NAME:-}" \
+		--arg baseline "${baseline:-$results}" \
+		--arg expect "${interop_expect:-}" \
+		--arg execute "${execute_outcome:-success}" \
+		--argjson accept "$accept" --argjson error "$error" \
+		--argjson flaky "$flaky" --argjson skip "$skip" \
+		--argjson nprog "$nprog" --argjson nreg "$nreg" \
+		--arg passing "$passing" \
+		--arg regress "$regress" --arg progress "$progress" \
+		--arg accounted "${accounted:-}" --arg gate "${gate:-}" \
+		--arg effective "${effective:-}" '
+		def lines: split("\n") | map(select(length > 0));
+		{
+			v: 1, track: $track, run_id: $run_id, run_attempt: $run_attempt,
+			sha: $sha, ref: $ref, baseline: $baseline, expect: $expect,
+			execute: $execute,
+			tally: {
+				accept: $accept, error: $error, flaky: $flaky, skip: $skip,
+				advance: $nprog, regress: $nreg, passing: $passing
+			},
+			regress: ($regress | lines), advance: ($progress | lines),
+			accounted: ($accounted | lines), gate: ($gate | lines),
+			effective: ($effective | lines)
+		}' > "$board_digest"
 }
 
 summarise_main() {
@@ -219,6 +259,7 @@ summarise_main() {
 			awk 'NR == FNR { a[$1] = 1; next }
 			     { t = $2; sub(/\/.*/, "", t); if (t in a) print }' \
 				"$aff" "$curr" > "$curr.eff" && mv "$curr.eff" "$curr"
+			effective=$(cut -f2 "$curr" | sed 's,/.*,,' | sort -u)
 		fi
 		rm -f "$aff"
 	fi
@@ -235,6 +276,7 @@ summarise_main() {
 	# render as accounted-for (orange) rather than regressions (red). Unset
 	# everywhere but the interop board, where it is a no-op.
 	if test -n "${interop_fp_regress:-}"; then
+		accounted=$(printf '%s\n' "$regress" | grep -E "^(${interop_fp_regress})(\$|/)" || :)
 		regress=$(printf '%s\n' "$regress" | grep -vE "^(${interop_fp_regress})(\$|/)" || :)
 	fi
 
@@ -282,6 +324,7 @@ summarise_main() {
 	fi
 
 	{ emit_header "$grid"; emit_diff; } >> "$out"
+	emit_digest
 
 	if declare -F emit_runtime_metrics >/dev/null; then
 		emit_runtime_metrics

@@ -16,7 +16,6 @@ use tokio::{
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{
 	Err, Result, err,
-	matrix::pdu::RawPduId,
 	ruma::{
 		EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 		api::client::push::{
@@ -27,7 +26,11 @@ use tuwunel_core::{
 		push::HttpPusherData,
 	},
 };
-use tuwunel_service::{Services, users::Register};
+use tuwunel_matrix::pdu::RawPduId;
+use tuwunel_service::{
+	Services,
+	users::{Register, device::NewDevice},
+};
 
 const READER_TOKEN: &str = "receipt-partial-counts-reader-token";
 const WRITER_TOKEN: &str = "receipt-partial-counts-writer-token";
@@ -365,7 +368,7 @@ async fn thread_push_delivered(
 	counts
 		.services
 		.sending
-		.flush_suppressed_for_user(counts.user_id.to_owned(), "receipt-partial-counts")
+		.flush_suppressed_for_user(counts.user_id, "receipt-partial-counts")
 		.await;
 
 	timeout(Duration::from_secs(5), async {
@@ -725,7 +728,10 @@ async fn register(services: &Services, localpart: &str, token: &str) -> Result<O
 
 	services
 		.users
-		.create_device(&user_id, None, (Some(token), None), None, None, None)
+		.create_device(&user_id, NewDevice {
+			access_token: Some(token),
+			..Default::default()
+		})
 		.await?;
 
 	Ok(user_id)

@@ -1,127 +1,117 @@
-//! Short id injectivity: the one-time scan and repair.
+//! Repair reported short-id residue while preserving unproven data.
 //!
-//! Releases before v1.8.3 could mint two short ids for one identity,
-//! leaving stale reverse rows in both families, ghost entries in a few
-//! compressed states, and auth chains cached from both allocations. The
-//! migration measures that residue, repairs what matches the shapes it
-//! handles, and marks itself complete like any other. Every release
-//! through v1.8.3 also memoized auth chains truncated at a missing
-//! ancestor, which no scan tells from a whole one, so the cache is
-//! discarded once on a marker of its own.
+//! A database the superseded repair settled is repaired only when its short-id
+//! families disagree. A versioned record distinguishes a verified clean
+//! completion, one that left residue, and a settlement whose families agree.
+//! Legacy markers are kept present so older binaries skip their superseded
+//! repair.
 
-mod repair;
-mod scan;
+mod seen;
 
-use tuwunel_core::{
-	Result,
-	result::{LogErr, NotFound},
-	warn,
+use futures::TryStreamExt;
+use tuwunel_core::{Result, utils::IterStream, warn};
+use tuwunel_database::Database;
+
+pub(crate) use self::seen::MARKER;
+use self::seen::{repair, run, settle, stamp};
+use super::markers::{
+	COMPATIBLE, Marker, get as marker_payload, present as stamped, stamp as stamp_marker,
 };
+use crate::Services;
 
-use self::{
-	repair::{heal, repair},
-	scan::scan,
-};
-use crate::{Service, Services};
+pub(crate) const SUPERSEDED: &Marker = &Marker::new("fix_short_injectivity", COMPATIBLE);
+pub(crate) const CACHE_CLEARED: &Marker = &Marker::new("clear_auth_chain_cache", COMPATIBLE);
+const LEGACY: [&Marker; 2] = [SUPERSEDED, CACHE_CLEARED];
 
-/// Global marker recording the repair ran to completion.
+/// Records a fresh database without scanning its populations.
 ///
-/// Refused or unverifiable residue leaves it unwritten, so the next boot
-/// scans again.
-static MARKER: &[u8] = b"fix_short_injectivity";
-
-/// Global marker recording the one-time auth chain cache clear.
+/// The versioned record is written and synced fallibly, so a failed write or
+/// sync never certifies it. Legacy markers for older binaries follow only a
+/// certified record, so a database whose stamp fails stays eligible on the next
+/// start.
 ///
-/// Gating the clear on [`MARKER`] would re-run it on every boot a refused
-/// repair leaves unstamped.
-static CLEAR_MARKER: &[u8] = b"clear_auth_chain_cache";
-
-/// Scan passes one boot allows before giving up on convergence.
+/// # Errors
 ///
-/// A heal completes torn writes and rescans to re-measure what they
-/// explain, and each pass strictly reduces the classes it heals, so the
-/// second pass is the one that repairs. The last pass never heals, which
-/// bounds a shape that does not settle and keeps the dirt-driven clearing
-/// lane in [`repair`] reachable on every boot.
-const PASSES: usize = 3;
+/// Returns the error of a legacy marker's stamp, which runs only after the
+/// record is certified.
+pub(super) async fn mark_clean(services: &Services) -> Result {
+	let db = &services.db;
 
-/// Runs the one-time chain cache clear, then the injectivity scan, heal,
-/// and repair behind [`MARKER`].
-///
-/// The clear takes [`CLEAR_MARKER`] and runs ahead of the early return, so
-/// a database that already completed the repair still discards its chains.
-/// The stamp follows the repair's own verdict: only a settled repair writes
-/// it. A heal rescans rather than repairing, because the orphan and parent
-/// counts a refusal turns on are taken against bitmaps the heal changes.
-#[tracing::instrument(level = "debug", skip_all)]
-pub(super) async fn fix(services: &Services) -> Result {
-	let global = &services.db["global"];
-
-	if global.get(CLEAR_MARKER).await.is_not_found() {
-		clear_chain_cache(services).await;
-		services.db["authchainkey_authchain"]
-			.sort()
-			.log_err()
-			.ok();
-	}
-
-	if !global.get(MARKER).await.is_not_found() {
+	if stamp(db).await.is_none() {
 		return Ok(());
 	}
 
-	for pass in 1..=PASSES {
-		let residue = scan(services).await?;
+	LEGACY
+		.into_iter()
+		.try_stream()
+		.try_for_each(|marker| stamp_marker(db, marker))
+		.await
+}
 
-		// The last pass repairs rather than heals, so the dirt-driven
-		// clearing lane still fires on a boot whose heals never settle.
-		if pass < PASSES && heal(services, &residue) {
-			continue;
-		}
+/// Repairs an eligible database without making repair failures fatal to startup.
+///
+/// A database the superseded repair settled has its short-id families checked
+/// once instead, and is repaired only when they disagree. Read-only opens are
+/// skipped, and an outcome is recorded only once it is durable. Legacy markers
+/// wait for that record, so a database whose attempt ends without one stays
+/// eligible on the next start.
+pub(super) async fn fix(services: &Services) {
+	let db = &services.db;
 
-		if repair(services, &residue).await? {
-			global.insert(MARKER, []);
-		}
-
-		break;
+	if settled_before(db).await && settle(services).await {
+		return;
 	}
 
-	Ok(())
+	run(db, async || {
+		services.server.progress.begin(MARKER.name);
+		repair(services).await
+	})
+	.await;
+
+	if stamped(db, MARKER).await.unwrap_or_default() {
+		stamp_legacy(services).await;
+	}
 }
 
-/// Discards auth chains cached before walk completeness was enforced.
+/// Whether the superseded repair settled this database before this one ran.
 ///
-/// A chain truncated at a missing ancestor is well-formed, so no scan
-/// separates it from a whole one and the population goes at once. The
-/// cache is derived and rebuilds on demand.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn clear_chain_cache(services: &Services) {
-	let global = &services.db["global"];
-
-	warn!("Discarding cached auth chains; entries from earlier releases may be truncated.");
-
-	clear_chains(services).await;
-	global.insert(CLEAR_MARKER, []);
+/// The settled form is the superseded marker's empty value beside a recorded
+/// auth chain cache clear; without the clear, the full repair runs and clears
+/// the cache. A decline record, an absent marker or a failed read leaves the
+/// database eligible, and a recorded outcome is left for the runner to honor. A
+/// build that stamped the legacy markers before attempting this repair leaves
+/// the same form when its attempt ended early, and nothing tells the two apart.
+async fn settled_before(db: &Database) -> bool {
+	matches!(stamped(db, MARKER).await, Ok(false))
+		&& matches!(stamped(db, CACHE_CLEARED).await, Ok(true))
+		&& matches!(marker_payload(db, SUPERSEDED).await, Ok(Some(payload)) if payload.is_empty())
 }
 
-/// Deletes every auth chain cache row under one cork.
+/// Writes each absent legacy marker so a rollback never reruns the old repair.
 ///
-/// `Map::clear` deletes key by key and `Map::remove` flushes the WAL per
-/// key when uncorked. It is snapshot-based, so it holds only because
-/// migrations precede the workers that populate the cache.
-pub(super) async fn clear_chains(services: &Services) {
-	let _cork = services.db.cork_and_sync();
+/// Releases before this repair gate their own scan on the marker's presence
+/// alone. Existing values, decline records included, are kept, and a failed
+/// read never counts as absence. A stamp that returns an error is logged, and
+/// the marker stays absent for the next start.
+async fn stamp_legacy(services: &Services) {
+	let db = &services.db;
 
-	services.auth_chain.clear_cache().await;
+	if db.engine.is_read_only() {
+		return;
+	}
+
+	for marker in LEGACY {
+		stamp_absent(db, marker).await;
+	}
 }
 
-/// Stamps both markers on a fresh database.
-///
-/// A fresh database never ran the unserialized allocator and holds no
-/// cached chains, so it has neither residue to scan for nor a cache to
-/// discard.
-pub(super) fn mark_clean(services: &Services) {
-	let global = &services.db["global"];
+async fn stamp_absent(db: &Database, marker: &Marker) {
+	if !matches!(stamped(db, marker).await, Ok(false)) {
+		return;
+	}
 
-	global.insert(MARKER, []);
-	global.insert(CLEAR_MARKER, []);
+	stamp_marker(db, marker)
+		.await
+		.inspect_err(|error| warn!(%marker, %error, "Legacy injectivity marker failed to stamp"))
+		.ok();
 }

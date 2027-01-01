@@ -1,15 +1,10 @@
-use std::{borrow::Cow, net::TcpListener, time::Duration};
+use std::{borrow::Cow, net::TcpListener};
 
 use futures::future::join;
 use quoted_printable::{ParseMode, decode};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use serde_urlencoded::from_str;
-use tokio::{
-	io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-	net::TcpListener as TokioTcpListener,
-	time::{sleep, timeout},
-};
 use tuwunel_core::{
 	Err, Result, err,
 	ruma::{
@@ -18,7 +13,7 @@ use tuwunel_core::{
 	},
 };
 
-use super::Reset;
+use super::{Reset, smtp::capture_email};
 
 pub(super) struct PasswordTokenRequest<'a> {
 	pub(super) client: &'a Client,
@@ -163,10 +158,9 @@ pub(super) async fn request_password_token(
 		.json(&body)
 		.send();
 
-	let message = timeout(Duration::from_secs(10), capture_email(smtp_listener));
-	let (response, message) = join(request, message).await;
+	let (response, message) = join(request, capture_email(smtp_listener)).await;
 	let response = response?;
-	let message = message.map_err(|_| err!("SMTP capture timed out"))??;
+	let message = message?;
 	let status = response.status().as_u16();
 	let response = response.text().await?;
 
@@ -203,64 +197,6 @@ pub(super) async fn request_password_token(
 	assert!(!token.is_empty(), "verification email carried an empty token");
 
 	Ok((sid, token))
-}
-
-async fn capture_email(listener: TcpListener) -> Result<String> {
-	listener.set_nonblocking(true)?;
-
-	let listener = TokioTcpListener::from_std(listener)?;
-	let (stream, _) = listener.accept().await?;
-	let (reader, mut writer) = stream.into_split();
-	let mut lines = BufReader::new(reader).lines();
-
-	writer
-		.write_all(b"220 localhost ESMTP\r\n")
-		.await?;
-
-	loop {
-		let line = lines
-			.next_line()
-			.await?
-			.ok_or_else(|| err!("SMTP client closed before sending a message"))?;
-
-		match line.as_str() {
-			| _ if line.starts_with("EHLO ") || line.starts_with("HELO ") =>
-				writer.write_all(b"250 localhost\r\n").await?,
-			| "DATA" => {
-				writer
-					.write_all(b"354 End data with <CRLF>.<CRLF>\r\n")
-					.await?;
-
-				let mut message = String::with_capacity(1024);
-
-				loop {
-					let line = lines
-						.next_line()
-						.await?
-						.ok_or_else(|| err!("SMTP client closed during message data"))?;
-
-					if line == "." {
-						break;
-					}
-
-					message.push_str(line.strip_prefix("..").unwrap_or(&line));
-					message.push_str("\r\n");
-				}
-
-				writer
-					.write_all(b"250 Message accepted\r\n")
-					.await?;
-
-				return Ok(message);
-			},
-			| "QUIT" => {
-				writer.write_all(b"221 Bye\r\n").await?;
-
-				return Err!("SMTP client quit before sending a message");
-			},
-			| _ => writer.write_all(b"250 OK\r\n").await?,
-		}
-	}
 }
 
 fn validation_link(message: &str) -> Result<Url> {
@@ -432,6 +368,34 @@ pub(super) async fn jwt_password_change(
 	Ok((status, body))
 }
 
+pub(super) async fn password_login(
+	client: &Client,
+	base: &str,
+	user_id: &UserId,
+	password: &str,
+) -> Result<(u16, String)> {
+	let body = json!({
+		"type": "m.login.password",
+		"identifier": {
+			"type": "m.id.user",
+			"user": user_id.as_str(),
+		},
+		"password": password,
+	});
+
+	let response = client
+		.post(format!("{base}/_matrix/client/v3/login"))
+		.header("connection", "close")
+		.json(&body)
+		.send()
+		.await?;
+
+	let status = response.status().as_u16();
+	let body = response.text().await?;
+
+	Ok((status, body))
+}
+
 pub(super) async fn reset_password(
 	client: &Client,
 	base: &str,
@@ -475,28 +439,4 @@ pub(super) async fn reset_password(
 	let body = response.text().await?;
 
 	Ok((status, body))
-}
-
-pub(super) async fn wait_until_ready(client: &Client, base: &str) -> Result {
-	let url = format!("{base}/_matrix/client/versions");
-
-	timeout(Duration::from_secs(10), async {
-		loop {
-			if client
-				.get(&url)
-				.header("connection", "close")
-				.send()
-				.await
-				.is_ok()
-			{
-				break;
-			}
-
-			sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.map_err(|_| err!("server listener did not become ready"))?;
-
-	Ok(())
 }

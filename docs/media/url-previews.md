@@ -10,20 +10,29 @@ The configuration options themselves are listed in the
 
 ## Enabling previews
 
-Previews are off until at least one allowlist names something. With
+URL previews require a build with the `url_preview` feature and at least one
+non-empty allowlist, a list of domains or URLs you permit the server to fetch.
+Every preview request is refused when all three allowlists are empty:
 `url_preview_domain_explicit_allowlist`, `url_preview_domain_contains_allowlist`
-and `url_preview_url_contains_allowlist` all empty, every request is refused
-and the server advertises the `io.element.msc4452.preview_url` capability as
-disabled, which well-behaved clients read as "do not ask".
+and `url_preview_url_contains_allowlist`. A build without the `url_preview`
+feature refuses previews regardless of the allowlists.
+
+In either case, the server advertises the `m.preview_url` capability and its
+unstable name `io.element.msc4452.preview_url` as disabled, which well-behaved
+clients read as "do not ask".
+
+For example, add these domains to the `[global]` section of the configuration
+file your server loads to allow previews of YouTube links:
 
 ```toml
 [global]
 url_preview_domain_explicit_allowlist = ["youtube.com", "www.youtube.com", "youtu.be"]
 ```
 
-Setting any allowlist to `["*"]` allows every URL. That is a large amount of
-attack surface: a client can then ask the server to fetch anything the CIDR
-denylist does not already block. Prefer naming the domains you want.
+> [!WARNING]
+> Setting any allowlist to `["*"]` allows every URL. That is a large amount of
+> attack surface. A client can then ask the server to fetch anything the CIDR
+> denylist does not already block. Prefer naming the domains you want.
 
 ## How a preview is produced
 
@@ -34,7 +43,7 @@ denylist does not already block. Prefer naming the domains you want.
    for `og:` tags, falling back to `twitter:` card tags and then to the
    document `<title>`.
 4. `og:image` is fetched once to measure its dimensions, then staged.
-5. The result is cached for 24 hours.
+5. The result is cached for `url_preview_cache_ttl` seconds.
 
 Only the first `url_preview_max_spider_size` bytes are parsed, so a page that
 puts a large script block ahead of its `<head>` metadata can be cut off
@@ -106,9 +115,20 @@ description rather than the channel name.
 
 ## Refreshing a cached preview
 
-A preview is cached for 24 hours, including an empty one. Changing the user
-agent or the spider size does not clear what is already stored, so a link
-that previewed badly keeps doing so until the entry ages out.
+A preview is cached for `url_preview_cache_ttl` seconds, 24 hours by default,
+including an empty one. Changing the user agent or the spider size does not
+clear what is already stored, so a link that previewed badly keeps doing so
+until the entry ages out.
+
+Raising the setting spares origins in a room whose history is read often, at
+the cost of serving metadata a page has since changed; lowering it does the
+reverse. It costs no unbounded disk either way: previews are metadata living
+in a column capped at 128 MiB that drops its oldest entries once full, and a
+longer lifetime does not copy any more media into storage.
+
+Each entry carries the lifetime in force when it was written, so a change
+applies to previews generated after it, and the column retaining them picks
+up a longer lifetime at the next restart.
 
 To refetch one URL immediately and overwrite its cache entry:
 

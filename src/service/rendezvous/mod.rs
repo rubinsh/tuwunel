@@ -1,4 +1,8 @@
-// RAM fits 4 KiB, minute-lived sessions; restarts end them like OAuth state.
+//! In-memory rendezvous session exchange.
+//!
+//! The service holds short-lived client rendezvous payloads, conditional validators, recorded
+//! transactions, and per-client rate-limit buckets. Sessions are bounded in count and intentionally
+//! disappear on restart.
 
 use std::{
 	cmp::max,
@@ -12,7 +16,10 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
 use bytes::Bytes;
 use http::StatusCode;
-use ruma::api::error::{ErrorKind, LimitExceededErrorData};
+use ruma::{
+	OwnedTransactionId, TransactionId,
+	api::error::{ErrorKind, LimitExceededErrorData},
+};
 use tuwunel_core::{
 	Error, Result,
 	arrayvec::ArrayString,
@@ -20,11 +27,23 @@ use tuwunel_core::{
 	utils::{hash::sha256::concat, rand::string_array, time::duration_since_epoch},
 };
 
+/// Fixed-capacity identifier for a rendezvous session.
+///
+/// New sessions receive a random 32-character ASCII identifier.
 pub type SessionId = ArrayString<SESSION_ID_LENGTH>;
+
+/// Quoted HTTP entity tag for rendezvous payload state.
+///
+/// The fixed capacity holds the encoded digest and its surrounding quotation marks.
 pub type Etag = ArrayString<ETAG_LENGTH>;
 type Sessions = BTreeMap<SessionId, Session>;
 type Ratelimiter = Mutex<HashMap<IpAddr, (Instant, f64)>>;
+type Transactions = Vec<(OwnedTransactionId, Etag)>;
 
+/// Stores bounded rendezvous sessions and request rate-limit state.
+///
+/// Both stores are process-local and shared through locks. Expired sessions are removed lazily
+/// during creation, retrieval, or conditional mutation.
 pub struct Service {
 	sessions: RwLock<Sessions>,
 	// At most 4096 short-lived per-IP buckets.
@@ -32,42 +51,85 @@ pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 }
 
+/// Complete process-local state for one rendezvous session.
+///
+/// Creation time determines capacity eviction, while modification and expiration times drive HTTP
+/// metadata and lifecycle decisions.
 struct Session {
 	data: Bytes,
 	etag: Etag,
 	created: SystemTime,
 	last_modified: SystemTime,
 	expires_at: SystemTime,
+	transactions: Transactions,
 }
 
+/// HTTP metadata associated with a rendezvous payload.
+///
+/// The entity tag and modification time identify the current representation. Expiration determines
+/// how long the session remains active.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Meta {
+	/// Quoted entity tag for conditional requests.
 	pub etag: Etag,
+
+	/// Absolute time at which the session expires.
 	pub expires_at: SystemTime,
+
+	/// Last payload modification time.
 	pub last_modified: SystemTime,
 }
 
+/// Outcome of retrieving a rendezvous session.
+///
+/// A matching conditional validator returns metadata without cloning the payload. Missing and
+/// expired sessions share the not-found outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Get {
+	/// Current payload and its HTTP metadata.
 	Data {
+		/// Opaque rendezvous payload.
 		data: Bytes,
+
+		/// Metadata describing the returned representation.
 		meta: Meta,
 	},
+
+	/// Metadata for a representation matching the request validator.
 	NotModified(Meta),
+
+	/// Session was absent or expired.
 	NotFound,
 }
 
+/// Outcome of conditionally replacing a rendezvous payload.
+///
+/// Accepted updates return the metadata of the state they settled on, including idempotent
+/// retries. Each transport defines what counts as a retry, and any other stale validator returns
+/// the existing metadata as a precondition failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Put {
+	/// Replacement or idempotent retry was accepted.
 	Accepted(Meta),
+
+	/// Validator was stale and the request was not a retry.
 	PreconditionFailed(Meta),
+
+	/// Session was absent or expired, or a send past its record bound ended it.
 	NotFound,
 }
 
-#[derive(Clone, Copy)]
-enum Validator<'a> {
-	Etag(&'a str),
-	SequenceToken(&'a str),
+/// A single send attempt under a sequence token.
+///
+/// The transaction ID identifies a retry of the attempt within its session, and a client changing
+/// the token or the payload makes a new attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct Attempt<'a> {
+	/// Client-chosen identifier, scoped to the rendezvous session.
+	pub txn_id: &'a TransactionId,
+
+	/// Unquoted token of the state this attempt replaces.
+	pub sequence_token: &'a str,
 }
 
 const SESSION_ID_LENGTH: usize = 32;
@@ -77,6 +139,7 @@ const MILLIS_PER_SECOND: u64 = 1000;
 const MAX_HTTP_DATE_SECONDS: u64 = 253_402_300_799;
 const MONOTONIC_STEP: Duration = Duration::from_millis(1);
 const RATELIMIT_MAP_CAP: usize = 4096;
+const MAX_TRANSACTIONS: usize = 100;
 
 #[cfg(test)]
 mod tests;
@@ -93,11 +156,15 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
+/// Charges one request against a client's rendezvous rate-limit bucket.
+///
+/// Buckets refill at the configured rate up to the configured burst size. A depleted bucket returns
+/// a limit-exceeded request error, and the per-client table remains bounded.
 #[implement(Service)]
 pub fn check_rate_limit(&self, client: IpAddr) -> Result {
 	let config = &self.services.server.config;
-	let rate = f64::from(config.rendezvous_rc_per_second.max(1));
-	let burst = f64::from(config.rendezvous_rc_burst_count.max(1));
+	let rate = f64::from(config.rendezvous.rc_per_second.max(1));
+	let burst = f64::from(config.rendezvous.rc_burst_count.max(1));
 
 	check_bucket_at(&self.ratelimiter, client, rate, burst, Instant::now())
 }
@@ -156,12 +223,21 @@ fn check_bucket_at(
 	Ok(())
 }
 
+/// Creates a rendezvous session for an opaque payload.
+///
+/// Expired sessions are pruned first, then the oldest live sessions are evicted to honor the
+/// configured capacity, with an effective minimum of one. The returned metadata describes the
+/// newly stored representation.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
 #[implement(Service)]
 pub fn create(&self, data: Bytes) -> (SessionId, Meta) {
 	let config = &self.services.server.config;
-	let ttl = Duration::from_secs(config.rendezvous_session_ttl);
+	let ttl = Duration::from_secs(config.rendezvous.session_ttl);
 
-	self.create_at(data, SystemTime::now(), ttl, config.rendezvous_max_sessions)
+	self.create_at(data, SystemTime::now(), ttl, config.rendezvous.max_sessions)
 }
 
 #[implement(Service)]
@@ -178,7 +254,7 @@ fn create_at(
 
 	let mut sessions = self.sessions.write().expect("locked for writing");
 
-	sessions.retain(|_, session| session.expires_at > now);
+	sessions.retain(|_, session| session.is_live(now));
 	while sessions.contains_key(id.as_str()) {
 		id = string_array::<SESSION_ID_LENGTH>();
 	}
@@ -201,6 +277,7 @@ fn create_at(
 		created: now,
 		last_modified: now,
 		expires_at,
+		transactions: Transactions::new(),
 	};
 
 	let meta = session.meta();
@@ -210,6 +287,14 @@ fn create_at(
 	(id, meta)
 }
 
+/// Retrieves a rendezvous payload with optional entity-tag validation.
+///
+/// A matching tag or wildcard returns [`Get::NotModified`]; otherwise a live session returns its
+/// data. Expired sessions are removed and reported as not found.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
 #[implement(Service)]
 pub fn get(&self, id: &str, if_none_match: Option<&str>) -> Get {
 	self.get_at(id, if_none_match, SystemTime::now())
@@ -221,7 +306,7 @@ fn get_at(&self, id: &str, if_none_match: Option<&str>, now: SystemTime) -> Get 
 		let sessions = self.sessions.read().expect("locked for reading");
 
 		match sessions.get(id) {
-			| Some(session) if session.expires_at > now => {
+			| Some(session) if session.is_live(now) => {
 				return get_outcome(session, if_none_match);
 			},
 			| Some(_) => {},
@@ -232,7 +317,7 @@ fn get_at(&self, id: &str, if_none_match: Option<&str>, now: SystemTime) -> Get 
 	let mut sessions = self.sessions.write().expect("locked for writing");
 	if sessions
 		.get(id)
-		.is_some_and(|session| session.expires_at <= now)
+		.is_some_and(|session| !session.is_live(now))
 	{
 		sessions.remove(id);
 
@@ -244,86 +329,150 @@ fn get_at(&self, id: &str, if_none_match: Option<&str>, now: SystemTime) -> Get 
 		.map_or(Get::NotFound, |session| get_outcome(session, if_none_match))
 }
 
+/// Conditionally replaces a rendezvous payload using a quoted entity tag.
+///
+/// A matching validator stores the new payload and advances its metadata. A stale validator accepts
+/// identical data as a retry that only refreshes expiration, and rejects different data with the
+/// current metadata.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
 #[implement(Service)]
 pub fn put(&self, id: &str, if_match: &str, data: Bytes) -> Put {
-	let ttl = Duration::from_secs(self.services.server.config.rendezvous_session_ttl);
+	let ttl = Duration::from_secs(self.services.server.config.rendezvous.session_ttl);
 
 	self.put_at(id, if_match, data, SystemTime::now(), ttl)
 }
 
 #[implement(Service)]
 fn put_at(&self, id: &str, if_match: &str, data: Bytes, now: SystemTime, ttl: Duration) -> Put {
-	self.put_with_at(id, Validator::Etag(if_match), data, now, ttl)
+	self.update_at(id, now, |session| {
+		match etag_matches(if_match, &session.etag) {
+			| true => session.replace(id, data, now),
+			| false if data == session.data => {},
+			| false => return Put::PreconditionFailed(session.meta()),
+		}
+
+		session.expires_at = expires_at(now, ttl);
+
+		Put::Accepted(session.meta())
+	})
+}
+
+/// Conditionally replaces a rendezvous payload for one send attempt.
+///
+/// A transaction the session has recorded returns its recorded token and changes nothing. Otherwise
+/// the sequence token must match, whatever the data, and a replacement records the transaction.
+/// Records last for the session's lifetime; a send past the record bound ends the session and
+/// returns [`Put::NotFound`]. No send moves the expiry set at creation.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
+#[implement(Service)]
+pub fn put_token(&self, id: &str, attempt: Attempt<'_>, data: Bytes) -> Put {
+	self.put_token_at(id, attempt, data, SystemTime::now())
 }
 
 #[implement(Service)]
-pub fn put_token(&self, id: &str, sequence_token: &str, data: Bytes) -> Put {
-	let ttl = Duration::from_secs(self.services.server.config.rendezvous_session_ttl);
+fn put_token_at(&self, id: &str, attempt: Attempt<'_>, data: Bytes, now: SystemTime) -> Put {
+	self.update_at(id, now, |session| match session.recorded(attempt.txn_id) {
+		| Some(recorded) => Put::Accepted(recorded),
+		| None if attempt.sequence_token != etag_value(&session.etag) =>
+			Put::PreconditionFailed(session.meta()),
+		| None if session.transactions.len() >= MAX_TRANSACTIONS => {
+			// Expired now, so every later lookup finds the session gone.
+			session.expires_at = UNIX_EPOCH;
 
-	self.put_token_at(id, sequence_token, data, SystemTime::now(), ttl)
+			Put::NotFound
+		},
+		| None => {
+			session.replace(id, data, now);
+			session.record(attempt.txn_id);
+
+			Put::Accepted(session.meta())
+		},
+	})
 }
 
+/// Runs a conditional update on a live session at a supplied time.
+///
+/// An expired session is removed and reported as not found before the update can see it.
 #[implement(Service)]
-fn put_token_at(
-	&self,
-	id: &str,
-	sequence_token: &str,
-	data: Bytes,
-	now: SystemTime,
-	ttl: Duration,
-) -> Put {
-	self.put_with_at(id, Validator::SequenceToken(sequence_token), data, now, ttl)
-}
-
-#[implement(Service)]
-fn put_with_at(
-	&self,
-	id: &str,
-	validator: Validator<'_>,
-	data: Bytes,
-	now: SystemTime,
-	ttl: Duration,
-) -> Put {
+fn update_at<Update>(&self, id: &str, now: SystemTime, update: Update) -> Put
+where
+	Update: FnOnce(&mut Session) -> Put,
+{
 	let mut sessions = self.sessions.write().expect("locked for writing");
 
 	if sessions
 		.get(id)
-		.is_some_and(|session| session.expires_at <= now)
+		.is_some_and(|session| !session.is_live(now))
 	{
 		sessions.remove(id);
 
 		return Put::NotFound;
 	}
 
-	let Some(session) = sessions.get_mut(id) else {
-		return Put::NotFound;
-	};
-
-	if !validator.matches(&session.etag) {
-		if data != session.data {
-			return Put::PreconditionFailed(session.meta());
-		}
-
-		session.expires_at = expires_at(now, ttl);
-
-		return Put::Accepted(session.meta());
-	}
-
-	let created = session.created;
-	let last_modified = next_last_modified(now, session.last_modified);
-	let expires_at = expires_at(now, ttl);
-
-	*session = Session {
-		etag: etag(id, &data, last_modified),
-		data,
-		created,
-		last_modified,
-		expires_at,
-	};
-
-	Put::Accepted(session.meta())
+	sessions.get_mut(id).map_or(Put::NotFound, update)
 }
 
+/// Looks up the outcome recorded for a transaction of a live session.
+///
+/// A caller can answer a retried send before validating its request. [`Self::put_token`] checks the
+/// record again under the write lock, which settles two racing retries.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
+#[implement(Service)]
+pub fn recorded(&self, id: &str, txn_id: &TransactionId) -> Option<Meta> {
+	self.recorded_at(id, txn_id, SystemTime::now())
+}
+
+#[implement(Service)]
+fn recorded_at(&self, id: &str, txn_id: &TransactionId, now: SystemTime) -> Option<Meta> {
+	self.sessions
+		.read()
+		.expect("locked for reading")
+		.get(id)
+		.filter(|session| session.is_live(now))
+		.and_then(|session| session.recorded(txn_id))
+}
+
+#[implement(Session)]
+fn recorded(&self, txn_id: &TransactionId) -> Option<Meta> {
+	self.transactions
+		.iter()
+		.find(|(recorded, _)| recorded == txn_id)
+		.map(|(_, etag)| Meta { etag: *etag, ..self.meta() })
+}
+
+#[implement(Session)]
+fn replace(&mut self, id: &str, data: Bytes, now: SystemTime) {
+	self.last_modified = next_last_modified(now, self.last_modified);
+	self.etag = etag(id, &data, self.last_modified);
+	self.data = data;
+}
+
+#[implement(Session)]
+fn record(&mut self, txn_id: &TransactionId) {
+	self.transactions
+		.push((txn_id.to_owned(), self.etag));
+}
+
+#[implement(Session)]
+#[inline]
+fn is_live(&self, now: SystemTime) -> bool { self.expires_at > now }
+
+/// Deletes a rendezvous session regardless of expiration.
+///
+/// The return value reports whether any stored session was removed, including an expired one.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
 #[implement(Service)]
 pub fn delete(&self, id: &str) -> bool {
 	self.sessions
@@ -333,6 +482,13 @@ pub fn delete(&self, id: &str) -> bool {
 		.is_some()
 }
 
+/// Deletes a rendezvous session and reports whether it was active.
+///
+/// Expired sessions are still removed but return `false`. An absent session also returns `false`.
+///
+/// # Panics
+///
+/// Panics if the session lock has been poisoned.
 #[implement(Service)]
 pub fn delete_if_active(&self, id: &str) -> bool {
 	self.delete_if_active_at(id, SystemTime::now())
@@ -344,9 +500,16 @@ fn delete_if_active_at(&self, id: &str, now: SystemTime) -> bool {
 		.write()
 		.expect("locked for writing")
 		.remove(id)
-		.is_some_and(|session| session.expires_at > now)
+		.is_some_and(|session| session.is_live(now))
 }
 
+/// Returns the unquoted sequence token for this representation.
+///
+/// The token is the digest value contained by the HTTP entity tag.
+///
+/// # Panics
+///
+/// Panics if [`Self::etag`] does not contain matching quotation marks.
 #[implement(Meta)]
 #[must_use]
 #[inline]
@@ -359,6 +522,9 @@ fn etag_value(etag: &Etag) -> &str {
 		.expect("ETag is quoted")
 }
 
+/// Returns the remaining lifetime of the session.
+///
+/// Expired sessions report [`Duration::ZERO`] rather than a negative duration.
 #[implement(Meta)]
 #[must_use]
 #[inline]
@@ -371,22 +537,13 @@ fn expires_in_at(&self, now: SystemTime) -> Duration {
 		.unwrap_or_default()
 }
 
-impl Session {
-	fn meta(&self) -> Meta {
-		Meta {
-			etag: self.etag,
-			expires_at: self.expires_at,
-			last_modified: self.last_modified,
-		}
-	}
-}
-
-impl Validator<'_> {
-	fn matches(self, stored: &Etag) -> bool {
-		match self {
-			| Self::Etag(candidate) => etag_matches(candidate, stored),
-			| Self::SequenceToken(candidate) => candidate == etag_value(stored),
-		}
+#[implement(Session)]
+#[inline]
+fn meta(&self) -> Meta {
+	Meta {
+		etag: self.etag,
+		expires_at: self.expires_at,
+		last_modified: self.last_modified,
 	}
 }
 

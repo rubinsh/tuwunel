@@ -39,7 +39,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tuwunel::{Args, Runtime, Server, async_run, async_stop};
-use tuwunel_core::{Err, Result, err, ruma::UserId, ruma::device_id};
+use tuwunel_core::{
+	Err, Result, err,
+	ruma::{UserId, device_id},
+};
 use tuwunel_service::Services;
 
 mod protected_gateway;
@@ -153,8 +156,8 @@ async fn verify_pinned_delivery(
 		.await
 		.map_err(|_| {
 			err!(
-				"the pinned notification never arrived; the route did not deliver over TLS \
-				 to the pinned address"
+				"the pinned notification never arrived; the route did not deliver over TLS to \
+				 the pinned address"
 			)
 		})?
 		.ok_or_else(|| err!("the stub gateway closed"))?;
@@ -214,8 +217,8 @@ async fn verify_near_misses(services: &Services, port: u16, rx: &mut CaptureRx) 
 		| Err(TryRecvError::Empty) => Ok(()),
 		| Err(TryRecvError::Disconnected) => Err!("the stub gateway closed"),
 		| Ok((path, _)) => Err!(
-			"a near-miss URL reached the gateway at {path}; it inherited the protected \
-			 route instead of being refused by the denylist"
+			"a near-miss URL reached the gateway at {path}; it inherited the protected route \
+			 instead of being refused by the denylist"
 		),
 	}
 }

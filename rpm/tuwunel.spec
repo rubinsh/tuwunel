@@ -1,5 +1,5 @@
-# The binary is built with the toolchain pinned by rust-toolchain.toml and
-# stripped by the release profile, so no usable debuginfo is produced.
+# The binary is built with the current stable Rust toolchain and stripped
+# by the release profile, so no usable debuginfo is produced.
 %global debug_package %{nil}
 
 # Pass --without selinux for chroots lacking selinux-policy-devel.
@@ -7,7 +7,7 @@
 %global selinuxtype targeted
 
 Name:           tuwunel
-Version:        1.9.0
+Version:        2.1.1
 Release:        1%{?dist}
 Summary:        High performance Matrix homeserver written in Rust
 License:        Apache-2.0
@@ -35,6 +35,12 @@ BuildRequires:  findutils
 
 Requires:       ca-certificates
 Requires(pre):  shadow-utils
+# Two homeservers of this lineage cannot share the database directory this
+# package claims, and installing one over the other silently would leave the
+# running server's data behind. Removing the other package first is the
+# supported path, and its database is adopted on install.
+Conflicts:      conduwuit
+Conflicts:      matrix-conduit
 %if %{with selinux}
 Requires:       (%{name}-selinux if selinux-policy-%{selinuxtype})
 %endif
@@ -66,19 +72,18 @@ bzip2 -9 rpm/selinux/tuwunel.pp
 # rpmbuild exports distribution build flags which break the build scripts
 # of vendored C dependencies; the cargo release profile governs instead.
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS RUSTFLAGS
-# The distribution toolchain is generally older than the pin in
-# rust-toolchain.toml, so the pinned toolchain is installed with rustup.
-# This requires the COPR project setting "Enable internet access during
-# builds" to be on.
+# Packages ship on the current stable release, installed with rustup;
+# rust-toolchain.toml pins only the minimum supported version, which is
+# what CI tests against. This requires the COPR project setting "Enable
+# internet access during builds" to be on.
 export RUSTUP_HOME="%{_builddir}/rustup"
 export CARGO_HOME="%{_builddir}/cargo"
-channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain "$channel"
+    | sh -s -- -y --profile minimal --default-toolchain stable
 export PATH="$CARGO_HOME/bin:$PATH"
-# Overriding via the environment skips the extra components and cross
-# targets listed in rust-toolchain.toml.
-export RUSTUP_TOOLCHAIN="$channel"
+# Overriding via the environment bypasses rust-toolchain.toml, and with it
+# the extra components and cross targets it lists.
+export RUSTUP_TOOLCHAIN=stable
 cargo build --release --locked
 
 %install
@@ -87,6 +92,8 @@ install -Dpm 0640 tuwunel-example.toml %{buildroot}%{_sysconfdir}/tuwunel/tuwune
 install -Dpm 0644 rpm/tuwunel.service %{buildroot}%{_unitdir}/tuwunel.service
 install -Dpm 0644 rpm/tuwunel.socket %{buildroot}%{_unitdir}/tuwunel.socket
 install -Dpm 0644 rpm/sysusers %{buildroot}%{_sysusersdir}/tuwunel.conf
+install -Dpm 0755 rpm/adopt-legacy-database \
+    %{buildroot}%{_libexecdir}/tuwunel/adopt-legacy-database
 install -dm 0740 %{buildroot}%{_sharedstatedir}/tuwunel
 %if %{with selinux}
 install -Dpm 0644 rpm/selinux/tuwunel.pp.bz2 \
@@ -104,9 +111,10 @@ exit 0
 
 %post
 %systemd_post tuwunel.service
-# Compatibility locations for databases created by predecessor packages.
-test -e /var/lib/matrix-conduit || ln -s %{_sharedstatedir}/tuwunel /var/lib/matrix-conduit || :
-test -e /var/lib/conduwuit || ln -s %{_sharedstatedir}/tuwunel /var/lib/conduwuit || :
+# Adopt a predecessor package's database, leaving a symlink where it was.
+# Never raised: the package is installed and correct whether or not a previous
+# database was found, and the command can be run again by hand.
+%{_libexecdir}/tuwunel/adopt-legacy-database || :
 
 %preun
 # The socket is never preset in %%post, so socket activation stays opt-in; it is
@@ -141,6 +149,8 @@ fi
 %{_unitdir}/tuwunel.service
 %{_unitdir}/tuwunel.socket
 %{_sysusersdir}/tuwunel.conf
+%dir %{_libexecdir}/tuwunel
+%{_libexecdir}/tuwunel/adopt-legacy-database
 %dir %attr(0740, tuwunel, tuwunel) %{_sharedstatedir}/tuwunel
 
 %if %{with selinux}

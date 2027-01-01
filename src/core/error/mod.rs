@@ -15,11 +15,26 @@ use std::{
 	any::Any,
 	borrow::Cow,
 	convert::Infallible,
+	io::ErrorKind as IoErrorKind,
 	sync::{Mutex, PoisonError},
+	time::Duration,
 };
 
+// Aliased so the qualified spellings stay clean under unused_qualifications.
+use http::StatusCode as HttpStatusCode;
+use ruma::api::error::{
+	ErrorKind as MatrixErrorKind, LimitExceededErrorData, RetryAfter, UnknownTokenErrorData,
+};
+
+use self::response::ruma_error_kind;
 pub use self::{err::visit, log::*};
-use crate::utils::{assert_ref_unwind_safe, assert_send, assert_sync, assert_unwind_safe};
+use crate::{
+	implement,
+	utils::{
+		assert_ref_unwind_safe, assert_send, assert_sync, assert_unwind_safe,
+		time::retry_after_delay,
+	},
+};
 
 /// Unifies failures raised by the core crate.
 ///
@@ -128,13 +143,6 @@ pub enum Error {
 	/// text is forwarded unchanged.
 	#[error(transparent)]
 	CapacityError(#[from] arrayvec::CapacityError),
-
-	/// Reports failure to parse Cargo manifest data.
-	///
-	/// Automatic conversion preserves the original source error. Its display
-	/// text is forwarded unchanged.
-	#[error(transparent)]
-	CargoToml(#[from] cargo_toml::Error),
 
 	/// Reports a command-line parsing or presentation failure.
 	///
@@ -364,12 +372,10 @@ pub enum Error {
 	#[error("There was a problem with the '{0}' directive in your configuration: {1}")]
 	Config(&'static str, Cow<'static, str>),
 
-	/// Reports a resource conflict.
-	///
-	/// This variant currently represents an already occupied room alias. HTTP
-	/// response mapping emits a conflict status.
+	/// Reports a resource conflict, such as an occupied room alias or an action
+	/// on a finalised delayed event, which answers with a conflict status.
 	#[error("{0}")]
-	Conflict(Cow<'static, str>), // This is only needed for when a room alias already exists
+	Conflict(Cow<'static, str>),
 
 	/// Reports an invalid Matrix content-disposition header.
 	///
@@ -384,6 +390,14 @@ pub enum Error {
 	/// client-facing output. Database failures default to an internal status.
 	#[error("{0}")]
 	Database(Cow<'static, str>),
+
+	/// Reports a destination the IP range denylist refuses before any request.
+	///
+	/// The server name, or the route it resolved to, is a denied address, so
+	/// nothing was sent. Response mapping treats it as an internal failure;
+	/// a caller with the request's context can classify the refusal.
+	#[error("{0}")]
+	DeniedDestination(Cow<'static, str>),
 
 	/// Reports use of a feature disabled by server configuration.
 	///
@@ -463,6 +477,14 @@ pub enum Error {
 	#[error("{0}: {1}")]
 	Request(ruma::api::error::ErrorKind, Cow<'static, str>, http::StatusCode),
 
+	/// Carries a client error whose HTTP status is authoritative.
+	///
+	/// `Request` treats a bad-request status as unset and lets the kind promote
+	/// it. Use this variant where a specification mandates a status the
+	/// promotion table would override.
+	#[error("{0}: {1}")]
+	RequestStatus(MatrixErrorKind, Cow<'static, str>, http::StatusCode),
+
 	/// Reports a structured Matrix API error.
 	///
 	/// Automatic conversion preserves the Ruma status, kind, and message.
@@ -526,6 +548,30 @@ impl Error {
 		crate::err!(Database(error!("{message}")))
 	}
 
+	/// Constructs the `M_UNKNOWN_TOKEN` error refusing an access or refresh
+	/// token.
+	///
+	/// `soft_logout` tells the client it may log in again on the same device,
+	/// keeping its session, rather than starting over.
+	#[must_use]
+	pub fn unknown_token(soft_logout: bool, message: &'static str) -> Self {
+		let kind = MatrixErrorKind::UnknownToken(UnknownTokenErrorData { soft_logout });
+
+		Self::BadRequest(kind, message)
+	}
+
+	/// Constructs the `M_LIMIT_EXCEEDED` error asking the sender to wait.
+	///
+	/// A `retry_after` becomes the error's `Retry-After` delay, which
+	/// [`Error::retry_after`] reads back.
+	#[must_use]
+	pub fn limit_exceeded(retry_after: Option<Duration>, message: &'static str) -> Self {
+		let retry_after = retry_after.map(RetryAfter::Delay);
+		let kind = MatrixErrorKind::LimitExceeded(LimitExceededErrorData { retry_after });
+
+		Self::Request(kind, message.into(), HttpStatusCode::TOO_MANY_REQUESTS)
+	}
+
 	/// Produces an error message safe for public responses.
 	///
 	/// Database and I/O details are replaced with generic text to avoid leaking
@@ -559,18 +605,18 @@ impl Error {
 	pub fn kind(&self) -> ruma::api::error::ErrorKind {
 		use ruma::api::error::{
 			ErrorKind,
-			ErrorKind::{FeatureDisabled, NotJson, Unknown},
+			ErrorKind::{FeatureDisabled, InvalidParam, NotJson, Unknown},
 		};
 
-		match self {
-			| Self::FeatureDisabled(..) => FeatureDisabled,
-			| Self::CanonicalJson(..) | Self::Json(..) => NotJson,
-			| Self::AuthCheck(..) => ErrorKind::forbidden(),
-			| Self::BadRequest(kind, ..) | Self::Request(kind, ..) => kind.clone(),
-			| Self::Federation(_, error) | Self::Ruma(error) =>
-				response::ruma_error_kind(error).clone(),
-			| _ => Unknown,
-		}
+		self.carried_kind()
+			.cloned()
+			.unwrap_or_else(|| match self {
+				| Self::FeatureDisabled(..) => FeatureDisabled,
+				| Self::CanonicalJson(..) | Self::Json(..) => NotJson,
+				| Self::AuthCheck(..) => ErrorKind::forbidden(),
+				| Self::Path(rejection) if rejection.status().is_client_error() => InvalidParam,
+				| _ => Unknown,
+			})
 	}
 
 	/// Returns the HTTP status represented by this error.
@@ -583,7 +629,7 @@ impl Error {
 
 		match self {
 			| Self::AuthCheck(..) => StatusCode::FORBIDDEN,
-			| Self::Conflict(_) => StatusCode::CONFLICT, // room alias exists
+			| Self::Conflict(_) => StatusCode::CONFLICT,
 			| Self::Federation(_, error) | Self::Ruma(error) => error.status_code,
 			| Self::FeatureDisabled(..)
 			| Self::CanonicalJson(..)
@@ -593,7 +639,8 @@ impl Error {
 			| Self::BadRequest(kind, ..) => response::bad_request_code(kind),
 			| Self::Request(kind, _, code) => response::status_code(kind, *code),
 			| Self::Io(error) => response::io_error_code(error.kind()),
-			| Self::HttpJson(code, ..) => *code,
+			| Self::HttpJson(code, ..) | Self::RequestStatus(.., code) => *code,
+			| Self::Path(rejection) => rejection.status(),
 			| Self::Reqwest(error) => error
 				.status()
 				.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -608,6 +655,77 @@ impl Error {
 	/// nested `Option`.
 	#[inline]
 	pub fn is_not_found(&self) -> bool { self.status_code() == http::StatusCode::NOT_FOUND }
+
+	/// Tests whether this is a potentially transient I/O failure.
+	///
+	/// Interrupted, busy, timed-out, incomplete, and unclassified I/O failures
+	/// may succeed on retry. Missing data, corruption, and invalid input do not
+	/// qualify.
+	#[inline]
+	pub fn is_transient_io(&self) -> bool {
+		matches!(
+			self,
+			Self::Io(error) if matches!(
+				error.kind(),
+				IoErrorKind::Interrupted
+					| IoErrorKind::ResourceBusy
+					| IoErrorKind::TimedOut
+					| IoErrorKind::WouldBlock
+					| IoErrorKind::Other
+			)
+		)
+	}
+
+	/// Tests whether this error is a missing record rather than any 404.
+	///
+	/// Only `Request` with the `NotFound` kind matches, which is what the
+	/// database returns for an absent key. An I/O not-found and every other
+	/// error mapping to 404 do not, so a storage fault never reads as absence.
+	#[inline]
+	pub fn is_missing(&self) -> bool {
+		matches!(self, Self::Request(MatrixErrorKind::NotFound, ..))
+	}
+
+	/// Returns the wait a rate-limited error asks for, counted from now.
+	///
+	/// Only the `LimitExceeded` kind carrying a `Retry-After` has one, whether
+	/// raised here or decoded from a remote's response. A date already past
+	/// asks for `Duration::ZERO`.
+	pub fn retry_after(&self) -> Option<Duration> {
+		let MatrixErrorKind::LimitExceeded(data) = self.carried_kind()? else {
+			return None;
+		};
+
+		data.retry_after.map(retry_after_delay)
+	}
+
+	/// Tests whether this error reports an interrupted operation.
+	///
+	/// [`Server::check_running`] produces this shape once shutdown begins, so a
+	/// caller can tell work abandoned at a cancellation point from work that
+	/// genuinely failed. It matches the I/O variant only, so a layer that
+	/// rewraps the error into another variant hides the cancellation.
+	///
+	/// [`Server::check_running`]: crate::Server::check_running
+	#[inline]
+	pub fn is_interrupted(&self) -> bool {
+		matches!(self, Self::Io(error) if error.kind() == IoErrorKind::Interrupted)
+	}
+}
+
+/// Returns the Matrix error kind this error was built or received with.
+///
+/// Local request errors and a remote's decoded error carry one; every other
+/// variant has its kind derived by [`Error::kind`] instead.
+#[implement(Error)]
+fn carried_kind(&self) -> Option<&MatrixErrorKind> {
+	match self {
+		| Self::BadRequest(kind, ..)
+		| Self::Request(kind, ..)
+		| Self::RequestStatus(kind, ..) => Some(kind),
+		| Self::Federation(_, error) | Self::Ruma(error) => Some(ruma_error_kind(error)),
+		| _ => None,
+	}
 }
 
 impl std::fmt::Debug for Error {

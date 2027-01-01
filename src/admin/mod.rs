@@ -1,3 +1,5 @@
+// Headroom outside CI's Cargo builds, which keep rustc's default as the alarm.
+#![cfg_attr(not(tuwunel_strict_depth), recursion_limit = "256")]
 #![expect(clippy::too_many_arguments)]
 
 pub(crate) mod admin;
@@ -8,7 +10,10 @@ pub(crate) mod utils;
 
 pub(crate) mod appservice;
 pub(crate) mod debug;
+#[path = "debug/event_fetcher/mod.rs"]
+mod event_fetcher;
 pub(crate) mod federation;
+pub(crate) mod integrity;
 pub(crate) mod media;
 pub(crate) mod query;
 pub(crate) mod room;

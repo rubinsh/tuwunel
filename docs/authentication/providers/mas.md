@@ -44,7 +44,7 @@ clients:
     client_auth_method: client_secret_post
     client_secret: <oauth_client_secret>
     redirect_uris:
-      - https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM
+      - https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM
 ```
 
 MAS requires a statically configured `client_id` to be a ULID, which is 26
@@ -59,13 +59,17 @@ for the complete client schema.
 
 ### Configure Tuwunel
 
+Add the following provider entry to your Tuwunel configuration file. If you
+use a reverse proxy, configure it to forward `/_tuwunel/` to Tuwunel so the
+browser can return from MAS after login.
+
 ```toml
 [[global.identity_provider]]
 brand = "MAS"
 client_id = "01J44Q10GR4AMTFZEEF936DTCM"
 client_secret = "<oauth_client_secret>"
 issuer_url = "https://auth.example.com"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 scope = ["openid"]
 ```
 
@@ -131,11 +135,12 @@ incorrect secret receives `403 Forbidden`.
 
 Treat `mas_secret` as an administrator credential. It authorizes MAS to create,
 update, lock, unlock, deactivate, reactivate, and erase users; replace verified
-email bindings; change profiles; create, rename, delete, and reconcile devices;
-and grant bounded authorization for cross-signing key replacement. Keep the API
-on a restricted network path where possible and replace the secret if it is
-disclosed. The routes remain registered when `mas_secret` is unset, but every
-request to them receives `403 Forbidden`.
+email bindings; change profiles; create and rename devices; delete devices
+that hold no session Tuwunel issued; and grant bounded authorization for
+cross-signing key replacement. Keep the API on a restricted network path where
+possible and replace the secret if it is disclosed. The routes remain
+registered when `mas_secret` is unset, but every request to them receives
+`403 Forbidden`.
 
 Provisioning jobs also require a MAS worker. The normal `mas-cli server` command
 starts one. Deployments that run the MAS HTTP service without its bundled worker
@@ -158,8 +163,8 @@ Tuwunel implements all twelve routes used by MAS's modern homeserver client:
 | Profiles | `POST` | `/_synapse/mas/unset_displayname` | Remove an account's display name. |
 | Devices | `POST` | `/_synapse/mas/upsert_device` | Create a device, or update its display name when supplied. |
 | Devices | `POST` | `/_synapse/mas/update_device_display_name` | Replace an existing device's display name. |
-| Devices | `POST` | `/_synapse/mas/delete_device` | Remove a device from the account. |
-| Devices | `POST` | `/_synapse/mas/sync_devices` | Reconcile the local device inventory to the set supplied by MAS. |
+| Devices | `POST` | `/_synapse/mas/delete_device` | Remove a device from the account, unless it holds a session Tuwunel issued or is the dehydrated device. |
+| Devices | `POST` | `/_synapse/mas/sync_devices` | Reconcile the local device inventory to the set supplied by MAS, keeping devices that hold a session Tuwunel issued and the dehydrated device. |
 | Cross-signing | `POST` | `/_synapse/mas/allow_cross_signing_reset` | Grant bounded authorization for cross-signing key replacement. |
 
 These are unversioned implementation endpoints intended only for MAS. Setting
@@ -176,20 +181,27 @@ administration routes it serves.
 
 ## Match MAS-provisioned users
 
-Ensure the MAS worker finishes provisioning each account before that user's
-first SSO login. Configure the same self-hosted MAS identity provider as trusted
-so its `username` claim can match the existing account:
+Wait for the MAS worker to provision each user's account before their first
+single sign-on (SSO) login.
+
+> [!WARNING]
+> Enable trusted mode only if you self-host and fully control the MAS instance
+> at `issuer_url` and it provisions accounts on this server. A trusted provider
+> can grant access to an existing Matrix account by returning its localpart
+> (the username portion of its Matrix user ID). Tuwunel skips names that
+> `registration.forbidden_usernames` blocks or that an
+> [application service](../../appservices.md) reserves.
+
+In the MAS `[[global.identity_provider]]` entry in `tuwunel.toml`, set
+`trusted` and tell Tuwunel to match accounts by the `username` MAS returns.
 
 ```toml
 trusted = true
 userid_claims = ["username"]
 ```
 
-Only enable trusted mode when `issuer_url` names the same MAS instance that
-provisions this server and you operate and fully control it. A trusted provider
-can authenticate as any existing Matrix account whose localpart matches a
-returned username. The `brand` value selects MAS-specific defaults; it does not
-establish trust or link the provider to `mas_secret`.
+The `brand` value selects MAS-specific defaults. It does not establish trust
+or link the provider to `mas_secret`.
 
 Do not include `"sub"` in `userid_claims` for this topology. Tuwunel gives it
 precedence over `username`, while MAS provisions accounts by localpart. Leaving
@@ -205,8 +217,9 @@ registration = false
 This makes an SSO login fail instead of creating an account when provisioning
 has not completed. It only controls registration through this identity
 provider. Keep the global `allow_registration` setting disabled as well if every
-account creation path must go through MAS. If the provider cannot be trusted,
-use an
+account creation path must go through MAS.
+
+If the provider cannot be trusted, use an
 [admin-approved association](../providers.md#admin-approved-association-for-untrusted-providers)
 for each existing user instead.
 
@@ -219,7 +232,7 @@ TUWUNEL_IDENTITY_PROVIDER__0__BRAND="mas"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_ID="01J44Q10GR4AMTFZEEF936DTCM"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_SECRET="<oauth_client_secret>"
 TUWUNEL_IDENTITY_PROVIDER__0__ISSUER_URL="https://auth.example.com"
-TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 TUWUNEL_IDENTITY_PROVIDER__0__SCOPE='["openid"]'
 TUWUNEL_MAS_SECRET="<provisioning_secret>"
 TUWUNEL_IDENTITY_PROVIDER__0__TRUSTED="true"
@@ -243,6 +256,19 @@ according to the account-matching policy described above.
   `trusted = true`, `userid_claims = ["username"]`, and that MAS returns the
   provisioned localpart as `username`.
 - If MAS never sends provisioning calls, verify that a MAS worker is running.
+- If every client of a user signs out when one of that user's sessions ends in
+  MAS, upgrade Tuwunel. After each session ends, MAS reconciles the user's
+  devices. Earlier releases removed every device MAS did not list, including
+  the devices of sessions Tuwunel issued. Current releases keep those devices
+  and the dehydrated device. If you cannot upgrade, either of these stops the
+  removal:
+  - Set MAS's `matrix.kind` to `synapse_read_only`. This also stops every MAS
+    provisioning write, user provisioning included, and MAS describes the mode
+    as meant for testing a rollout. It refuses device creation too, which fails
+    any MAS grant whose scope carries a device. Requesting only `openid`, as
+    this guide does, avoids that.
+  - Unset `mas_secret`. MAS's username availability check then fails, and
+    registration through MAS stops.
 - If a client fails at registration with an `M_FORBIDDEN` error naming
   `oidc_registration_access_token`, unset that option. The gate belongs to
   Tuwunel's own OIDC server rather than to MAS, it applies to every client

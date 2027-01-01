@@ -7,6 +7,9 @@ use tuwunel_core::{Result, debug, result::LogErr, trace, utils::future::BoolExt,
 
 use crate::rooms::timeline::RoomMutexGuard;
 
+#[cfg(test)]
+mod tests;
+
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 }
@@ -33,15 +36,15 @@ impl crate::Service for Service {
 impl Service {
 	pub async fn delete_if_empty_local(&self, room_id: &RoomId, state_lock: RoomMutexGuard) {
 		debug_assert!(
-			self.services.config.delete_rooms_after_leave,
-			"Caller must checking if delete_rooms_after_leave configured."
+			self.services.config.rooms.delete_after_leave,
+			"Caller must check whether rooms.delete_after_leave is configured."
 		);
 
 		let has_local_users = self
 			.services
 			.state_cache
 			.local_users_in_room(room_id)
-			.boxed()
+			.boxed() // Unpin for into_future
 			.into_future()
 			.map(|(next, ..)| next.as_ref().is_some());
 
@@ -49,7 +52,7 @@ impl Service {
 			.services
 			.state_cache
 			.local_users_invited_to_room(room_id)
-			.boxed()
+			.boxed() // Unpin for into_future
 			.into_future()
 			.map(|(next, ..)| next.as_ref().is_some());
 
@@ -63,7 +66,7 @@ impl Service {
 		self.services
 			.delete
 			.delete_room(room_id, false, state_lock)
-			.boxed()
+			.boxed() // size firewall
 			.await
 			.expect("unhandled error during room deletion");
 	}
@@ -147,6 +150,24 @@ impl Service {
 	/// Wipes the room's storage. `force` widens the erasure of local users'
 	/// left-state (it is not Synapse's `force_purge`).
 	async fn purge_room(&self, room_id: &RoomId, force: bool, state_lock: &RoomMutexGuard) {
+		// First, so the sweeps below clear whatever a running obligation wrote.
+		debug!("Deleting the room's outstanding obligations");
+		self.services
+			.obligations
+			.delete_room(room_id)
+			.await
+			.log_err()
+			.ok();
+
+		// Backfill stages no obligation. Held to the end, this lock makes one
+		// in flight place its event first or find the short id gone.
+		let _insert = self
+			.services
+			.timeline
+			.mutex_insert
+			.lock(room_id)
+			.await;
+
 		debug!("Deleting room's threads from database");
 		self.services
 			.threads
@@ -186,6 +207,21 @@ impl Service {
 			.await
 			.log_err()
 			.ok();
+
+		debug!("Deleting all the room's soft-fail markers");
+		self.services
+			.pdu_metadata
+			.delete_all_soft_failed_for_room(room_id)
+			.await;
+
+		debug!("Deleting all the room's sticky event rows");
+		self.services.sticky.delete_room(room_id).await;
+
+		debug!("Deleting all the room's pending redactions");
+		self.services
+			.timeline
+			.delete_pending_redactions(room_id)
+			.await;
 
 		debug!("Deleting all the room's member counts");
 		self.services

@@ -36,7 +36,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tuwunel::{Args, Runtime, Server, async_run, async_stop};
-use tuwunel_core::{Err, Result, ruma::UserId, ruma::device_id};
+use tuwunel_core::{
+	Err, Result,
+	ruma::{UserId, device_id},
+};
 use tuwunel_service::Services;
 
 mod protected_gateway;
@@ -127,8 +130,8 @@ fn pusher_protected_route_wrong_certificate_name() -> Result {
 				| Err(TryRecvError::Disconnected) => Err!("the stub gateway closed"),
 				| Ok((path, _)) => Err!(
 					"a notification reached a gateway presenting a certificate for \
-					 {SQUATTER_HOST} at {path}; the pinned route accepted a peer it could \
-					 not authenticate"
+					 {SQUATTER_HOST} at {path}; the pinned route accepted a peer it could not \
+					 authenticate"
 				),
 			}
 		}

@@ -3,7 +3,7 @@ use ruma::api::client::backup::{delete_backup_version, get_backup_info, update_b
 use tuwunel_core::{Result, err};
 
 use super::{get_count_etag, validate_algorithm_shape};
-use crate::Ruma;
+use crate::{Ruma, RumaInline};
 
 /// # `PUT /_matrix/client/r0/room_keys/version/{version}`
 ///
@@ -29,14 +29,18 @@ pub(crate) async fn update_backup_version_route(
 /// Get information about an existing backup.
 pub(crate) async fn get_backup_info_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_backup_info::v3::Request>,
+	body: RumaInline<get_backup_info::v3::Request>,
 ) -> Result<get_backup_info::v3::Response> {
 	let algorithm = services
 		.key_backups
 		.get_backup(body.sender_user(), &body.version)
 		.await
-		.map_err(|_| {
-			err!(Request(NotFound("Key backup does not exist at version {:?}", body.version)))
+		.map_err(|e| {
+			if e.is_missing() {
+				err!(Request(NotFound("Key backup does not exist at version {:?}", body.version)))
+			} else {
+				e
+			}
 		})?;
 
 	validate_algorithm_shape(&algorithm).map_err(|e| {

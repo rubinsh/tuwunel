@@ -100,14 +100,24 @@ rustc-ice-*
 tests/complement/logs.jsonl
 
 # interop (heterogeneous-homeserver) runs are report-only; their results do
-# not match the homogeneous baseline and are not tracked
-tests/complement/interop/
+# not match the homogeneous baseline and are not tracked. The per-direction
+# expectations the boards lay over that baseline are.
+tests/complement/interop/*
+!tests/complement/interop/expected-*.jsonl
 
 # playwright results/output captured by docker/playwright.sh; results.json is
 # multi-MB per run and not suitable as a tracked baseline. The
 # known-failures.txt baseline is tracked.
 tests/playwright/results.json
 tests/playwright/output.log
+
+# server logs captured by docker/policyserv.sh beside its tracked baseline
+tests/policyserv/*.log
+
+# logs, Playwright's report and failure traces captured by docker/rtc.sh
+# beside its tracked baseline, and the specs' local npm install
+tests/rtc/logs/
+tests/rtc/node_modules/
 
 # cargo profiles from -Z self-profile
 *.mm_profdata

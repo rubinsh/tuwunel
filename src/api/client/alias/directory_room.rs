@@ -2,13 +2,15 @@ use axum::extract::State;
 use futures::StreamExt;
 use rand::seq::SliceRandom;
 use ruma::{
-	OwnedServerName, RoomAliasId, RoomId,
+	OwnedServerName, RoomAliasId, RoomId, UserId,
 	api::client::alias::{create_alias, delete_alias, get_alias},
+	events::{StateEventType, room::canonical_alias::RoomCanonicalAliasEventContent},
 };
 use tuwunel_core::{Err, Result, debug, err};
+use tuwunel_matrix::pdu::PduBuilder;
 use tuwunel_service::Services;
 
-use crate::Ruma;
+use crate::{Ruma, RumaInline};
 
 /// # `PUT /_matrix/client/v3/directory/room/{roomAlias}`
 ///
@@ -18,6 +20,12 @@ pub(crate) async fn create_alias_route(
 	body: Ruma<create_alias::v3::Request>,
 ) -> Result<create_alias::v3::Response> {
 	let sender_user = body.sender_user();
+
+	services
+		.alias
+		.creation_check(sender_user, body.appservice_info.as_ref())
+		.await?;
+
 	services
 		.alias
 		.appservice_checks(&body.room_alias, &body.appservice_info)
@@ -27,11 +35,18 @@ pub(crate) async fn create_alias_route(
 	// allow removing forbidden room aliases
 	if services
 		.config
+		.rooms
 		.forbidden_alias_names
 		.is_match(body.room_alias.alias())
 	{
 		return Err!(Request(Forbidden("Room alias is forbidden.")));
 	}
+
+	// Asked before the conflict check, so no wait falls between it and the write.
+	services
+		.antispam
+		.user_may_create_room_alias(sender_user, &body.room_alias)
+		.await?;
 
 	if services
 		.alias
@@ -53,7 +68,9 @@ pub(crate) async fn create_alias_route(
 ///
 /// Deletes a room alias from this server.
 ///
-/// - TODO: Update canonical alias event
+/// The deleted alias is also stripped from the room's canonical alias event on
+/// a best-effort basis. A sender without permission to send that state event
+/// still deletes the alias.
 pub(crate) async fn delete_alias_route(
 	State(services): State<crate::State>,
 	body: Ruma<delete_alias::v3::Request>,
@@ -64,12 +81,15 @@ pub(crate) async fn delete_alias_route(
 		.appservice_checks(&body.room_alias, &body.appservice_info)
 		.await?;
 
-	services
+	let room_id = services
 		.alias
 		.remove_alias_by(&body.room_alias, sender_user)
 		.await?;
 
-	// TODO: update alt_aliases?
+	retire_canonical_alias(&services, &room_id, &body.room_alias, sender_user)
+		.await
+		.inspect_err(|e| debug!(%room_id, "Not updating canonical alias: {e}"))
+		.ok();
 
 	Ok(delete_alias::v3::Response::new())
 }
@@ -79,7 +99,7 @@ pub(crate) async fn delete_alias_route(
 /// Resolve an alias locally or over federation.
 pub(crate) async fn get_alias_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_alias::v3::Request>,
+	body: RumaInline<get_alias::v3::Request>,
 ) -> Result<get_alias::v3::Response> {
 	let room_alias = body.body.room_alias;
 
@@ -93,6 +113,51 @@ pub(crate) async fn get_alias_route(
 	debug!(?room_alias, ?room_id, "available servers: {servers:?}");
 
 	Ok(get_alias::v3::Response::new(room_id, servers))
+}
+
+/// Removes a deleted alias from the room's canonical alias state.
+///
+/// The directory entry is authoritative and has already been removed, so this
+/// runs on a best-effort basis. A sender lacking permission to send
+/// `m.room.canonical_alias` leaves the stale state event in place.
+async fn retire_canonical_alias(
+	services: &Services,
+	room_id: &RoomId,
+	deleted: &RoomAliasId,
+	sender_user: &UserId,
+) -> Result {
+	let state_lock = services.state.mutex.lock(room_id).await;
+
+	let Ok(content) = services
+		.state_accessor
+		.room_state_get_content::<RoomCanonicalAliasEventContent>(
+			room_id,
+			&StateEventType::RoomCanonicalAlias,
+			"",
+		)
+		.await
+	else {
+		return Ok(());
+	};
+
+	if !content.aliases().any(|alias| alias == deleted) {
+		return Ok(());
+	}
+
+	let content = RoomCanonicalAliasEventContent {
+		alias: content.alias.filter(|alias| alias != deleted),
+		alt_aliases: content
+			.alt_aliases
+			.into_iter()
+			.filter(|alt| alt != deleted)
+			.collect(),
+	};
+
+	services
+		.timeline
+		.build_and_append_pdu(PduBuilder::state("", &content), sender_user, room_id, &state_lock)
+		.await
+		.map(|_| ())
 }
 
 async fn room_available_servers(

@@ -1,45 +1,65 @@
-pub(super) mod account;
-pub(super) mod auth_issuer;
-pub(super) mod auth_metadata;
-pub(super) mod authorize;
-pub(super) mod complete;
-pub(super) mod device;
-pub(super) mod jwks;
-pub(super) mod native;
-pub(super) mod registration;
-pub(super) mod revoke;
-pub(super) mod token;
-pub(super) mod userinfo;
+// Headroom outside CI's Cargo builds, which keep rustc's default as the alarm.
+#![cfg_attr(not(tuwunel_strict_depth), recursion_limit = "256")]
 
-use std::fmt::Write;
+pub(crate) mod account;
+pub(crate) mod auth_issuer;
+pub(crate) mod auth_metadata;
+pub(crate) mod authorize;
+mod browser_session;
+pub(crate) mod complete;
+pub(crate) mod device;
+pub(crate) mod jwks;
+pub(crate) mod native;
+pub(crate) mod registration;
+pub(crate) mod revoke;
+pub(crate) mod token;
+pub(crate) mod userinfo;
+
+/// Provides the OpenID Connect route builder.
+///
+/// It groups discovery, authorization and callback endpoints.
+pub mod routes;
+
+use std::iter::once;
 
 use axum::{Json, body::Body, response::IntoResponse};
 use http::{Response, StatusCode};
-use ruma::OwnedUserId;
+use log as _;
+use ruma::{OwnedUserId, UserId};
 use serde_json::json;
-use tuwunel_core::{Result, err};
-use tuwunel_service::Services;
-use url::Url;
+use tuwunel_api::router::{ClientIp, RateLimitIp, State, UserAgent};
+pub(crate) use tuwunel_core::utils::url::url_encode;
+use tuwunel_core::{
+	Result, err, mod_ctor, mod_dtor,
+	utils::{html::escape as html_escape, random_string},
+};
+use tuwunel_service::{Services, oauth::server::ReturnPage, users::LoginToken};
+use url::{ParseError, Url};
 
-pub(super) use self::{
-	account::*, auth_issuer::*, auth_metadata::*, authorize::*, complete::*, device::*, jwks::*,
-	native::*, registration::*, revoke::*, token::*, userinfo::*,
+pub(crate) use self::{
+	account::{
+		ACCOUNT_MANAGEMENT_ACTIONS_SUPPORTED, account_css_route, account_js_route,
+		get_account_callback_route, get_account_route, post_account_callback_route,
+	},
+	auth_issuer::auth_issuer_route,
+	auth_metadata::openid_configuration_route,
+	authorize::authorize_route,
+	complete::{complete_route, post_complete_route},
+	device::{
+		device_authorization_route, get_device_callback_route, get_device_route,
+		post_device_callback_route,
+	},
+	jwks::jwks_route,
+	native::{native_get_route, native_submit_route},
+	registration::registration_route,
+	revoke::revoke_route,
+	token::token_route,
+	userinfo::userinfo_route,
 };
 
 const OIDC_REQ_ID_LENGTH: usize = 32;
 
-pub(crate) fn url_encode(s: &str) -> String {
-	s.bytes()
-		.fold(String::with_capacity(s.len()), |mut out, b| {
-			if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-				out.push(b.into());
-			} else {
-				write!(&mut out, "%{b:02X}").ok();
-			}
-
-			out
-		})
-}
+const LOGIN_TOKEN_LENGTH: usize = 32;
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
 	let body = json!({
@@ -50,26 +70,108 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<B
 	(status, Json(body)).into_response()
 }
 
-async fn consume_login_token(services: &Services, token: Option<&str>) -> Result<OwnedUserId> {
+#[tracing::instrument(level = "debug", skip_all)]
+async fn require_account_usable(services: &Services, user_id: &UserId) -> Result {
+	services.users.deactivated_check(user_id).await?;
+	services.users.locked_check(user_id).await
+}
+
+/// Builds the address of one of our own pages, carrying a fresh login token
+/// for it.
+///
+/// The token is single-use and accepted by that page alone, so the address and
+/// the token cannot disagree. It carries no provider, as for a user
+/// authenticated by password.
+fn login_token_url(
+	services: &Services,
+	user_id: &UserId,
+	issuer: &str,
+	page: ReturnPage,
+	params: &[(&str, &str)],
+) -> Result<Url, ParseError> {
+	let token = random_string(LOGIN_TOKEN_LENGTH);
+	let _expires_in = services
+		.users
+		.create_login_token(user_id, &token, page.into());
+
+	let params = params
+		.iter()
+		.copied()
+		.chain(once(("loginToken", token.as_str())));
+
+	page.url(issuer, params)
+}
+
+async fn consume_login_token(
+	services: &Services,
+	token: Option<&str>,
+	page: ReturnPage,
+) -> Result<OwnedUserId> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.find_from_login_token(token)
+		.find_from_login_token(token, page.into())
+		.await
+		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
+}
+
+async fn consume_login_token_with_provider(
+	services: &Services,
+	token: Option<&str>,
+	page: ReturnPage,
+) -> Result<LoginToken> {
+	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
+
+	services
+		.users
+		.find_login_token_with_provider(token, page.into())
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
 }
 
 /// Verify a login token without consuming it; it is consumed later when the
 /// confirmation form is submitted.
-async fn peek_login_token(services: &Services, token: Option<&str>) -> Result<OwnedUserId> {
+async fn peek_login_token(
+	services: &Services,
+	token: Option<&str>,
+	page: ReturnPage,
+) -> Result<OwnedUserId> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.peek_login_token(token)
+		.peek_login_token(token, page.into())
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
+}
+
+async fn peek_login_token_with_provider(
+	services: &Services,
+	token: Option<&str>,
+	page: ReturnPage,
+) -> Result<LoginToken> {
+	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
+
+	services
+		.users
+		.peek_login_token_with_provider(token, page.into())
+		.await
+		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
+}
+
+/// Build the upstream SSO redirect URL for a pending authorization request.
+///
+/// The provider hands the browser back to the completion route carrying the
+/// request id, where the authorization code is minted. A trailing slash on the
+/// issuer is ignored.
+fn authorization_sso_url(issuer: &str, idp_id: &str, req_id: &str) -> Result<Url> {
+	let base = issuer.trim_end_matches('/');
+	let callback = ReturnPage::Complete
+		.url(base, [("oidc_req_id", req_id)])
+		.map_err(|_| err!(error!("Failed to build complete URL")))?;
+
+	sso_redirect_url(base, idp_id, &callback)
 }
 
 fn sso_redirect_url(base: &str, idp_id: &str, callback: &Url) -> Result<Url> {
@@ -84,3 +186,28 @@ fn sso_redirect_url(base: &str, idp_id: &str, callback: &Url) -> Result<Url> {
 
 	Ok(sso_url)
 }
+
+/// A page that sends the browser on to `url` by refresh, with a link for a
+/// browser that does not refresh.
+///
+/// Chromium enforces a page's `form-action 'self'` across the redirects after
+/// a form submission. Answering one with this page instead ends that
+/// navigation here, so the refresh starts a navigation of its own.
+fn refresh_html(url: &str) -> String { REFRESH_HTML.replace("{href}", &html_escape(url)) }
+
+static REFRESH_HTML: &str = r#"
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8">
+		<meta http-equiv="refresh" content="0; URL={href}">
+		<title>Continue</title>
+	</head>
+	<body>
+		<p>Continue signing in.</p>
+		<a href="{href}">Continue</a>
+	</body>
+</html>"#;
+
+mod_ctor! {}
+mod_dtor! {}

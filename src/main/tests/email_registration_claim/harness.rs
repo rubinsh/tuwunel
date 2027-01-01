@@ -1,20 +1,17 @@
 use std::{
 	env::{current_exe, var},
 	fs::{read, remove_dir_all, remove_file, write},
-	net::TcpListener,
 	path::{Path, PathBuf},
-	process::{Command, id as process_id},
-	sync::Arc,
+	process::Command,
 };
 
-use futures::future::join;
 use reqwest::Client;
 use serde_json::{Value, json};
-use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
+use tuwunel::Args;
 use tuwunel_core::{Result, err};
 use tuwunel_service::Services;
 
-use super::{FIRST_USERNAME, SECOND_USERNAME};
+use super::{FIRST_USERNAME, SECOND_USERNAME, fixture::boot_with};
 
 pub(super) const CHILD_DB_ENV: &str = "TUWUNEL_EMAIL_REGISTRATION_CLAIM_DB";
 pub(super) const CHILD_PHASE_ENV: &str = "TUWUNEL_EMAIL_REGISTRATION_CLAIM_PHASE";
@@ -41,11 +38,7 @@ pub(super) struct ClaimState {
 
 impl DatabasePath {
 	pub(super) fn new(label: &str) -> Self {
-		let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-		let path = PathBuf::from(root)
-			.join(format!("tuwunel-email-registration-claim-{label}-{}", process_id()));
-
-		Self(path)
+		Self(Args::test_database_path(format_args!("email-registration-claim-{label}")))
 	}
 }
 
@@ -56,76 +49,35 @@ impl Drop for DatabasePath {
 	}
 }
 
-pub(super) fn run_server<T, F, Fut>(
-	db_path: &Path,
-	test_modes: &[&str],
+pub(super) fn run_server<T, Exercise>(
+	database: &Path,
+	harnesses: &[&str],
 	config: RegistrationConfig,
-	exercise: F,
+	exercise: Exercise,
 ) -> Result<T>
 where
-	F: FnOnce(Arc<Services>, Client, String) -> Fut,
-	Fut: Future<Output = Result<T>>,
+	Exercise: AsyncFnOnce(&Services, Client, String) -> Result<T>,
 {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let port = listener.local_addr()?.port();
-	let args = server_args(db_path, port, test_modes, config);
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-	let result = runtime.block_on(async {
-		let services = async_start(&server).await?;
+	let configure_server = |args, _| configure(args, config);
+
+	boot_with(database, harnesses, configure_server, async |services, base| {
 		let client = Client::builder()
 			.pool_max_idle_per_host(0)
 			.build()?;
 
-		let base = format!("http://127.0.0.1:{port}");
-
-		drop(listener);
-
-		let exercise = exercise(services.clone(), client, base);
-		let exercise = async {
-			let outcome = exercise.await;
-			let shutdown = server.server.shutdown();
-
-			outcome.and_then(|outcome| shutdown.map(|()| outcome))
-		};
-
-		let (run_result, outcome) = join(async_run(&server), exercise).await;
-
-		drop(services);
-		async_stop(&server).await?;
-		run_result?;
-
-		outcome
-	});
-
-	drop(server);
-	drop(runtime);
-
-	result
+		exercise(services, client, base.to_owned()).await
+	})
 }
 
-fn server_args(
-	db_path: &Path,
-	port: u16,
-	test_modes: &[&str],
-	config: RegistrationConfig,
-) -> Args {
-	let mut args = Args::default_test(test_modes);
-
+fn configure(mut args: Args, config: RegistrationConfig) -> Args {
 	args.option.extend([
-		format!("database_path=\"{}\"", db_path.display()),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
 		// The test starts multiple servers, so none may claim global tracing.
-		"log_enable=false".to_owned(),
+		"logging.enable=false".to_owned(),
 		"well_known.client=\"https://localhost\"".to_owned(),
 		"smtp.connection_uri=\"smtp://127.0.0.1:1\"".to_owned(),
 		"smtp.sender=\"Tests <test@example.test>\"".to_owned(),
 		"smtp.require_email_for_registration=true".to_owned(),
-		"allow_registration=true".to_owned(),
-		"yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse=true"
-			.to_owned(),
+		"registration.enable=true".to_owned(),
 	]);
 
 	if config.terms {
@@ -139,7 +91,7 @@ fn server_args(
 
 	if let Some(token) = config.token {
 		args.option
-			.push(format!("registration_token={token:?}"));
+			.push(format!("registration.token={token:?}"));
 	}
 
 	args

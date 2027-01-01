@@ -1,7 +1,7 @@
 use axum::{Json, extract::State, response::IntoResponse};
 use bytes::BytesMut;
 use ruma::api::{
-	OutgoingResponse,
+	OutgoingResponseExt,
 	client::discovery::{
 		discover_homeserver::{self, HomeserverInfo},
 		discover_support::{self},
@@ -42,7 +42,7 @@ pub(crate) async fn well_known_client(
 		},
 	};
 
-	let rtc_foci = services.config.well_known.get_transports()?;
+	let rtc_foci = services.config.rtc_transports()?;
 
 	let response = discover_homeserver::Response {
 		rtc_foci,
@@ -59,9 +59,9 @@ pub(crate) async fn well_known_client(
 		.map_err(|e| err!(error!("The client discovery response was not JSON: {e}")))?;
 
 	if let Some(gateway) = services.config.well_known.push_gateway.as_ref() {
-		let object = value.as_object_mut().ok_or_else(|| {
-			err!(error!("The client discovery response was not a JSON object"))
-		})?;
+		let object = value
+			.as_object_mut()
+			.ok_or_else(|| err!(error!("The client discovery response was not a JSON object")))?;
 
 		object.insert(PUSH_GATEWAY_KEY.into(), Value::String(gateway.to_string()));
 	}

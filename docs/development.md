@@ -29,6 +29,10 @@ logging and error handling macros, and [syn][syn] and
 - [`tuwunel_core`][tuwunel-core] is core Tuwunel functionality like config
 loading, error definitions, global utilities, logging infrastructure, etc.
 
+- [`tuwunel_matrix`][tuwunel-matrix] is the Matrix data model shared by the
+crates below it: the event and PDU types, room version rules, and the state
+resolution algorithm. It depends only on `tuwunel_core`.
+
 - [`tuwunel_database`][tuwunel-database] is RocksDB encapsulation, interface
 wrappers, configurations, and our opinionated asynchronous database frontend.
 
@@ -39,8 +43,18 @@ tasks of sending messages and notifications, etc. Each service attempts to
 encapsulate any database tables it requires for its persistent state.
 Services call other services and they do not form an acyclic graph, for now.
 
-- [`tuwunel_api`][tuwunel-api] is the stateless runtime functionality which
-implements the Matrix C-S and S-S API's in a broad set of http handlers. These
+- [`tuwunel_api`][tuwunel-api] is the contract shared by the HTTP API crates
+below it: the `Ruma` request extractor, request authentication, and the
+response types. It holds no endpoint handlers itself.
+
+- [`tuwunel_api_client`][tuwunel-api-client],
+[`tuwunel_api_federation`][tuwunel-api-federation],
+[`tuwunel_api_admin`][tuwunel-api-admin], [`tuwunel_api_oidc`][tuwunel-api-oidc]
+and [`tuwunel_api_mas`][tuwunel-api-mas] are the stateless runtime
+functionality, one crate per API surface: the Matrix Client-Server API, the
+Server-Server (federation) API, the administration endpoints (the
+Synapse-compatible admin API and the client admin endpoints), the native OpenID
+Connect provider, and the Matrix Authentication Service integration. Their http
 handlers call various services to query or update their state as necessary.
 They do not interface with raw data or database functions except through a
 service.
@@ -48,12 +62,12 @@ service.
 - [`tuwunel_admin`][tuwunel-admin] is a module that implements the admin
 room as a broad set of command API handlers. Similar to `tuwunel_api` these
 handlers also interface with various services as necessary. Currently the
-admin crate does not call into `tuwunel_api` as a dependency, but this is
+admin crate does not call into the API crates as a dependency, but this is
 not intentional and subject to change.
 
 - [`tuwunel_router`][tuwunel-router] is the webserver and request handling bits,
 using axum, tower, tower-http, hyper, etc, and the [server state][state] to
-drive the `tuwunel_api` handlers.
+drive the handlers of the API crates.
 
 - [`main`][tuwunel-main] is the binary executable. This is where the `main()`
 function lives, tokio worker and async initialisation, Sentry initialisation,
@@ -76,26 +90,27 @@ for handling inbound web requests; but it was never completed or worked.
 
 ## Adding compile-time [features][features]
 
-If you'd like to add a compile-time feature, you must first define it in
-the `main` workspace crate located in `src/main/Cargo.toml`. The feature must
-enable a feature in the other workspace crate(s) you intend to use it in. Then
-the said workspace crate(s) must define the feature there in its `Cargo.toml`.
+To add a compile-time feature:
 
-So, if this is adding a feature to the API such as `woof`, you define the feature
-in the `api` crate's `Cargo.toml` as `woof = []`. The feature definition in `main`'s
-`Cargo.toml` will be `woof = ["tuwunel-api/woof"]`.
+1. Define it in the `Cargo.toml` of each workspace crate whose code or
+   dependencies it changes. Crates in between do not define it.
+2. Define it in `src/main/Cargo.toml`, forwarding it to each of those crates.
+   For example, a feature named `woof` in the `api` crate is defined there as
+   `woof = []` and in `main` as `woof = ["tuwunel-api/woof"]`.
+3. If the feature is on by default, add it to the `default` list of `main` and
+   of each crate defining it.
+4. Add a row to [Build Features](development/build-features.md), with its
+   default membership and any runtime requirement.
 
-The rationale for this is due to Rust / Cargo not supporting
-["workspace level features"][9], we must make a choice of; either scattering
-features all over the workspace crates, making it difficult for anyone to add
-or remove default features; or define all the features in one central workspace
-crate that propagate down/up to the other workspace crates. It is a Cargo pitfall,
-and we'd like to see better developer UX in Rust's Workspaces.
+A crate's `default` also enables the `default` of each workspace dependency
+that defines one. This gives the crate the same features when built alone as
+in the server. See [Crate defaults](development/build-features.md#crate-defaults).
 
-Additionally, the definition of one single place makes "feature collection" in our
-Nix flake a million times easier instead of collecting and deduping them all from
-searching in all the workspace crates' `Cargo.toml`s. Though we wouldn't need to
-do this if Rust supported workspace-level features to begin with.
+Rust / Cargo does not support ["workspace level features"][9], so `main` is the
+one place that defines the public features and their defaults, and the crate
+defaults only mirror it. Our Nix flake collects the default feature set from
+`main`'s `default` alone. It takes that crate's own feature names and skips the
+forwarded crate defaults.
 
 ## List of forked dependencies
 
@@ -110,16 +125,16 @@ improvements, more features, faster-paced development, better client/server inte
 hacks upstream won't accept, etc
 - [facebook/rocksdb][2]: <https://github.com/matrix-construct/rocksdb> - liburing
 build fixes and GCC debug build fix
-- [tikv/jemallocator][3]: <https://github.com/matrix-construct/jemallocator> - musl
-builds seem to be broken on upstream, fixes some broken/suspicious code in
-places, additional safety measures, and support redzones for Valgrind
+- [tikv/jemallocator][3]: <https://github.com/matrix-construct/jevmalloc> - a hard
+fork, `jevmalloc`, with most of the upstream surface refactored or removed; it
+builds jemalloc from our fork, <https://github.com/matrix-construct/jemalloc>
 - [zyansheep/rustyline-async][4]:
 <https://github.com/matrix-construct/rustyline-async> - tab completion callback and
 `CTRL+\` signal quit event for Tuwunel console CLI
 - [rust-rocksdb/rust-rocksdb][5]:
-<https://github.com/matrix-construct/rust-rocksdb-zaidoon1> - [`@zaidoon1`][8]'s fork
+<https://github.com/matrix-construct/rust-rocksdb> - [`@zaidoon1`][8]'s fork
 has quicker updates, more up to date dependencies, etc. Our fork fixes musl build
-issues, removes unnecessary `gtest` include, and uses our RocksDB and jemallocator
+issues, removes unnecessary `gtest` include, and uses our RocksDB and jevmalloc
 forks.
 - [tokio-rs/tracing][6]: <https://github.com/matrix-construct/tracing> - Implements
 `Clone` for `EnvFilter` to support dynamically changing tracing envfilter's
@@ -163,9 +178,15 @@ if left enabled.
 [rustdocs]: https://matrix-construct.github.io/tuwunel/docs/tuwunel
 [tuwunel-macros]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_macros
 [tuwunel-core]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_core
+[tuwunel-matrix]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_matrix
 [tuwunel-database]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_database
 [tuwunel-service]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_service
 [tuwunel-api]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api
+[tuwunel-api-client]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api_client
+[tuwunel-api-federation]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api_federation
+[tuwunel-api-admin]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api_admin
+[tuwunel-api-oidc]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api_oidc
+[tuwunel-api-mas]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_api_mas
 [tuwunel-admin]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_admin
 [tuwunel-router]: https://matrix-construct.github.io/tuwunel/docs/tuwunel_router
 [tuwunel-main]: https://matrix-construct.github.io/tuwunel/docs/tuwunel

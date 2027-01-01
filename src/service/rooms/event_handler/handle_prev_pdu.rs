@@ -1,40 +1,41 @@
 use futures::FutureExt;
-use ruma::{
-	CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, ServerName,
-};
-use tuwunel_core::{
-	Err, Result, debug,
-	debug::INFO_SPAN_LEVEL,
-	debug_warn, implement,
-	matrix::{Event, PduEvent, pdu::RawPduId},
+use ruma::{CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch};
+use tuwunel_core::{Err, Result, debug, debug::INFO_SPAN_LEVEL, debug_warn, implement};
+use tuwunel_matrix::{Event, PduEvent, pdu::RawPduId};
+
+use super::{
+	backoff::{Context, UPGRADE_RETRY},
+	eval::{Eval, Intake},
 };
 
-use super::backoff::{Context, UPGRADE_RETRY};
+#[cfg(test)]
+mod tests;
 
+/// Upgrade `prev_id`, a previous event of the event `eval` evaluates.
+///
+/// A previous event older than the room's first event, or backing off after a
+/// failed upgrade, is skipped. Otherwise a copy naming another ID than `prev_id`
+/// fails as a storage error, since the upgrade resolves state for `prev_id`.
 #[implement(super::Service)]
-#[expect(clippy::too_many_arguments)]
 #[tracing::instrument(
 	name = "prev",
 	level = INFO_SPAN_LEVEL,
 	skip_all,
-	fields(%prev_id),
+	fields(
+		%prev_id,
+	),
 )]
 pub(super) async fn handle_prev_pdu(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
-	event_id: &EventId,
+	eval @ Eval { origin, room_id, event_id, .. }: Eval<'_>,
+	first_normal_ts: MilliSecondsSinceUnixEpoch,
 	eventid_info: Option<(PduEvent, CanonicalJsonObject)>,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
-	first_ts_in_room: MilliSecondsSinceUnixEpoch,
 	prev_id: &EventId,
-	create_event_id: &EventId,
 ) -> Result<Option<(RawPduId, bool)>> {
 	// Check for disabled again because it might have changed
 	if self.services.metadata.is_disabled(room_id).await {
 		return Err!(Request(Forbidden(debug_warn!(
-			"Federaton of room {room_id} is currently disabled on this server. Request by \
+			"Federation of room {room_id} is currently disabled on this server. Request by \
 			 origin {origin} and event ID {event_id}"
 		))));
 	}
@@ -45,7 +46,7 @@ pub(super) async fn handle_prev_pdu(
 	};
 
 	// Skip old events
-	if pdu.origin_server_ts() < first_ts_in_room {
+	if pdu.origin_server_ts() < first_normal_ts {
 		debug_warn!(?prev_id, "origin_server_ts older than room");
 		return Ok(None);
 	}
@@ -59,17 +60,15 @@ pub(super) async fn handle_prev_pdu(
 		return Ok(None);
 	}
 
+	if pdu.event_id() != prev_id {
+		return Err!(Database("The stored previous event {prev_id} names another ID."));
+	}
+
 	self.record_attempt(Context::Upgrade, prev_id);
 
-	self.upgrade_outlier_to_timeline_pdu(
-		origin,
-		room_id,
-		pdu,
-		json,
-		room_version,
-		recursion_level,
-		create_event_id,
-	)
-	.boxed()
-	.await
+	let eval = Eval { event_id: prev_id, ..eval };
+
+	self.upgrade_outlier_to_timeline_pdu(eval, pdu, json, Intake::Filled)
+		.boxed() // size firewall
+		.await
 }

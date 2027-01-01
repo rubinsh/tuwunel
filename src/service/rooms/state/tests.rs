@@ -1,0 +1,293 @@
+//! Tests the state service against seeded rows.
+//!
+//! For the invite and knock room summaries, a state entry whose event is missing from storage, one whose short event ID
+//! no longer maps back, and one naming a stored stripped event each warn and
+//! are omitted, from the federation summary and the stripped one alike. A key
+//! absent from the state is skipped quietly. A room with no snapshot warns once
+//! for the federation summary and stays quiet for the stripped one, which a
+//! reset can reach before the room's first snapshot. A forward extremity row
+//! that does not decode reads back as an error beside the rows that do, and an
+//! event's state over a room pointer that does not decode is refused.
+
+use std::{iter::once, sync::Arc};
+
+use futures::StreamExt;
+use ruma::{
+	CanonicalJsonObject, EventId, RoomId, RoomVersionId, UserId, event_id,
+	events::StateEventType, room_id, user_id,
+};
+use serde_json::{Value, json};
+use tuwunel_core::{
+	Result,
+	config::Figment,
+	utils::{calculate_hash, result::NotFound},
+};
+use tuwunel_database::SEP;
+use tuwunel_matrix::PduEvent;
+
+use crate::{
+	Services,
+	rooms::state_compressor::{CompressedState, CompressedStateEvent},
+	test_utils::{
+		Warnings, compress_state, fixture, json_events, pdu_json, store_outlier, with_state_key,
+	},
+};
+
+type Summary = (Vec<Value>, Warnings);
+
+#[tokio::test]
+async fn summary_logs_unreadable_entries_and_skips_absent_ones() -> Result {
+	omits_unreadable_entries(summarize).await
+}
+
+#[tokio::test]
+async fn stripped_summary_logs_unreadable_entries_and_skips_absent_ones() -> Result {
+	omits_unreadable_entries(summarize_stripped).await
+}
+
+#[tokio::test]
+async fn summary_warns_once_for_a_room_without_a_snapshot() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let (summary, warnings) = summarize(&fixture.services).await?;
+
+	assert_eq!(summary.len(), 1, "only the invite is served");
+	assert_eq!(warnings.count(), 1, "one warning covers the whole snapshot");
+	assert!(warnings.warned("room_id", room().as_str()));
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn stripped_summary_stays_quiet_for_a_room_without_a_snapshot() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let (summary, warnings) = summarize_stripped(&fixture.services).await?;
+
+	assert_eq!(summary.len(), 1, "only the invite is served");
+	assert_eq!(warnings.count(), 0, "a room yet to gain a snapshot is no fault");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn an_undecodable_forward_extremity_row_reads_back_as_an_error() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let state = &fixture.services.state;
+	let room = room_id!("!extremities:localhost");
+	let readable = event_id!("$readable");
+	let state_lock = state.mutex.lock(room).await;
+
+	state
+		.set_forward_extremities(room, once(readable), &state_lock)
+		.await?;
+
+	let undecodable = [room.as_bytes(), &[SEP], b"\xC3\x28"].concat();
+
+	fixture.services.db["roomid_pduleaves"].insert(&undecodable, b"");
+
+	let rows: Vec<_> = state
+		.forward_extremities_checked(room)
+		.map(|row| row.map(ToOwned::to_owned).ok())
+		.collect()
+		.await;
+
+	assert_eq!(rows, [Some(readable.to_owned()), None], "only the undecodable row errs");
+
+	Ok(())
+}
+
+/// An event's state over a room pointer that does not decode is refused, writing
+/// neither the snapshot nor the event's association.
+///
+/// Read as absent, the pointer would leave the snapshot a root delta.
+#[tokio::test]
+async fn event_state_over_an_unreadable_pointer_is_refused() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = room_id!("!pointer:localhost");
+	let event_id = event_id!("$pointer:localhost");
+	let entry = compress_state(services, &StateEventType::RoomCreate, "", event_id).await;
+	let state: Arc<CompressedState> = Arc::new([entry].into());
+	let digest = calculate_hash(state.iter().map(CompressedStateEvent::as_slice));
+
+	services.db["roomid_shortstatehash"].insert(room.as_bytes(), b"bad");
+
+	let set = services
+		.state
+		.set_event_state(event_id, room, state)
+		.await;
+
+	let association = services.state.pdu_shortstatehash(event_id).await;
+	let mapping = services.short.get_shortstatehash(&digest).await;
+	let unreadable = services
+		.state
+		.get_room_shortstatehash(room)
+		.await
+		.expect_err("the pointer must be unreadable");
+
+	let refused = set.expect_err("the event's state must be refused");
+
+	assert_eq!(refused.to_string(), unreadable.to_string(), "the pointer's read error");
+	assert!(association.is_missing(), "with no association");
+	assert!(mapping.is_missing(), "and no snapshot");
+
+	Ok(())
+}
+
+async fn omits_unreadable_entries<Summarize>(summarize: Summarize) -> Result
+where
+	Summarize: AsyncFn(&Services) -> Result<Summary>,
+{
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+
+	seed(services).await?;
+
+	let (summary, warnings) = summarize(services).await?;
+	let types: Vec<_> = summary
+		.iter()
+		.map(|served| &served["type"])
+		.collect();
+
+	assert_eq!(
+		types,
+		["m.room.create", "m.room.encryption", "m.room.member"],
+		"only the stored PDUs and the invite are served, in order"
+	);
+
+	assert_eq!(warnings.count(), 3, "only the three unreadable entries warn");
+	assert!(warnings.warned("event_id", missing().as_str()));
+	assert!(warnings.warned("event_id", stripped().as_str()));
+	assert!(warnings.warned("event_type", "m.room.join_rules"));
+
+	Ok(())
+}
+
+async fn seed(services: &Services) -> Result {
+	let room_id = room();
+	let create_id = event_id!("$create:localhost");
+	let create_content = json!({"room_version": "11"});
+	let encryption_id = event_id!("$encryption:localhost");
+	let encryption_content = json!({"algorithm": "m.megolm.v1.aes-sha2"});
+	let avatar_type = StateEventType::RoomAvatar;
+	let stripped_state = json!({
+		"event_id": stripped(), "room_id": room_id, "type": avatar_type, "state_key": "",
+		"sender": sender(), "content": {},
+	});
+
+	// Interned but absent from the state, so its lookup misses the snapshot.
+	services
+		.short
+		.get_or_create_shortstatekey(&StateEventType::RoomName, "")
+		.await?;
+
+	let create = store(services, &StateEventType::RoomCreate, create_id, &create_content).await?;
+	let join_rules =
+		compress_state(services, &StateEventType::RoomJoinRules, "", unmapped()).await;
+
+	// Stored the way a knock stored the stripped state in an earlier release.
+	let avatar = store_outlier(services, &avatar_type, "", stripped(), stripped_state).await?;
+	let encryption =
+		store(services, &StateEventType::RoomEncryption, encryption_id, &encryption_content)
+			.await?;
+
+	let topic = compress_state(services, &StateEventType::RoomTopic, "", missing()).await;
+	let state = [create, join_rules, avatar, encryption, topic];
+	let shortstatehash = services
+		.state
+		.set_event_state(create_id, room_id, Arc::new(state.into()))
+		.await?;
+
+	let lock = services.state.mutex.lock(room_id).await;
+
+	services
+		.state
+		.set_room_state(room_id, shortstatehash, &lock);
+
+	let shorteventid = services
+		.short
+		.get_or_create_shorteventid(unmapped())
+		.await?;
+
+	services.db["shorteventid_eventid"].del(shorteventid);
+
+	Ok(())
+}
+
+async fn store(
+	services: &Services,
+	event_type: &StateEventType,
+	event_id: &EventId,
+	content: &Value,
+) -> Result<CompressedStateEvent> {
+	let pdu = event(event_type, event_id, "", content);
+
+	store_outlier(services, event_type, "", event_id, pdu).await
+}
+
+fn event(
+	event_type: &StateEventType,
+	event_id: &EventId,
+	state_key: &str,
+	content: &Value,
+) -> Value {
+	with_state_key(pdu_json(event_id, room(), sender(), event_type, content), state_key)
+}
+
+async fn summarize(services: &Services) -> Result<Summary> {
+	let (membership, membership_json) = invite()?;
+	let warnings = Warnings::capture();
+	let summary = services
+		.state
+		.summary_pdus(&membership, &membership_json, &RoomVersionId::V11)
+		.await
+		.iter()
+		.map(|served| serde_json::from_str(served.get()))
+		.collect::<Result<_, _>>()?;
+
+	Ok((summary, warnings))
+}
+
+async fn summarize_stripped(services: &Services) -> Result<Summary> {
+	let (membership, _) = invite()?;
+	let warnings = Warnings::capture();
+	let summary = services.state.summary_stripped(&membership).await;
+
+	Ok((json_events(&summary)?, warnings))
+}
+
+fn invite() -> Result<(PduEvent, CanonicalJsonObject)> {
+	let content = json!({"membership": "invite"});
+	let invite = event(
+		&StateEventType::RoomMember,
+		event_id!("$invite:localhost"),
+		"@invitee:remote.invalid",
+		&content,
+	);
+
+	Ok((serde_json::from_value(invite.clone())?, serde_json::from_value(invite)?))
+}
+
+fn room() -> &'static RoomId { room_id!("!summary:localhost") }
+
+fn sender() -> &'static UserId { user_id!("@sender:localhost") }
+
+fn missing() -> &'static EventId { event_id!("$missing-topic:localhost") }
+
+fn stripped() -> &'static EventId { event_id!("$stripped-avatar:localhost") }
+
+fn unmapped() -> &'static EventId { event_id!("$unmapped-join-rules:localhost") }

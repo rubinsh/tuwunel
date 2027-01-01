@@ -6,12 +6,13 @@ use std::{
 
 use axum::extract::State;
 use futures::{
-	StreamExt,
+	StreamExt, TryStreamExt,
 	future::ready,
 	stream::{once, unfold},
 };
 use ruma::{
-	OwnedRoomId, OwnedServerName, RoomId, UInt, UserId, api::client::space::get_hierarchy,
+	OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
+	api::client::space::{SpaceHierarchyRoomsChunk, get_hierarchy},
 };
 use tuwunel_core::{
 	Err, Result, debug_error, error,
@@ -33,16 +34,27 @@ use tuwunel_service::{
 	},
 };
 
-use crate::Ruma;
+use crate::RumaInline;
 
 /// Inputs for [`get_client_hierarchy`], shared by the client-server
 /// `/hierarchy` route and the admin room-hierarchy endpoint.
-pub(crate) struct HierarchyArgs<'a> {
+pub struct HierarchyArgs<'a> {
+	/// User requesting the room hierarchy.
 	pub sender_user: &'a UserId,
+
+	/// Root room of the hierarchy traversal.
 	pub room_id: &'a RoomId,
+
+	/// Maximum number of rooms returned on the page.
 	pub limit: usize,
+
+	/// Maximum depth to traverse below the root room.
 	pub max_depth: usize,
+
+	/// Whether traversal follows only suggested child links.
 	pub suggested_only: bool,
+
+	/// Short room IDs omitted from the returned page.
 	pub skip_room_ids: &'a [ShortRoomId],
 
 	/// Traverse from the server's perspective without federating and skip the
@@ -56,7 +68,7 @@ pub(crate) struct HierarchyArgs<'a> {
 /// of a given space.
 pub(crate) async fn get_hierarchy_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_hierarchy::v1::Request>,
+	body: RumaInline<get_hierarchy::v1::Request>,
 ) -> Result<get_hierarchy::v1::Response> {
 	let limit = body
 		.limit
@@ -97,7 +109,10 @@ pub(crate) async fn get_hierarchy_route(
 	.await
 }
 
-pub(crate) async fn get_client_hierarchy(
+/// Traverses a room hierarchy with the supplied visibility policy.
+///
+/// Administrator visibility bypass uses the server's perspective without federating.
+pub async fn get_client_hierarchy(
 	services: &Services,
 	args: HierarchyArgs<'_>,
 ) -> Result<get_hierarchy::v1::Response> {
@@ -130,7 +145,6 @@ pub(crate) async fn get_client_hierarchy(
 			services
 				.state_cache
 				.servers_invite_via(room_id)
-				.map(ToOwned::to_owned)
 				.collect()
 				.await,
 	};
@@ -254,39 +268,53 @@ pub(crate) async fn get_client_hierarchy(
 	// emitted so far (previous pages + this page). The next request skips all
 	// of them and resumes from the next position in the traversal order.
 	let next_batch = (limit > 0 && rooms.len() >= limit)
-		.then_async(async || {
-			let next_skip = skip_room_ids
-				.iter()
-				.copied()
-				.stream()
-				.chain(rooms.iter().stream().then(async |chunk| {
-					// `get_or_create_shortroomid` is used (not `get_shortroomid`) because rooms
-					// in a remote hierarchy our server has never touched have no shortroomid
-					// allocated yet; `get_shortroomid` would return `Err` and the room would
-					// silently fall out of the skip set, causing the next page to re-emit the
-					// same rooms with the same token — an infinite loop.
-					services
-						.short
-						.get_or_create_shortroomid(&chunk.summary.room_id)
-						.await
-				}))
-				.collect::<Vec<_>>()
-				.await;
+		.then_async(async || -> Result<Option<PaginationToken>> {
+			let next_skip = emitted_short_room_ids(services, skip_room_ids, &rooms).await?;
 
 			// Backstop against pagination loops: only return a token if the skip
-			// set strictly grew. With `get_or_create_shortroomid` above this should
-			// always hold when `rooms.len() >= limit`, but checking is cheap.
-			(next_skip.len() > skip_room_ids.len()).then_some(PaginationToken {
+			// set strictly grew. With every emitted room's short ID created this
+			// should always hold when `rooms.len() >= limit`, but checking is cheap.
+			let grew = next_skip.len() > skip_room_ids.len();
+			let token = grew.then_some(PaginationToken {
 				suggested_only,
 				short_room_ids: next_skip,
 				limit: limit.try_into().unwrap_or_default(),
 				max_depth: max_depth.try_into().unwrap_or_default(),
-			})
+			});
+
+			Ok(token)
 		})
 		.await
+		.transpose()?
 		.flatten()
 		.as_ref()
 		.map(ToString::to_string);
 
 	Ok(get_hierarchy::v1::Response { rooms, next_batch })
+}
+
+/// Returns the short IDs of every room emitted so far, the earlier pages' skip
+/// set followed by this page's rooms.
+///
+/// Each room's short ID is created when missing: a room in a remote hierarchy
+/// this server never touched has none yet, and dropping it from the skip set
+/// would make the next page emit the same rooms under the same token forever.
+async fn emitted_short_room_ids(
+	services: &Services,
+	skip_room_ids: &[ShortRoomId],
+	rooms: &[SpaceHierarchyRoomsChunk],
+) -> Result<Vec<ShortRoomId>> {
+	skip_room_ids
+		.iter()
+		.copied()
+		.map(Ok)
+		.stream()
+		.chain(rooms.iter().stream().then(async |chunk| {
+			services
+				.short
+				.get_or_create_shortroomid(&chunk.summary.room_id)
+				.await
+		}))
+		.try_collect()
+		.await
 }

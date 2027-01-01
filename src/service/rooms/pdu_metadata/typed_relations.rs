@@ -1,19 +1,23 @@
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, events::relation::RelationType,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, RoomId,
+	events::relation::RelationType,
 };
 use tuwunel_core::{
 	Result,
 	arrayvec::ArrayVec,
 	implement,
-	matrix::{Event, PduCount, RawPduId},
 	utils::{
+		result::NotFound,
 		stream::{ReadyExt, TryIgnore},
 		u64_from_u8,
 	},
+	warn,
 };
+use tuwunel_database::Txn;
+use tuwunel_matrix::{Event, PduCount, PduId, RawPduId};
 
 use super::Service;
-use crate::rooms::short::ShortRoomId;
+use crate::rooms::short::{ShortEventId, ShortRoomId};
 
 /// `relatesto_typed` key buffer, sized to the writer's fixed length.
 ///
@@ -23,11 +27,37 @@ pub(crate) type Key = ArrayVec<u8, KEY_LEN>;
 
 type Prefix = ArrayVec<u8, PREFIX_LEN>;
 
+/// An arriving event's `m.replace` or `m.reference` relation, read before the
+/// event's count is taken.
+///
+/// Staging it takes the child event and both events' positions, which the
+/// append knows by then, so nothing is read once the event's count is taken.
+#[derive(Clone, Copy)]
+pub(crate) struct Relation {
+	tag: Tag,
+	child_short: ShortEventId,
+}
+
+/// What deriving an event's `relatesto_typed` row from storage found.
+///
+/// The derivation reads the parent's mapping without trusting it, so a damaged
+/// mapping is an answer of its own rather than a panic.
+pub(crate) enum Derived {
+	/// The key the event is indexed under.
+	Key(Key),
+
+	/// The event is not an indexed relation.
+	Unindexed,
+
+	/// The parent's `eventid_pduid` value is not a PDU id.
+	UnreadableParent(OwnedEventId),
+}
+
 /// `relatesto_typed` rel_type discriminant, occupying one key byte between the
 /// parent `RawPduId` and the child's ts. Stable on-disk format; the explicit
 /// discriminants are permanent and must stay distinct.
 #[derive(Clone, Copy)]
-pub(super) enum Tag {
+pub(crate) enum Tag {
 	Replace = 0x01,
 	Reference = 0x02,
 }
@@ -51,10 +81,12 @@ pub(super) const KEY_LEN: usize = PREFIX_LEN + size_of::<u64>() * 2;
 /// `relatesto_typed` key: byte offset of the child `PduCount` (the key tail).
 pub(super) const CHILD_COUNT_OFFSET: usize = KEY_LEN - size_of::<u64>();
 
-/// Maintain the `rel_type`-aware relation index for an `m.replace` or
-/// `m.reference` child of `parent`. The row is keyed by the parent so a serve
-/// of `parent` seeks its newest edit (or its references) without loading
-/// non-matching children. Indexed unconditionally; only the read fold is gated.
+/// Commits the typed relation row of an `m.replace` or `m.reference` child.
+///
+/// An event committing it with its row reads it through `typed_relation` and
+/// stages it through `stage_typed_relation` instead. Any other relation type, a
+/// backfilled event on either side, a parent not stored in the child's room or
+/// whose lookup fails, or a child whose short ID cannot be read, is not indexed.
 #[implement(Service)]
 #[tracing::instrument(skip(self, child), level = "debug")]
 pub async fn add_typed_relation<E: Event>(
@@ -65,33 +97,84 @@ pub async fn add_typed_relation<E: Event>(
 	child: &E,
 	rel_type: RelationType,
 ) {
-	let Some(tag) = tag(&rel_type) else {
+	let (Some(tag), PduCount::Normal(_)) = (tag(&rel_type), child_count) else {
 		return;
 	};
 
-	let Ok(parent_count) = self.services.timeline.get_pdu_count(parent).await else {
+	let Ok(parent_id) = self.services.timeline.get_pdu_id(parent).await else {
 		return;
 	};
 
-	let (PduCount::Normal(_), PduCount::Normal(_)) = (parent_count, child_count) else {
-		return; // backfilled relations are not indexed
+	let same_room = parent_id.shortroomid() == shortroomid.to_be_bytes();
+	let (true, parent_count @ PduCount::Normal(_)) = (same_room, parent_id.pdu_count()) else {
+		return;
 	};
 
-	let child_short = self
-		.services
-		.short
-		.get_or_create_shorteventid(child.event_id())
-		.await;
+	let Ok(child_short) = self.child_short(child).await else {
+		return;
+	};
 
-	let child_ts = u64::from(child.origin_server_ts().get());
-	let key = key(shortroomid, parent_count, tag, child_ts, child_count);
-
-	self.db
-		.relatesto_typed
-		.aput_raw::<KEY_LEN, _, _>(key.as_slice(), child_short.to_be_bytes());
+	if let Some(key) = indexed_key(shortroomid, parent_count, tag, child, child_count) {
+		self.db
+			.relatesto_typed
+			.insert(&key, child_short.to_be_bytes());
+	}
 }
 
-fn tag(rel_type: &RelationType) -> Option<Tag> {
+/// Reads what indexing `child` as a `rel_type` child needs, before its count is
+/// taken.
+///
+/// Only an `m.replace` or `m.reference` child is indexed; any other gives
+/// `None`. The child's short ID is allocated now, in its own write, so the
+/// caller first checks that the parent is not backfilled.
+///
+/// # Errors
+///
+/// Returns an error when the child's mapping cannot be read.
+#[implement(Service)]
+#[tracing::instrument(skip(self, child), level = "debug")]
+pub(crate) async fn typed_relation<E: Event>(
+	&self,
+	child: &E,
+	rel_type: &RelationType,
+) -> Result<Option<Relation>> {
+	let Some(tag) = tag(rel_type) else {
+		return Ok(None);
+	};
+
+	let child_short = self.child_short(child).await?;
+
+	Ok(Some(Relation { tag, child_short }))
+}
+
+/// Stages the row of `relation` for its child at `child_id`, under the event at
+/// `parent_count`, into `txn`.
+///
+/// The row is keyed by the parent, so a serve of the parent seeks its newest
+/// edit (or its references) without loading non-matching children. Indexed
+/// unconditionally; only the read fold is gated. A backfilled event on either
+/// side is not indexed.
+#[implement(Service)]
+pub(crate) fn stage_typed_relation<E: Event>(
+	&self,
+	txn: Txn,
+	relation: Relation,
+	parent_count: PduCount,
+	child: &E,
+	child_id: PduId,
+) -> Txn {
+	let Relation { tag, child_short } = relation;
+	let PduId { shortroomid, count } = child_id;
+
+	indexed_key(shortroomid, parent_count, tag, child, count)
+		.into_iter()
+		.fold(txn, |mut txn, key| {
+			txn.insert_raw(&self.db.relatesto_typed, key, child_short.to_be_bytes());
+			txn
+		})
+}
+
+pub(super) fn tag(rel_type: &RelationType) -> Option<Tag> {
 	match rel_type {
 		| RelationType::Replacement => Some(Tag::Replace),
 		| RelationType::Reference => Some(Tag::Reference),
@@ -99,7 +182,34 @@ fn tag(rel_type: &RelationType) -> Option<Tag> {
 	}
 }
 
-pub(super) fn key(
+#[implement(Service)]
+async fn child_short<E: Event>(&self, child: &E) -> Result<ShortEventId> {
+	self.services
+		.short
+		.get_or_create_shorteventid(child.event_id())
+		.await
+}
+
+/// The key a relation is indexed under, once its parent's position is known.
+///
+/// A backfilled event on either side is not indexed, and gives `None`.
+pub(super) fn indexed_key<E: Event>(
+	shortroomid: ShortRoomId,
+	parent_count: PduCount,
+	tag: Tag,
+	child: &E,
+	child_count: PduCount,
+) -> Option<Key> {
+	let (PduCount::Normal(_), PduCount::Normal(_)) = (parent_count, child_count) else {
+		return None;
+	};
+
+	let child_ts = u64::from(child.origin_server_ts().get());
+
+	Some(key(shortroomid, parent_count, tag, child_ts, child_count))
+}
+
+pub(crate) fn key(
 	shortroomid: ShortRoomId,
 	parent: PduCount,
 	tag: Tag,
@@ -116,13 +226,32 @@ pub(super) fn key(
 	key
 }
 
-/// Remove the `relatesto_typed` row for a redacted `m.replace` or `m.reference`
-/// child. Storage hygiene for edits; correctness-critical for references, whose
-/// read emits from the index value without loading the child. Call before the
+/// Reads the child a stored `relatesto_typed` key names.
+///
+/// A key of any length but the writer's is not a relation row and gives `None`.
+pub(crate) fn key_child(key: &[u8]) -> Option<PduId> {
+	key.len().eq(&KEY_LEN).then(|| PduId {
+		shortroomid: u64_from_u8(&key[..size_of::<ShortRoomId>()]),
+		count: PduCount::from_unsigned(u64_from_u8(&key[CHILD_COUNT_OFFSET..])),
+	})
+}
+
+/// Stages the delete of the `relatesto_typed` row for a redacted `m.replace` or
+/// `m.reference` child, in the redaction's write.
+///
+/// Storage hygiene for edits; correctness-critical for references, whose read
+/// emits from the index value without loading the child. Call before the
 /// child's content is stripped, while its relation fields are still readable.
+/// If the parent's position lookup fails, the child's index entry remains;
+/// errors other than a missing parent are logged.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "debug")]
-pub async fn delete_typed_relation(&self, child_id: &RawPduId, child: &CanonicalJsonObject) {
+pub(crate) async fn stage_typed_relation_delete(
+	&self,
+	txn: &mut Txn,
+	child_id: &RawPduId,
+	child: &CanonicalJsonObject,
+) {
 	let Some(relates_to) = child
 		.get("content")
 		.and_then(CanonicalJsonValue::as_object)
@@ -160,11 +289,13 @@ pub async fn delete_typed_relation(&self, child_id: &RawPduId, child: &Canonical
 	let child_count = child_id.pdu_count();
 	let shortroomid = u64_from_u8(&child_id.shortroomid());
 
-	let Ok(parent_count) = self
+	let Ok(Some(parent_count)) = self
 		.services
 		.timeline
 		.get_pdu_count(&parent)
 		.await
+		.present()
+		.inspect_err(|error| warn!(%parent, %error, "Typed relation parent unreadable"))
 	else {
 		return;
 	};
@@ -175,7 +306,7 @@ pub async fn delete_typed_relation(&self, child_id: &RawPduId, child: &Canonical
 
 	let key = key(shortroomid, parent_count, tag, child_ts, child_count);
 
-	self.db.relatesto_typed.remove(key.as_slice());
+	txn.del_raw(&self.db.relatesto_typed, key.as_slice());
 }
 
 #[implement(Service)]

@@ -4,9 +4,14 @@
 //! human-readable durations, and choose display units. These clocks are not
 //! monotonic and can be affected by system-time changes.
 
+mod elapsed;
 pub mod exponential_backoff;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use elapsed::Elapsed;
+use http::HeaderValue;
+use ruma::api::error::RetryAfter;
 
 use crate::{Result, err};
 
@@ -52,6 +57,14 @@ pub fn duration_since_epoch(timepoint: SystemTime) -> Duration {
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or(Duration::ZERO)
 }
+
+/// Converts a duration to whole milliseconds when they fit in a `u64`.
+///
+/// The submillisecond remainder is discarded; a count past `u64::MAX` gives
+/// `None` rather than truncating.
+#[inline]
+#[must_use]
+pub fn millis(duration: Duration) -> Option<u64> { duration.as_millis().try_into().ok() }
 
 /// Adds a duration to the Unix epoch using checked arithmetic.
 ///
@@ -107,6 +120,37 @@ pub fn parse_duration(duration: &str) -> Result<Duration> {
 		.map_err(|error| err!("'{duration:?}' is not a valid duration string: {error:?}"))
 }
 
+/// Parses a `Retry-After` header into the wait it asks for, counted from now.
+///
+/// The header holds either seconds or an HTTP-date (RFC 9110 §10.2.3). A date
+/// already past asks for `Duration::ZERO`; an unparsable header yields `None`.
+#[must_use]
+pub fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
+	RetryAfter::try_from(value)
+		.ok()
+		.map(retry_after_delay)
+}
+
+/// Converts a `Retry-After` value into the wait it asks for, counted from now.
+///
+/// A delay is used as is; a date already past asks for `Duration::ZERO`.
+#[must_use]
+pub fn retry_after_delay(retry_after: RetryAfter) -> Duration {
+	match retry_after {
+		| RetryAfter::Delay(delay) => delay,
+		| RetryAfter::DateTime(time) => duration_since_epoch(time).saturating_sub(now()),
+	}
+}
+
+/// Checks whether an optional deadline has passed.
+///
+/// An absent deadline never passes.
+#[inline]
+#[must_use]
+pub fn deadline_has_passed(deadline: Option<SystemTime>) -> bool {
+	deadline.is_some_and(timepoint_has_passed)
+}
+
 /// Checks whether a system time is at or before the current wall-clock time.
 ///
 /// Equality is considered passed. A time later than the sampled current time
@@ -148,7 +192,7 @@ pub fn format(ts: SystemTime, str: &str) -> String {
 ///
 /// The unit and scale component come from [`whole_and_frac`]. Output has the
 /// form `{whole}.{scaled} {unit}`, where `scaled` is the component multiplied
-/// by 100, truncated to an integer, and emitted without zero padding.
+/// by 100, truncated to an integer, and zero-padded to two digits.
 #[must_use]
 #[expect(
 	clippy::as_conversions,
@@ -158,7 +202,7 @@ pub fn format(ts: SystemTime, str: &str) -> String {
 pub fn pretty(d: Duration) -> String {
 	use Unit::*;
 
-	let fmt = |w, f, u| format!("{w}.{f} {u}");
+	let fmt = |w, f, u| format!("{w}.{f:02} {u}");
 	let gen64 = |w, f, u| fmt(w, (f * 100.0) as u32, u);
 	let gen128 = |w, f, u| gen64(u64::try_from(w).expect("u128 to u64"), f, u);
 	match whole_and_frac(d) {
@@ -172,8 +216,7 @@ pub fn pretty(d: Duration) -> String {
 	}
 }
 
-/// Pairs a duration's selected whole unit with a floating-point scale
-/// component.
+/// Pairs a duration's selected whole unit with its fraction in `[0, 1)`.
 ///
 /// For days through minutes, the second value is a whole-second remainder
 /// divided by the selected unit, so subsecond data is discarded. Seconds use
@@ -191,8 +234,8 @@ pub fn whole_and_frac(d: Duration) -> (Unit, f64) {
 		| Hours(_) => (d.as_secs() % 3_600) as f64 / 3_600.0,
 		| Mins(_) => (d.as_secs() % 60) as f64 / 60.0,
 		| Secs(_) => f64::from(d.subsec_millis()) / 1000.0,
-		| Millis(_) => f64::from(d.subsec_micros()) / 1000.0,
-		| Micros(_) => f64::from(d.subsec_nanos()) / 1000.0,
+		| Millis(_) => f64::from(d.subsec_micros() % 1000) / 1000.0,
+		| Micros(_) => f64::from(d.subsec_nanos() % 1000) / 1000.0,
 		| Nanos(_) => 0.0,
 	})
 }

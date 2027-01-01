@@ -1,17 +1,23 @@
 use std::sync::Arc;
 
 use ruma::{
-	events::{AnySyncMessageLikeEvent, room::encrypted::Relation},
-	serde::Raw,
+	OwnedRoomId,
+	events::{ignored_user_list::IgnoredUserListEventContent, room::encrypted::Relation},
 };
 use serde::Deserialize;
-use tuwunel_core::{Result, matrix::Pdu};
+use tuwunel_core::Result;
 use tuwunel_database::Map;
+use tuwunel_matrix::Event;
+
+#[cfg(test)]
+use crate::test_utils::Fault;
+use crate::users::is_ignored;
 
 mod bundling;
 mod purge;
 mod references;
 mod relations;
+pub use relations::{RelationQuery, RequesterQuery};
 pub(crate) mod typed_relations;
 
 #[cfg(test)]
@@ -20,9 +26,14 @@ mod tests;
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 	db: Data,
+
+	/// Fails the probe of whether a stored event cites another.
+	#[cfg(test)]
+	pub(crate) reference_probe: Fault,
 }
 
 struct Data {
+	eventid_pduid: Arc<Map>,
 	tofrom_relation: Arc<Map>,
 	relatesto_typed: Arc<Map>,
 	referencedevents: Arc<Map>,
@@ -35,24 +46,9 @@ struct ExtractRelatesTo {
 	relates_to: Relation,
 }
 
-/// Requester-specific MSC3856 adjustment for one thread root in `/threads`.
-///
-/// Root redaction, visible replies, latest event, and reply count depend on the
-/// requesting user and their ignore list. The resulting view must not be reused
-/// across requesters.
-///
-/// `Unchanged` preserves the served root, while `Omitted` removes it from the
-/// response. Each `Adjusted` field is `None` when that facet needs no change. A
-/// supplied `root` provides redacted content while the caller retains the
-/// served `unsigned`.
-pub enum IgnoredThreadView {
-	Unchanged,
-	Omitted,
-	Adjusted {
-		root: Option<Box<Pdu>>,
-		count: Option<usize>,
-		latest: Option<Raw<AnySyncMessageLikeEvent>>,
-	},
+#[derive(Deserialize)]
+struct ExtractRoomId {
+	room_id: OwnedRoomId,
 }
 
 impl crate::Service for Service {
@@ -60,13 +56,24 @@ impl crate::Service for Service {
 		Ok(Arc::new(Self {
 			services: args.services.clone(),
 			db: Data {
+				eventid_pduid: args.db["eventid_pduid"].clone(),
 				tofrom_relation: args.db["tofrom_relation"].clone(),
 				relatesto_typed: args.db["relatesto_typed"].clone(),
 				referencedevents: args.db["referencedevents"].clone(),
 				softfailedeventids: args.db["softfailedeventids"].clone(),
 			},
+			#[cfg(test)]
+			reference_probe: Fault::default(),
 		}))
 	}
 
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
+}
+
+/// Whether a requester's ignored-user list hides `pdu`.
+///
+/// State events stay visible whoever sent them, as the spec's ignored-user
+/// module requires, so that room state reads the same to every member.
+fn is_ignored_event<E: Event>(ignored: Option<&IgnoredUserListEventContent>, pdu: &E) -> bool {
+	pdu.state_key().is_none() && is_ignored(ignored, pdu.sender())
 }

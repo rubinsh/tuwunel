@@ -20,14 +20,15 @@ use ruma::{
 };
 use serde_json::{Value as JsonValue, json, value::to_raw_value};
 use tuwunel_core::{
-	Err, Result, debug_info, err, error, implement, info, is_equal_to, is_less_than,
-	matrix::{Event, StateKey, pdu::PduBuilder, room_version},
+	Err, Result, debug_info, err, error, implement, info, is_less_than,
+	itertools::Itertools,
 	utils::{
 		ReadyExt,
 		future::TryExtExt,
 		stream::{IterStream, TryIgnore, WidebandExt},
 	},
 };
+use tuwunel_matrix::{Event, StateKey, pdu::PduBuilder, room_version};
 use tuwunel_service::{Services, rooms::timeline::RoomMutexGuard};
 
 use crate::Ruma;
@@ -44,6 +45,8 @@ const RECOMMENDED_TRANSFERABLE_STATE_EVENT_TYPES: &[StateEventType; 9] = &[
 	StateEventType::RoomJoinRules,
 	StateEventType::RoomPowerLevels,
 ];
+
+const RTC_SLOT_TYPES: [&str; 2] = ["m.rtc.slot", "org.matrix.msc4143.rtc.slot"];
 
 #[derive(Debug)]
 struct RoomUpgradeContext<'a> {
@@ -86,6 +89,12 @@ pub(crate) async fn upgrade_room_route(
 			"This server does not support that room version.",
 		)));
 	}
+
+	// Asked before the room's lock, so a slow receiver delays none of its events.
+	services
+		.antispam
+		.user_may_create_room(sender_user)
+		.await?;
 
 	let old_room_id = &body.room_id;
 	let old_state_lock = services.state.mutex.lock(old_room_id).await;
@@ -204,7 +213,7 @@ async fn upgrade_room_create(
 	new_version: &RoomVersionId,
 	version_rules: &RoomVersionRules,
 	predecessor: PreviousRoom,
-	mut additional_creators: Vec<OwnedUserId>,
+	additional_creators: Vec<OwnedUserId>,
 ) -> Result<(OwnedRoomId, RoomMutexGuard)> {
 	// Get the old room creation event
 	let mut content: CanonicalJsonObject = services
@@ -224,8 +233,12 @@ async fn upgrade_room_create(
 		.authorization
 		.additional_room_creators
 	{
-		additional_creators.sort();
-		additional_creators.dedup();
+		let additional_creators = additional_creators
+			.into_iter()
+			.sorted()
+			.dedup()
+			.collect_vec();
+
 		content.remove("additional_creators");
 		if !additional_creators.is_empty() {
 			content.insert("additional_creators".into(), json!(additional_creators).try_into()?);
@@ -238,25 +251,11 @@ async fn upgrade_room_create(
 		return Err!(Request(BadJson("Error forming creation event: {e}")));
 	}
 
-	let room_id = ruma::room_id!("!thiswillbereplaced").to_owned();
-	let state_lock = services.state.mutex.lock(&room_id).await;
 	let create_event_id = services
 		.timeline
-		.build_and_append_pdu(
-			PduBuilder {
-				event_type: TimelineEventType::RoomCreate,
-				content: to_raw_value(&content)?.into(),
-				state_key: Some(StateKey::new()),
-				..Default::default()
-			},
-			sender_user,
-			&room_id,
-			&state_lock,
-		)
-		.boxed()
+		.build_and_append_create_pdu(content, sender_user, None, None)
+		.boxed() // size firewall
 		.await?;
-
-	drop(state_lock);
 
 	// The real room_id is now the event_id.
 	let room_id = OwnedRoomId::from_parts('!', create_event_id.localpart(), None)?;
@@ -280,7 +279,7 @@ async fn upgrade_room_create_legacy(
 	let _short_id = services
 		.short
 		.get_or_create_shortroomid(&new_room_id)
-		.await;
+		.await?;
 
 	// Get the old room creation event
 	let mut content: CanonicalJsonObject = services
@@ -332,6 +331,8 @@ async fn transfer_room(&self) -> Result {
 	self.move_state_events().await?;
 
 	self.move_space_state().await?;
+
+	self.move_rtc_slots().await?;
 
 	self.move_sender_user().await?;
 
@@ -454,9 +455,6 @@ async fn move_state_events(&self) -> Result {
 // MSC4168: copy m.space.parent for any room, plus m.space.child when the
 // old room is itself a space, into the upgraded room.
 #[implement(RoomUpgradeContext, params = "<'_>")]
-// try_for_each requires FnMut returning a nameable future; an async closure
-// capturing self does not satisfy it.
-#[expect(closure_returning_async_block)]
 #[tracing::instrument(level = "debug")]
 async fn move_space_state(&self) -> Result {
 	let old_room_is_space = self
@@ -477,6 +475,23 @@ async fn move_space_state(&self) -> Result {
 		| false => &[StateEventType::SpaceParent],
 	};
 
+	self.move_keyed_state(event_types).await
+}
+
+#[implement(RoomUpgradeContext, params = "<'_>")]
+#[tracing::instrument(level = "debug")]
+async fn move_rtc_slots(&self) -> Result {
+	// MSC4143: copy RTC slots into the upgraded room.
+	self.move_keyed_state(&RTC_SLOT_TYPES.map(StateEventType::from))
+		.await
+}
+
+#[implement(RoomUpgradeContext, params = "<'_>")]
+// try_for_each requires FnMut returning a nameable future; an async closure
+// capturing self does not satisfy it.
+#[expect(closure_returning_async_block)]
+#[tracing::instrument(level = "debug")]
+async fn move_keyed_state(&self, event_types: &[StateEventType]) -> Result {
 	event_types
 		.iter()
 		.stream()
@@ -506,7 +521,7 @@ async fn move_space_state(&self) -> Result {
 							self.new_state_lock,
 						)
 						.inspect_err(|e| {
-							error!(?event, ?self, "Failed to copy space state: {e}");
+							error!(?event, ?self, %e, "Failed to copy keyed state");
 						})
 						.await
 						.ok();
@@ -522,60 +537,22 @@ async fn move_space_state(&self) -> Result {
 async fn rebuild_state_event<Pdu: Event>(&self, event: &Pdu) -> Result<PduBuilder> {
 	let content = match event.kind() {
 		| TimelineEventType::RoomPowerLevels => {
-			let mut content = event.get_content_as_value();
-
-			if self
+			let new_privileges_creators = self
 				.new_version_rules
 				.authorization
-				.explicitly_privilege_room_creators
-			{
-				if let Some(users) = content
-					.get_mut("users")
-					.and_then(JsonValue::as_object_mut)
-				{
-					users.retain(|user_id, _pl| {
-						!self
-							.additional_creators
-							.iter()
-							.map(AsRef::as_ref)
-							.chain(once(self.creator))
-							.map(UserId::as_str)
-							.any(is_equal_to!(user_id.as_str()))
-					});
-				}
+				.explicitly_privilege_room_creators;
 
-				if self.creator == self.sender_user
-					&& content["events"]["m.room.tombstone"]
-						.as_i64()
-						.is_none_or(is_less_than!(150))
-				{
-					content["events"]["m.room.tombstone"] = json!(150);
-				}
-			} else if self
+			let old_privileges_creators = self
 				.old_version_rules
 				.authorization
-				.explicitly_privilege_room_creators
-			{
-				#[expect(clippy::collapsible_if)]
-				if let Some(users) = content
-					.as_object_mut()
-					.expect("power levels event content must be an object")
-					.entry("users")
-					.or_insert(json!({}))
-					.as_object_mut()
-				{
-					let level = json!(1000);
+				.explicitly_privilege_room_creators;
 
-					self.services
-						.state_accessor
-						.get_create(self.old_room_id)
-						.await?
-						.creators(&self.old_version_rules.authorization)?
-						.for_each(|user_id| {
-							users.insert(user_id.to_string(), level.clone());
-						});
-				}
-			}
+			let content = match event.get_content_as_value() {
+				| content if new_privileges_creators => self.strip_creators(content),
+				| content if old_privileges_creators =>
+					self.promote_old_creators(content).await?,
+				| content => content,
+			};
 
 			to_raw_value(&content)?
 		},
@@ -599,6 +576,76 @@ async fn rebuild_state_event<Pdu: Event>(&self, event: &Pdu) -> Result<PduBuilde
 		state_key: event.state_key().map(Into::into),
 		..Default::default()
 	})
+}
+
+// MSC4289: creators need no users entry, and only they may tombstone by default.
+#[implement(RoomUpgradeContext, params = "<'_>")]
+fn strip_creators(&self, mut content: JsonValue) -> JsonValue {
+	if let Some(users) = content
+		.get_mut("users")
+		.and_then(JsonValue::as_object_mut)
+	{
+		self.additional_creators
+			.iter()
+			.map(AsRef::as_ref)
+			.chain(once(self.creator))
+			.map(UserId::as_str)
+			.for_each(|user_id| {
+				users.remove(user_id);
+			});
+	}
+
+	if self.creator == self.sender_user
+		&& content["events"]["m.room.tombstone"]
+			.as_i64()
+			.is_none_or(is_less_than!(150))
+	{
+		content["events"]["m.room.tombstone"] = json!(150);
+	}
+
+	content
+}
+
+// The new room version gives creators no implicit power.
+#[implement(RoomUpgradeContext, params = "<'_>")]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn promote_old_creators(&self, content: JsonValue) -> Result<JsonValue> {
+	let promotable = content
+		.as_object()
+		.expect("power levels event content must be an object")
+		.get("users")
+		.is_none_or(JsonValue::is_object);
+
+	if !promotable {
+		return Ok(content);
+	}
+
+	let create = self
+		.services
+		.state_accessor
+		.get_create(self.old_room_id)
+		.await?;
+
+	let creators = create.creators(&self.old_version_rules.authorization)?;
+
+	Ok(promote_creators(content, creators))
+}
+
+fn promote_creators(
+	mut content: JsonValue,
+	creators: impl Iterator<Item = OwnedUserId>,
+) -> JsonValue {
+	if let Some(users) = content
+		.as_object_mut()
+		.expect("power levels event content must be an object")
+		.entry("users")
+		.or_insert(json!({}))
+		.as_object_mut()
+	{
+		users.extend(creators.map(|user_id| (user_id.to_string(), json!(1000))));
+	}
+
+	content
 }
 
 // Moves any local aliases to the new room

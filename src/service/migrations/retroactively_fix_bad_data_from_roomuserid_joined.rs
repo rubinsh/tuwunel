@@ -2,10 +2,10 @@ use futures::StreamExt;
 use ruma::events::room::member::MembershipState;
 use tuwunel_core::{
 	Result, debug_info, info,
-	matrix::PduCount,
-	utils::{ReadyExt, stream::BroadbandExt},
+	utils::{ReadyExt, math::u64_from_usize_saturating, stream::BroadbandExt},
 	warn,
 };
+use tuwunel_matrix::PduCount;
 
 use crate::Services;
 
@@ -14,8 +14,15 @@ pub(super) async fn retroactively_fix_bad_data_from_roomuserid_joined(
 ) -> Result {
 	warn!("Retroactively fixing bad data from broken roomuserid_joined");
 
-	let db = &services.db;
-	let _cork = db.cork_and_sync();
+	let _cork = services.db.cork_and_sync();
+
+	// The room count is cheap beside the per-member work, so the total is exact.
+	let total = services.metadata.iter_ids().count().await;
+
+	services
+		.server
+		.progress
+		.expect_total(u64_from_usize_saturating(total));
 
 	services
 		.metadata
@@ -59,11 +66,12 @@ pub(super) async fn retroactively_fix_bad_data_from_roomuserid_joined(
 				.state_cache
 				.update_joined_count(room_id)
 				.await;
+
+			services.server.progress.advance();
 		})
 		.await;
 
 	info!("Finished fixing");
 
-	db["global"].insert(b"retroactively_fix_bad_data_from_roomuserid_joined", []);
 	Ok(())
 }

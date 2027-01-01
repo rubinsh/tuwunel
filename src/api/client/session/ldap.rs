@@ -1,4 +1,5 @@
-use futures::FutureExt;
+use std::net::IpAddr;
+
 use ruma::{OwnedUserId, UserId};
 use tuwunel_core::{Err, Result, debug};
 use tuwunel_service::{Services, users::Register};
@@ -15,6 +16,7 @@ pub(super) async fn ldap_login(
 	user_id: &UserId,
 	lowercased_user_id: &UserId,
 	password: &str,
+	client: IpAddr,
 ) -> Result<OwnedUserId> {
 	let bind_dn = services
 		.users
@@ -31,7 +33,7 @@ pub(super) async fn ldap_login(
 			}
 
 			let Some((user_dn, is_admin)) = dns.first() else {
-				return password_login(services, user_id, lowercased_user_id, password).await;
+				return password_login(services, user_id, password, client).await;
 			};
 
 			(user_dn.clone(), *is_admin)
@@ -79,7 +81,6 @@ pub(super) async fn ldap_login(
 			services
 				.admin
 				.make_user_admin(lowercased_user_id)
-				.boxed()
 				.await?;
 		} else if !is_ldap_admin && is_tuwunel_admin {
 			services

@@ -1,54 +1,105 @@
-mod prune;
+//! Stores room state snapshots and tracks each room's forward extremities.
+//!
+//! The service associates events with compressed state hashes and replays
+//! derived cache effects when state is forced. State snapshots themselves are
+//! encoded and reconstructed by the state compressor service.
 
-use std::{collections::HashMap, fmt::Write, iter::once, sync::Arc};
+mod fetch_state;
+mod prune;
+mod replay;
+#[cfg(test)]
+mod tests;
+
+use std::{collections::HashMap, fmt::Write, iter::once, pin::pin, sync::Arc};
 
 use async_trait::async_trait;
+/// Fetches state events through a held map of short state keys.
+///
+/// Sibling services share its distinction between absent state and missing storage.
+pub(crate) use fetch_state::IdMapState;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::join_all};
+/// Re-exports the receive-path pruning goal calculation within the crate.
+///
+/// Sibling room services use it to pace extremity reduction.
 pub(crate) use prune::prune_goal;
+/// Re-exports the forward-extremity pruning result and invocation source.
+///
+/// Callers use these types to report pruning effects and select path-specific
+/// behavior.
 pub use prune::{PruneSummary, Trigger};
+/// Membership replay for a forced state.
+///
+/// The federation path prepares a replay with the room's next state and stages
+/// it in the accepted event's write.
+pub(crate) use replay::{Events, Joins, Replay, StagedReplay};
 use ruma::{
 	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId, UserId,
-	events::{AnyStrippedStateEvent, StateEventType, TimelineEventType},
+	events::{
+		AnyStrippedStateEvent, StateEventType, TimelineEventType,
+		room::create::RoomCreateEventContent,
+	},
 	room_version_rules::AuthorizationRules,
 	serde::Raw,
 };
+use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
-	Event, PduEvent, Result, err,
-	error::inspect_debug_log,
-	implement,
-	matrix::{PduCount, RoomVersionRules, StateKey, TypeStateKey, room_version},
-	result::{AndThenRef, FlatOk},
+	Err, Error, Result, boxed, err, implement,
+	result::{AndThenRef, FlatOk, NotFound},
 	smallvec::SmallVec,
 	trace,
 	utils::{
-		IterStream, MutexMap, MutexMapGuard, ReadyExt, calculate_hash,
+		IterStream, MutexMap, MutexMapGuard, ReadyExt, TryFutureExtExt, TryReadyExt,
+		calculate_hash,
+		hash::sha256::Digest,
 		mutex_map::Guard,
-		stream::{BroadbandExt, TryIgnore, WidebandExt},
+		result::LogErr,
+		stream::{TryBroadbandExt, TryIgnore, WidebandExt, automatic_width},
 	},
 	warn,
 };
 use tuwunel_database::{Deserialized, Ignore, Interfix, Map, Txn};
+use tuwunel_matrix::{
+	Event, PduEvent, RoomVersionRules, StateKey, TypeStateKey,
+	room::state::resolution::{StateMap, auth_types_for_event},
+	room_version,
+};
 
+#[cfg(test)]
+use crate::test_utils::Fault;
 use crate::{
+	globals::Permit,
+	integrity::undecodable,
 	rooms::{
 		short::{ShortEventId, ShortStateHash, ShortStateKey},
-		state_cache::MembershipUpdate,
-		state_compressor::{CompressedState, parse_compressed_state_event},
-		state_res::{StateMap, auth_types_for_event},
+		state_compressor::{
+			CompressedState, CompressedStateEvent, Delta, ShortStateInfo, StateDiff,
+			compress_state_event, state_diff,
+		},
+		timeline::Mapped,
 	},
 	services::OnceServices,
 };
 
+/// Manages current room state, event state snapshots, and forward extremities.
+///
+/// State mutations are serialized per room and delegated to the compressor for
+/// persistent delta encoding. The service also coordinates cache updates that
+/// follow forced state changes.
 pub struct Service {
 	/// Serializes room state as the middle per-room operation.
 	///
-	/// Acquire it after federation and before timeline insertion when those
-	/// mutexes share a room. Never acquire the federation mutex while holding
-	/// this guard.
+	/// Acquire it after the room's federation mutex and before an event's
+	/// evaluation mutex or the room's timeline insertion mutex, never the other
+	/// way round. A client message send acquires it after the room's send
+	/// mutex.
 	pub mutex: RoomMutexMap,
 	services: Arc<OnceServices>,
 	db: Data,
+
+	/// Fails the scan of the forward extremities a replacement deletes.
+	#[cfg(test)]
+	pub(crate) leaf_scan: Fault,
 }
 
 struct Data {
@@ -58,8 +109,61 @@ struct Data {
 }
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
+/// Guard proving exclusive access to a room's state mutation path.
+///
+/// Acquire it after the federation guard and before the timeline insertion
+/// guard when the same operation needs all three.
 pub type RoomMutexGuard = MutexMapGuard<OwnedRoomId, ()>;
 type ForwardExtremities = SmallVec<[OwnedEventId; 1]>;
+
+/// Local users a forced state's replay makes leave the room or bans.
+///
+/// A replay usually departs nobody, and rarely more than one.
+type Departed<'a> = SmallVec<[&'a UserId; 1]>;
+
+/// A local event's state, prepared ahead of the event's write.
+///
+/// [`Service::stage_local_state`] stages it in that write, so the event's
+/// association with the state before it, and a new snapshot's delta, commit
+/// with the event.
+pub struct LocalState {
+	shorteventid: ShortEventId,
+	change: Change,
+}
+
+/// What a local event does to its room's state.
+enum Change {
+	/// The event leaves the room's snapshot as it is.
+	Kept(ShortStateHash),
+
+	/// The event changes one entry in the room's state, giving a new snapshot.
+	New {
+		/// The snapshot before the event; none before a room's create event.
+		before: Option<ShortStateHash>,
+
+		/// The new snapshot as a delta from its parents.
+		diff: StateDiff,
+	},
+}
+
+/// A local event's state, staged in its write.
+///
+/// The caller keeps it until the event's write commits, so a new snapshot's
+/// count stays unretired until its delta is visible.
+pub struct StagedState {
+	/// The snapshot the event installs as the room's current state.
+	pub shortstatehash: ShortStateHash,
+
+	/// A new snapshot's count, which the caller holds until the write commits.
+	pub count: Option<Permit>,
+}
+
+type SummaryCell<'a> = (&'a StateEventType, &'a str);
+
+#[derive(Deserialize)]
+struct CreateEvent {
+	content: RoomCreateEventContent,
+}
 
 #[async_trait]
 impl crate::Service for Service {
@@ -72,6 +176,8 @@ impl crate::Service for Service {
 				roomid_shortstatehash: args.db["roomid_shortstatehash"].clone(),
 				roomid_pduleaves: args.db["roomid_pduleaves"].clone(),
 			},
+			#[cfg(test)]
+			leaf_scan: Fault::default(),
 		}))
 	}
 
@@ -85,8 +191,25 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
-/// Set the room to the given statehash and update caches.
+/// Forces a room to use an existing state snapshot.
+///
+/// The membership events among the snapshot's `added` cells replay, and the
+/// room's rebuilt counts and its state pointer commit with them in one write,
+/// even when no member changes. After the commit the room's cached appservice
+/// answers and space summary are dropped and withheld sticky events are queued
+/// to be weighed again. It then attempts a badge refresh for each departed
+/// local user and logs any refresh error. The caller holds the room state guard
+/// throughout.
+///
+/// # Errors
+///
+/// A failed read of a member event among the added cells, or of a member's
+/// transition inputs, returns with the membership rows, the room's counts and
+/// its state pointer unchanged; a remote member's stub created while preparing
+/// may remain.
 #[implement(Service)]
+// size firewall
+#[boxed(debug)]
 #[tracing::instrument(
 	name = "force",
 	level = "debug",
@@ -96,281 +219,518 @@ impl crate::Service for Service {
 		%shortstatehash,
 	)
 )]
-pub async fn force_state(
-	&self,
-	room_id: &RoomId,
+pub async fn force_state<'a>(
+	&'a self,
+	room_id: &'a RoomId,
 	shortstatehash: u64,
-	statediffnew: Arc<CompressedState>,
-	_statediffremoved: Arc<CompressedState>,
-	state_lock: &RoomMutexGuard,
+	added: &'a CompressedState,
+	state_lock: &'a RoomMutexGuard,
 ) -> Result {
-	statediffnew
-		.iter()
-		.stream()
-		.map(|&new| parse_compressed_state_event(new).1)
-		.wide_filter_map(async |shorteventid| {
-			let event_id: OwnedEventId = self
-				.services
-				.short
-				.get_eventid_from_short(shorteventid)
-				.inspect_err(inspect_debug_log)
-				.await
-				.ok()?;
-
-			self.services
-				.timeline
-				.get_pdu(&event_id)
-				.await
-				.ok()
-		})
-		.map(Ok)
-		.try_for_each(async |pdu| match pdu.kind {
-			| TimelineEventType::RoomMember => {
-				let Some(user_id) = pdu
-					.state_key
-					.as_ref()
-					.map(UserId::parse)
-					.flat_ok()
-				else {
-					return Ok(());
-				};
-
-				let Ok(membership_event) = pdu.get_content() else {
-					return Ok(());
-				};
-
-				let count = self.services.globals.next_count();
-				self.services
-					.state_cache
-					.update_membership(MembershipUpdate {
-						room_id,
-						user_id: &user_id,
-						membership_event,
-						sender: &pdu.sender,
-						last_state: None,
-						invite_via: None,
-						update_joined_count: false,
-						count: PduCount::Normal(*count),
-					})
-					.await
-			},
-			| _ => Ok(()),
-		})
-		.boxed()
+	let events = self.replay_events(added).await?;
+	let replay = self
+		.prepare_replay(room_id, &events, None)
 		.await?;
 
-	self.services
-		.state_cache
-		.update_joined_count(room_id)
+	let replay = self.read_replay_copies(replay, None).await;
+
+	// The counts are staged below even when no member is replayed.
+	let recount = false;
+	let (txn, staged, count) = self
+		.stage_replay(self.services.db.indexed_txn(), replay, recount)
 		.await;
 
-	self.set_room_state(room_id, shortstatehash, state_lock);
+	let state_cache = &self.services.state_cache;
+	let txn = state_cache.stage_joined_count(txn, room_id).await;
 
-	// Forced state may change this room's cached hierarchy summary.
+	self.stage_room_state(txn, room_id, shortstatehash, state_lock)
+		.execute();
+
+	// Before any await, so a cancelled caller still drops the caches and signals.
+	state_cache.forget_appservice_answers(room_id);
 	self.services.spaces.cache_evict(room_id);
+	self.services.sticky.state_changed(room_id);
+
+	let departed = self
+		.finish_replay(staged, Departed::new(), with_departed)
+		.await;
+
+	drop(count);
+
+	departed
+		.into_iter()
+		.stream()
+		.for_each_concurrent(automatic_width(), async |departed| {
+			self.services
+				.sending
+				.refresh_push_badge(departed)
+				.map(LogErr::log_err)
+				.map(Result::ok)
+				.await;
+		})
+		.await;
 
 	Ok(())
 }
 
-/// Generates a new StateHash and associates it with the incoming event.
+fn with_departed<'a>(mut departed: Departed<'a>, user_id: &'a UserId) -> Departed<'a> {
+	departed.push(user_id);
+	departed
+}
+
+/// Associates an event with a complete compressed state snapshot.
 ///
-/// This adds all current state events (not including the incoming event)
-/// to `stateid_pduid` and adds the incoming event to `eventid_statehash`.
+/// The snapshot hash is reused when known; otherwise a short state hash and a
+/// delta from the room's current snapshot are stored together. The association
+/// then commits in its own write. This records the event's state without
+/// advancing the room's current state.
+///
+/// # Errors
+///
+/// A missing digest mapping or room pointer is allowed. Any other lookup error,
+/// or a failure to load an existing pointer's snapshot chain, returns before
+/// either the snapshot or the association is written.
 #[implement(Service)]
-#[tracing::instrument(
-	name = "set",
-	level = "debug",
-	skip(self, state_ids_compressed),
-	fields(
-		count = ?self.services.globals.pending_count(),
-	)
-)]
 pub async fn set_event_state(
 	&self,
 	event_id: &EventId,
 	room_id: &RoomId,
 	state_ids_compressed: Arc<CompressedState>,
 ) -> Result<ShortStateHash> {
-	const KEY_LEN: usize = size_of::<ShortEventId>();
-	const VAL_LEN: usize = size_of::<ShortStateHash>();
-
-	let shorteventid = self
-		.services
-		.short
-		.get_or_create_shorteventid(event_id)
-		.await;
-
-	let state_hash = calculate_hash(state_ids_compressed.iter().map(|s| &s[..]));
-
-	if let Ok(shortstatehash) = self
-		.services
-		.short
-		.get_shortstatehash(&state_hash)
-		.await
-	{
-		self.db
-			.shorteventid_shortstatehash
-			.aput::<KEY_LEN, VAL_LEN, _, _>(shorteventid, shortstatehash);
-
-		return Ok(shortstatehash);
-	}
-
-	let previous_shortstatehash = self.get_room_shortstatehash(room_id).await;
-	let states_parents = match previous_shortstatehash {
-		| Ok(p) =>
-			self.services
-				.state_compressor
-				.load_shortstatehash_info(p)
-				.await?,
-		| _ => Vec::new(),
-	};
-
-	let (statediffnew, statediffremoved) = if let Some(parent_stateinfo) = states_parents.last() {
-		let statediffnew: CompressedState = state_ids_compressed
-			.difference(&parent_stateinfo.full_state)
-			.copied()
-			.collect();
-
-		let statediffremoved: CompressedState = parent_stateinfo
-			.full_state
-			.difference(&state_ids_compressed)
-			.copied()
-			.collect();
-
-		(Arc::new(statediffnew), Arc::new(statediffremoved))
-	} else {
-		(state_ids_compressed, Arc::new(CompressedState::new()))
-	};
-
-	let save_statediff = |txn: &mut Txn, shortstatehash| {
-		self.services
-			.state_compressor
-			.save_state_from_diff(
-				txn,
-				shortstatehash,
-				statediffnew,
-				statediffremoved,
-				1_000_000, // high number because no state will be based on this one
-				states_parents,
-			)
-	};
-
-	let (shortstatehash, _) = self
-		.services
-		.short
-		.get_or_create_shortstatehash(&state_hash, save_statediff)
+	let (shorteventid, shortstatehash) = self
+		.prepare_event_state(event_id, room_id, &state_ids_compressed)
 		.await?;
 
-	self.db
-		.shorteventid_shortstatehash
-		.aput::<KEY_LEN, VAL_LEN, _, _>(shorteventid, shortstatehash);
+	self.put_event_state((shorteventid, shortstatehash));
 
 	Ok(shortstatehash)
 }
 
-/// Generates a new StateHash and associates it with the incoming event.
+/// Writes an event's association with the snapshot before it, alone.
+#[implement(Service)]
+pub(crate) fn put_event_state(
+	&self,
+	(shorteventid, shortstatehash): (ShortEventId, ShortStateHash),
+) {
+	const KEY_LEN: usize = size_of::<ShortEventId>();
+	const VAL_LEN: usize = size_of::<ShortStateHash>();
+
+	self.db
+		.shorteventid_shortstatehash
+		.aput::<KEY_LEN, VAL_LEN, _, _>(shorteventid, shortstatehash);
+}
+
+/// Prepares an event's association with a complete compressed state snapshot,
+/// ahead of the write that stages it.
 ///
-/// This adds all current state events (not including the incoming event)
-/// to `stateid_pduid` and adds the incoming event to `eventid_statehash`.
-/// The event's short id is allocated here if absent, which is the only
-/// allocation of it on the local append path.
+/// The event's short ID is created when absent. The snapshot hash is reused
+/// when known; otherwise a short state hash and a delta from the room's current
+/// snapshot are stored together. The short ID and the snapshot each commit
+/// before the caller stages the event's association. Returns the event's short ID and the snapshot's short state hash.
+///
+/// # Errors
+///
+/// A missing digest mapping or room pointer is allowed. Any other lookup error,
+/// or a failure to load an existing pointer's snapshot chain, returns before
+/// the snapshot is written.
 #[implement(Service)]
 #[tracing::instrument(
-	name = "set",
+	name = "prepare_event",
 	level = "debug",
-	skip(self, new_pdu),
+	skip(self, state_ids_compressed),
 	fields(
 		count = ?self.services.globals.pending_count(),
 	)
 )]
-pub async fn append_to_state(&self, new_pdu: &PduEvent) -> Result<u64> {
-	const KEY_LEN: usize = size_of::<ShortEventId>();
-	const VAL_LEN: usize = size_of::<ShortStateHash>();
+pub(crate) async fn prepare_event_state(
+	&self,
+	event_id: &EventId,
+	room_id: &RoomId,
+	state_ids_compressed: &Arc<CompressedState>,
+) -> Result<(ShortEventId, ShortStateHash)> {
+	let shorteventid = self
+		.services
+		.short
+		.get_or_create_shorteventid(event_id)
+		.await?;
+
+	let state_hash = calculate_hash(state_ids_compressed.iter().map(|s| &s[..]));
+
+	if let Some(shortstatehash) = self
+		.services
+		.short
+		.get_shortstatehash(&state_hash)
+		.map(NotFound::present)
+		.await?
+	{
+		return Ok((shorteventid, shortstatehash));
+	}
+
+	let previous_shortstatehash = self
+		.get_room_shortstatehash(room_id)
+		.map(NotFound::present)
+		.await?;
+
+	let states_parents = match previous_shortstatehash {
+		| Some(p) =>
+			self.services
+				.state_compressor
+				.load_shortstatehash_info(p)
+				.await?,
+		| None => Vec::new(),
+	};
+
+	// Only the writer creating the snapshot computes its delta.
+	let delta = || {
+		states_parents
+			.last()
+			.map(|parent_stateinfo| {
+				let statediffnew: CompressedState = state_ids_compressed
+					.difference(&parent_stateinfo.full_state)
+					.copied()
+					.collect();
+
+				let statediffremoved: CompressedState = parent_stateinfo
+					.full_state
+					.difference(state_ids_compressed)
+					.copied()
+					.collect();
+
+				(Arc::new(statediffnew), Arc::new(statediffremoved))
+			})
+			.unwrap_or_else(|| (state_ids_compressed.clone(), Arc::new(CompressedState::new())))
+	};
+
+	let shortstatehash = self
+		.store_snapshot(&state_hash, &states_parents, delta)
+		.await?;
+
+	Ok((shorteventid, shortstatehash))
+}
+
+/// Stages an event's association with the snapshot before it.
+///
+/// The caller commits the returned write, so the association becomes visible
+/// together with the write's other staged rows.
+#[implement(Service)]
+pub(crate) fn stage_event_state(
+	&self,
+	mut txn: Txn,
+	shorteventid: ShortEventId,
+	shortstatehash: ShortStateHash,
+) -> Txn {
+	let association = &self.db.shorteventid_shortstatehash;
+
+	txn.insert_raw(association, shorteventid.to_be_bytes(), shortstatehash.to_be_bytes());
+	txn
+}
+
+/// Returns a compressed state with an event applied.
+///
+/// A state event replaces any entry with the same event type and state key,
+/// allocating its short IDs as needed. Any other event leaves the state
+/// unchanged.
+///
+/// # Errors
+///
+/// Returns an error when the event's or its state key's mapping cannot be read.
+#[implement(Service)]
+pub(crate) async fn compressed_state_after<Pdu: Event>(
+	&self,
+	pdu: &Pdu,
+	state: &Arc<CompressedState>,
+) -> Result<Arc<CompressedState>> {
+	let Some(state_key) = pdu.state_key() else {
+		return Ok(state.clone());
+	};
 
 	let shorteventid = self
 		.services
 		.short
-		.get_or_create_shorteventid(&new_pdu.event_id)
-		.await;
+		.get_or_create_shorteventid(pdu.event_id())
+		.await?;
 
-	let previous_shortstatehash = self
-		.get_room_shortstatehash(&new_pdu.room_id)
-		.await;
+	let (applied, replaced) = self
+		.state_entry_change(pdu, shorteventid, state_key, Some(state.as_ref()))
+		.await?;
 
-	if let Ok(p) = previous_shortstatehash {
-		self.db
-			.shorteventid_shortstatehash
-			.aput::<KEY_LEN, VAL_LEN, _, _>(shorteventid, p);
+	let state_after = replace_entry(CompressedState::clone(state), applied, replaced);
+
+	Ok(Arc::new(state_after))
+}
+
+fn replace_entry(
+	mut state: CompressedState,
+	applied: CompressedStateEvent,
+	replaced: Option<CompressedStateEvent>,
+) -> CompressedState {
+	if let Some(replaced) = replaced {
+		state.remove(&replaced);
 	}
 
-	match &new_pdu.state_key {
-		| Some(state_key) => {
-			let states_parents = match previous_shortstatehash {
-				| Ok(p) =>
-					self.services
-						.state_compressor
-						.load_shortstatehash_info(p)
-						.await?,
-				| _ => Vec::new(),
-			};
+	state.insert(applied);
+	state
+}
 
-			let shortstatekey = self
-				.services
-				.short
-				.get_or_create_shortstatekey(&new_pdu.kind.to_string().into(), state_key)
-				.await;
+/// Compresses a state event and finds the entry under its key in a snapshot.
+///
+/// The event's short IDs are allocated when absent, so the compressed entry is
+/// ready to store; a snapshot holds at most one entry under a key.
+#[implement(Service)]
+async fn state_entry_change<Pdu: Event>(
+	&self,
+	pdu: &Pdu,
+	shorteventid: ShortEventId,
+	state_key: &str,
+	full_state: Option<&CompressedState>,
+) -> Result<(CompressedStateEvent, Option<CompressedStateEvent>)> {
+	let event_type: StateEventType = pdu.event_type().to_cow_str().into();
+	let shortstatekey = self
+		.services
+		.short
+		.get_or_create_shortstatekey(&event_type, state_key)
+		.await?;
 
-			let new = self
-				.services
-				.state_compressor
-				.compress_state_event(shortstatekey, &new_pdu.event_id)
-				.await;
+	let applied = compress_state_event(shortstatekey, shorteventid);
 
-			let replaces = states_parents
-				.last()
-				.map(|info| {
-					info.full_state
-						.iter()
-						.find(|bytes| bytes.starts_with(&shortstatekey.to_be_bytes()))
-				})
-				.unwrap_or_default();
+	let start = compress_state_event(shortstatekey, 0);
+	let end = compress_state_event(shortstatekey, u64::MAX);
+	let replaced =
+		full_state.and_then(|full_state| full_state.range(start..=end).next().copied());
 
-			if Some(&new) == replaces {
-				return Ok(previous_shortstatehash.expect("must exist"));
-			}
+	Ok((applied, replaced))
+}
 
-			// TODO: statehash with deterministic inputs
-			let shortstatehash = self.services.globals.next_count();
-			let mut txn = self.services.db.txn();
+/// Stores a snapshot under its hash as a delta from its parents, unless known.
+///
+/// The delta is built only when the snapshot is new, and laid out as one no other
+/// state is based on. A room state with the same content later reuses it as laid
+/// out, which costs only compression: its full state is the same.
+#[implement(Service)]
+async fn store_snapshot(
+	&self,
+	state_hash: &Digest,
+	parents: &[ShortStateInfo],
+	delta: impl FnOnce() -> (Arc<CompressedState>, Arc<CompressedState>) + Send,
+) -> Result<ShortStateHash> {
+	let save_statediff = |txn: &mut Txn, shortstatehash| {
+		let (added, removed) = delta();
+		let delta = Delta {
+			added,
+			removed,
+			diff_to_sibling: 1_000_000, // high number: laid out as a state no other is based on
+		};
 
-			let mut statediffnew = CompressedState::new();
-			statediffnew.insert(new);
+		self.services
+			.state_compressor
+			.save_state_from_diff(txn, shortstatehash, delta, parents)
+	};
 
-			let mut statediffremoved = CompressedState::new();
-			if let Some(replaces) = replaces {
-				statediffremoved.insert(*replaces);
-			}
+	self.services
+		.short
+		.get_or_create_shortstatehash(state_hash, save_statediff)
+		.map_ok(|(shortstatehash, _)| shortstatehash)
+		.await
+}
 
+/// Prepares a local event's state ahead of the event's write.
+///
+/// Only short IDs are written here, the event's and its state key's, each
+/// committing alone. A state event that changes the room's state gets a new
+/// snapshot's delta, laid out on the room's snapshot; any other event keeps
+/// the room's snapshot. A room may be without state only for its create event.
+///
+/// # Errors
+///
+/// A failed read of the room's state or its snapshot's chain, a room without
+/// state for an event other than its create event, or a delta that cannot be
+/// laid out. Nothing of the event's state is written then.
+#[implement(Service)]
+#[tracing::instrument(name = "prepare", level = "debug", skip_all)]
+pub async fn prepare_local_state(&self, pdu: &PduEvent) -> Result<LocalState> {
+	let before = self
+		.get_room_shortstatehash(&pdu.room_id)
+		.map(NotFound::optional)
+		.await?;
+
+	self.prepare_state_on(pdu, before).await
+}
+
+/// Prepares a local event's state on a given snapshot.
+///
+/// As [`Service::prepare_local_state`], laid out on `before`, which need not be
+/// the room's current snapshot (a remote join's pre-join snapshot). The caller
+/// holds the room's state lock.
+///
+/// # Errors
+///
+/// A failed read of the snapshot's chain, or a delta that cannot be laid out.
+#[implement(Service)]
+pub async fn prepare_local_state_on(
+	&self,
+	pdu: &PduEvent,
+	before: ShortStateHash,
+) -> Result<LocalState> {
+	self.prepare_state_on(pdu, Some(before)).await
+}
+
+/// `None` is a room without state, which only its create event may start.
+#[implement(Service)]
+async fn prepare_state_on(
+	&self,
+	pdu: &PduEvent,
+	before: Option<ShortStateHash>,
+) -> Result<LocalState> {
+	let shorteventid = self
+		.services
+		.short
+		.get_or_create_shorteventid(&pdu.event_id)
+		.await?;
+
+	let change = match (before, pdu.state_key()) {
+		| (Some(before), None) => Change::Kept(before),
+		| (Some(_), Some(state_key)) =>
+			self.state_change(pdu, shorteventid, state_key, before)
+				.await?,
+		| (None, Some(state_key)) if *pdu.kind() == TimelineEventType::RoomCreate =>
+			self.state_change(pdu, shorteventid, state_key, None)
+				.await?,
+		| (None, _) => {
+			let room_id = pdu.room_id();
+
+			return Err!(Database(error!(%room_id, "No room state to append a local event to.")));
+		},
+	};
+
+	Ok(LocalState { shorteventid, change })
+}
+
+/// Lays out what a local state event does to the room's snapshot `before`.
+///
+/// An event already the state's entry for its key keeps the snapshot.
+#[implement(Service)]
+async fn state_change(
+	&self,
+	pdu: &PduEvent,
+	shorteventid: ShortEventId,
+	state_key: &str,
+	before: Option<ShortStateHash>,
+) -> Result<Change> {
+	let parents = match before {
+		| Some(before) =>
 			self.services
 				.state_compressor
-				.save_state_from_diff(
-					&mut txn,
-					*shortstatehash,
-					Arc::new(statediffnew),
-					Arc::new(statediffremoved),
-					2,
-					states_parents,
-				)?;
+				.load_shortstatehash_info(before)
+				.await?,
+		| None => Vec::new(),
+	};
 
-			txn.execute();
+	let full_state = parents
+		.last()
+		.map(|info| info.full_state.as_ref());
 
-			Ok(*shortstatehash)
+	let (new, replaces) = self
+		.state_entry_change(pdu, shorteventid, state_key, full_state)
+		.await?;
+
+	if let Some(before) = before
+		&& Some(new) == replaces
+	{
+		return Ok(Change::Kept(before));
+	}
+
+	let delta = Delta {
+		added: Arc::new([new].into()),
+		removed: Arc::new(replaces.into_iter().collect()),
+		diff_to_sibling: 2,
+	};
+
+	let diff = state_diff(delta, &parents)?;
+
+	Ok(Change::New { before, diff })
+}
+
+/// Stages a local event's prepared state in the event's write.
+///
+/// The event's association with the state before it, and a new snapshot's
+/// delta under a short state hash taken here, commit with the event. The
+/// staged state names the snapshot the event installs, and holds a new
+/// snapshot's count unretired until the caller drops it after the commit.
+#[implement(Service)]
+pub fn stage_local_state(&self, txn: Txn, state: LocalState) -> (Txn, StagedState) {
+	let LocalState { shorteventid, change } = state;
+	let before = change.before();
+	let (delta, staged) = match change {
+		| Change::Kept(shortstatehash) => (None, StagedState { shortstatehash, count: None }),
+		| Change::New { diff, .. } => {
+			let count = self.services.globals.next_count();
+			let shortstatehash = *count;
+
+			(Some((shortstatehash, diff)), StagedState { shortstatehash, count: Some(count) })
 		},
-		| _ => Ok(previous_shortstatehash.expect("first event in room must be a state event")),
+	};
+
+	let txn = self.stage_state_rows(txn, shorteventid, before, delta);
+
+	(txn, staged)
+}
+
+#[implement(Service)]
+fn stage_state_rows(
+	&self,
+	txn: Txn,
+	shorteventid: ShortEventId,
+	before: Option<ShortStateHash>,
+	delta: Option<(ShortStateHash, StateDiff)>,
+) -> Txn {
+	let txn = match before {
+		| Some(before) => self.stage_event_state(txn, shorteventid, before),
+		| None => txn,
+	};
+
+	match delta {
+		| None => txn,
+		| Some((shortstatehash, diff)) => self.stage_statediff(txn, shortstatehash, &diff),
 	}
 }
 
-/// Set the state hash to a new version, but does not update state_cache.
+#[implement(Service)]
+fn stage_statediff(&self, mut txn: Txn, shortstatehash: ShortStateHash, diff: &StateDiff) -> Txn {
+	self.services
+		.state_compressor
+		.save_statediff(&mut txn, shortstatehash, diff);
+
+	txn
+}
+
+/// The room's snapshot before a local event, if any.
+///
+/// None only before a room's create event.
+#[implement(LocalState)]
+#[inline]
+#[must_use]
+pub fn before(&self) -> Option<ShortStateHash> { self.change.before() }
+
+/// Whether a local event gives the room a new snapshot.
+///
+/// False for a message, and for a state event already its key's entry.
+#[implement(LocalState)]
+#[inline]
+#[must_use]
+pub fn changes_state(&self) -> bool { matches!(self.change, Change::New { .. }) }
+
+#[implement(Change)]
+#[inline]
+fn before(&self) -> Option<ShortStateHash> {
+	match self {
+		| Self::Kept(before) => Some(*before),
+		| Self::New { before, .. } => *before,
+	}
+}
+
+/// Sets the room's current state hash without updating derived state caches.
+///
+/// The guard proves that the caller owns the room state mutation path. Callers
+/// that change effective state must update the relevant caches separately.
 #[implement(Service)]
 #[tracing::instrument(skip(self, _mutex_lock), level = "debug")]
 pub fn set_room_state(
@@ -387,7 +747,29 @@ pub fn set_room_state(
 		.raw_aput::<BUFSIZE, _, _>(room_id, shortstatehash);
 }
 
-/// This fetches auth events from the current state.
+/// Stages into `txn` the room's current state hash, as [`Self::set_room_state`]
+/// sets it.
+///
+/// The pointer commits with the rest of the write, so an event and the state
+/// it installs become visible together. The guard is `room_id`'s state lock,
+/// held until the write commits.
+#[implement(Service)]
+pub fn stage_room_state(
+	&self,
+	mut txn: Txn,
+	room_id: &RoomId,
+	shortstatehash: u64,
+	_mutex_lock: &RoomMutexGuard,
+) -> Txn {
+	txn.insert_raw(&self.db.roomid_shortstatehash, room_id, shortstatehash.to_be_bytes());
+	txn
+}
+
+/// Fetches the auth events required from a room's current state.
+///
+/// The required state keys are derived from the proposed event and room
+/// authorization rules. A room without current state yields an empty map, and
+/// missing short-key mappings or stored PDUs are omitted.
 #[implement(Service)]
 #[expect(clippy::too_many_arguments)]
 #[tracing::instrument(skip(self, content), level = "debug")]
@@ -405,105 +787,195 @@ where
 	StateEventType: Send + Sync,
 	StateKey: Send + Sync,
 {
-	let Ok(shortstatehash) = self.get_room_shortstatehash(room_id).await else {
+	let Some(shortstatehash) = self
+		.get_room_shortstatehash(room_id)
+		.await
+		.optional()?
+	else {
 		return Ok(StateMap::new());
 	};
 
 	let sauthevents: HashMap<ShortStateKey, TypeStateKey> =
 		auth_types_for_event(kind, sender, state_key, content, auth_rules, include_create)?
 			.into_iter()
-			.stream()
-			.broad_filter_map(async |(event_type, state_key): TypeStateKey| {
+			.try_stream()
+			.broad_and_then(async |(event_type, state_key): TypeStateKey| {
 				self.services
 					.short
 					.get_shortstatekey(&event_type, &state_key)
 					.await
-					.map(move |sstatekey| (sstatekey, (event_type, state_key)))
-					.ok()
+					.map(|sstatekey| (sstatekey, (event_type, state_key)))
+					.optional()
 			})
-			.collect()
-			.await;
+			.ready_try_filter_map(Result::Ok)
+			.try_collect()
+			.await?;
 
-	let (state_keys, event_ids): (Vec<_>, Vec<_>) = self
+	let matching_state: Vec<_> = self
 		.services
 		.state_accessor
 		.state_full_shortids(shortstatehash)
-		.ready_filter_map(Result::ok)
-		.ready_filter_map(|(shortstatekey, shorteventid)| {
-			sauthevents
+		.ready_try_filter_map(|(shortstatekey, shorteventid)| {
+			Ok(sauthevents
 				.get(&shortstatekey)
-				.map(move |(ty, sk)| ((ty, sk), shorteventid))
+				.map(move |(ty, sk)| ((ty, sk), shorteventid)))
 		})
-		.unzip()
-		.await;
+		.try_collect()
+		.await?;
+	let (state_keys, event_ids): (Vec<_>, Vec<_>) = matching_state.into_iter().unzip();
 
 	self.services
 		.short
 		.multi_get_eventid_from_short(event_ids.into_iter().stream())
 		.zip(state_keys.into_iter().stream())
-		.ready_filter_map(|(event_id, (ty, sk))| Some(((ty, sk), event_id.ok()?)))
-		.broad_filter_map(async |((ty, sk), event_id): ((&_, &_), OwnedEventId)| {
-			let pdu = self.services.timeline.get_pdu(&event_id).await;
-
-			Some(((ty.clone(), sk.clone()), pdu.ok()?))
+		.map(|(event_id, state_key)| {
+			event_id
+				.map(|event_id| (state_key, event_id))
+				.optional()
 		})
-		.collect()
-		.map(Ok)
+		.ready_try_filter_map(Result::Ok)
+		.broad_and_then(async |((ty, sk), event_id): ((&_, &_), OwnedEventId)| {
+			self.services
+				.timeline
+				.get_pdu(&event_id)
+				.map_ok(|pdu| ((ty.clone(), sk.clone()), pdu))
+				.await
+				.optional()
+		})
+		.ready_try_filter_map(Result::Ok)
+		.try_collect()
 		.await
 }
 
+/// Builds stripped invite-state context for a membership event.
+///
+/// Recommended room state cells are fetched on a best-effort basis, then the
+/// supplied membership event is appended last. A cell absent from the current
+/// state is skipped, which is every cell before a room's first snapshot; any
+/// other failed lookup is logged and omitted.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "debug")]
 pub async fn summary_stripped<Pdu: Event>(&self, event: &Pdu) -> Vec<Raw<AnyStrippedStateEvent>> {
-	let cells = [
-		(&StateEventType::RoomCreate, ""),
-		(&StateEventType::RoomJoinRules, ""),
-		(&StateEventType::RoomCanonicalAlias, ""),
-		(&StateEventType::RoomName, ""),
-		(&StateEventType::RoomAvatar, ""),
-		(&StateEventType::RoomMember, event.sender().as_str()), // Add recommended events
-		(&StateEventType::RoomEncryption, ""),
-		(&StateEventType::RoomTopic, ""),
-	];
-
-	let fetches = cells.into_iter().map(|(event_type, state_key)| {
-		self.services
-			.state_accessor
-			.room_state_get(event.room_id(), event_type, state_key)
-	});
+	let room_id = event.room_id();
+	let fetches = summary_cells(event).map(|cell| self.summary_state_event(room_id, cell));
 
 	join_all(fetches)
 		.await
 		.into_iter()
-		.filter_map(Result::ok)
+		.flatten()
 		.map(Event::into_format)
 		.chain(once(event.to_format()))
 		.collect()
 }
 
-/// Like `summary_stripped`, but formats each event as a full federation PDU
-/// per the room version's event format (MSC4311). The membership `event` is
-/// formatted from its `event_json`; the recommended state cells are fetched
-/// from stored room state.
+/// The room state cells a membership event's summary recommends.
+///
+/// The sender's member event is recommended only when the event is about
+/// another user, so an invite carries its inviter's (MSC4319). A knock's
+/// sender is its subject, whose earlier membership would precede the knock.
+fn summary_cells<Pdu: Event>(event: &Pdu) -> impl Iterator<Item = SummaryCell<'_>> {
+	let sender = event.sender().as_str();
+	let inviter = event
+		.state_key()
+		.ne(&Some(sender))
+		.then_some((&StateEventType::RoomMember, sender));
+
+	[
+		(&StateEventType::RoomCreate, ""),
+		(&StateEventType::RoomJoinRules, ""),
+		(&StateEventType::RoomCanonicalAlias, ""),
+		(&StateEventType::RoomName, ""),
+		(&StateEventType::RoomAvatar, ""),
+	]
+	.into_iter()
+	.chain(inviter)
+	.chain([(&StateEventType::RoomEncryption, ""), (&StateEventType::RoomTopic, "")])
+}
+
+/// Reads one recommended cell of the room's current state.
+///
+/// The cell's lookup and its event read are separate steps because both report
+/// a miss the same way, and only the first of those is an absent cell.
 #[implement(Service)]
-#[tracing::instrument(skip_all, level = "debug")]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn summary_state_event(&self, room_id: &RoomId, cell: SummaryCell<'_>) -> Option<PduEvent> {
+	let (event_type, state_key) = cell;
+	let event_id = self
+		.services
+		.state_accessor
+		.room_state_get_id(room_id, event_type, state_key)
+		.map(|lookup| summary_event_id(room_id, cell, lookup))
+		.await?;
+
+	self.services
+		.timeline
+		.get_pdu(&event_id)
+		.inspect_err(unreadable_summary_event(room_id, &event_id))
+		.ok()
+		.await
+}
+
+fn summary_event_id(
+	room_id: &RoomId,
+	(event_type, state_key): SummaryCell<'_>,
+	lookup: Result<OwnedEventId>,
+) -> Option<OwnedEventId> {
+	lookup
+		.present()
+		.inspect_err(|error| {
+			warn!(
+				%room_id,
+				%event_type,
+				%state_key,
+				%error,
+				"Omitting unreadable summary state."
+			);
+		})
+		.flat_ok()
+}
+
+fn unreadable_summary_event(room_id: &RoomId, event_id: &EventId) -> impl Fn(&Error) {
+	move |error| warn!(%room_id, %event_id, %error, "Omitting unreadable summary event.")
+}
+
+/// Builds full-PDU invite-state context for a membership event.
+///
+/// The room's current snapshot supplies the state, as described for
+/// [`Self::summary_pdus_at`].
+#[implement(Service)]
 pub async fn summary_pdus<Pdu: Event>(
 	&self,
 	event: &Pdu,
 	event_json: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
 ) -> Vec<Box<RawJsonValue>> {
-	let cells = [
-		(&StateEventType::RoomCreate, ""),
-		(&StateEventType::RoomJoinRules, ""),
-		(&StateEventType::RoomCanonicalAlias, ""),
-		(&StateEventType::RoomName, ""),
-		(&StateEventType::RoomAvatar, ""),
-		(&StateEventType::RoomMember, event.sender().as_str()),
-		(&StateEventType::RoomEncryption, ""),
-		(&StateEventType::RoomTopic, ""),
-	];
+	let shortstatehash = self
+		.get_room_shortstatehash(event.room_id())
+		.await;
 
+	self.summary_pdus_at(event, event_json, room_version, shortstatehash)
+		.await
+}
+
+/// Builds full-PDU invite-state context for a membership event from a
+/// snapshot read earlier.
+///
+/// Recommended state from the snapshot and the supplied event are formatted for
+/// the given room version as required by MSC4311. A recommended event absent
+/// from the snapshot is skipped; any other failed lookup, including an
+/// unreadable snapshot or an event the state references but storage cannot read
+/// as a PDU, is logged and omitted. The supplied membership event is appended
+/// last.
+#[implement(Service)]
+#[tracing::instrument(skip_all, level = "debug")]
+pub async fn summary_pdus_at<Pdu: Event>(
+	&self,
+	event: &Pdu,
+	event_json: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	shortstatehash: Result<ShortStateHash>,
+) -> Vec<Box<RawJsonValue>> {
+	let room_id = event.room_id();
 	let membership = self
 		.services
 		.federation
@@ -511,37 +983,60 @@ pub async fn summary_pdus<Pdu: Event>(
 		.boxed() // query-depth firewall
 		.await;
 
-	cells
+	// A room with a membership event to summarize has a snapshot; a failed read is a fault.
+	let shortstatehash = shortstatehash
+		.inspect_err(|error| {
+			warn!(%room_id, %error, "Omitting summary state of an unreadable snapshot.");
+		})
+		.ok();
+
+	shortstatehash
 		.into_iter()
+		.cycle()
+		.zip(summary_cells(event))
 		.stream()
-		.wide_filter_map(async |(event_type, state_key)| {
-			let pdu = self
-				.services
-				.state_accessor
-				.room_state_get(event.room_id(), event_type, state_key)
-				.await
-				.ok()?;
-
-			let pdu_json = self
-				.services
-				.timeline
-				.get_pdu_json(pdu.event_id())
-				.await
-				.ok()?;
-
-			Some(
-				self.services
-					.federation
-					.format_pdu_into(pdu_json, Some(room_version))
-					.await,
-			)
+		.wide_filter_map(|(shortstatehash, cell)| {
+			self.summary_state_pdu(room_id, shortstatehash, cell, room_version)
 		})
 		.chain(once(membership).stream())
 		.collect()
 		.await
 }
 
-/// Returns the room's version rules
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn summary_state_pdu(
+	&self,
+	room_id: &RoomId,
+	shortstatehash: ShortStateHash,
+	cell: SummaryCell<'_>,
+	room_version: &RoomVersionId,
+) -> Option<Box<RawJsonValue>> {
+	let (event_type, state_key) = cell;
+	let event_id = self
+		.services
+		.state_accessor
+		.state_get_id(shortstatehash, event_type, state_key)
+		.map(|lookup| summary_event_id(room_id, cell, lookup))
+		.await?;
+
+	// MSC4311 serves PDUs only, so the row must parse as one before it is formatted.
+	self.services
+		.timeline
+		.get_pdu(&event_id)
+		.and_then(|_| {
+			self.services
+				.federation
+				.get_pdu_into(&event_id, Some(room_version))
+		})
+		.inspect_err(unreadable_summary_event(room_id, &event_id))
+		.ok()
+		.await
+}
+
+/// Returns the authorization and event-format rules for a room.
+///
+/// The rules are selected from the room version declared by its create event.
 #[implement(Service)]
 #[inline]
 pub async fn get_room_version_rules(&self, room_id: &RoomId) -> Result<RoomVersionRules> {
@@ -550,23 +1045,89 @@ pub async fn get_room_version_rules(&self, room_id: &RoomId) -> Result<RoomVersi
 		.and_then_ref(room_version::rules)
 }
 
-/// Returns the room's version.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug"
 	skip(self),
 	ret(level = "trace"),
 )]
+/// Returns the room version declared by the room's create event.
+///
+/// Only the event's content is decoded, so a create event stored without its
+/// room ID still yields the version. An unreadable accepted event falls back
+/// to outlier storage. Transient storage errors are preserved when neither
+/// copy can be read.
 pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> {
 	self.services
 		.state_accessor
-		.room_state_get_content(room_id, &StateEventType::RoomCreate, "")
+		.room_state_get_id(room_id, &StateEventType::RoomCreate, "")
+		.and_then(async |create_id| {
+			let outlier = async |accepted: Error| {
+				self.services
+					.timeline
+					.get_outlier(&create_id)
+					.map_err(|outlier| match accepted {
+						| error if error.is_transient_io() => error,
+						| _ => outlier,
+					})
+					.await
+			};
+
+			self.services
+				.timeline
+				.get_non_outlier(&create_id)
+				.or_else(outlier)
+				.await
+		})
+		.map_ok(|create: CreateEvent| create.content.room_version)
+		.map_err(|error| match error {
+			| Error::Io(_) if !error.is_not_found() => error,
+			| error => err!(Request(NotFound("No create event found: {error:?}"))),
+		})
 		.await
-		.as_ref()
-		.map(room_version::from_create_content)
-		.cloned()
-		.map_err(|e| err!(Request(NotFound("No create event found: {e:?}"))))
 }
+
+/// Returns the room version as [`Service::get_room_version`] does, resolving the
+/// room's state and the create event's timeline mapping untrusted.
+///
+/// Damage from the room's state pointer to the create event's timeline mapping is
+/// `Mapped::Damaged` where that function panics, fails or reads a prefix, and the
+/// state is rebuilt from storage alone. The accepted copy of the create event is
+/// read before the outlier, as there. Unlike that function, only a read finding
+/// no row or one that does not decode reports no create event, so any other
+/// failure, a database pool failure included, is returned as itself, the accepted
+/// copy's kept over the outlier's.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+pub(crate) async fn room_version_checked(
+	&self,
+	room_id: &RoomId,
+) -> Result<Mapped<RoomVersionId>> {
+	self.services
+		.state_accessor
+		.room_state_get_id_checked(room_id, &StateEventType::RoomCreate, "")
+		.and_then(async |create_id| match create_id {
+			| Mapped::Damaged => Ok(Mapped::Damaged),
+			| Mapped::Event(create_id) =>
+				self.services
+					.timeline
+					.get_checked_keeping(&create_id, |error| !version_absent(error))
+					.await,
+		})
+		.map_ok(|create: Mapped<CreateEvent>| create.map(|create| create.content.room_version))
+		.map_err(|error| match version_absent(&error) {
+			| true => err!(Request(NotFound("No create event found: {error:?}"))),
+			| false => error,
+		})
+		.await
+}
+
+/// Whether a failed read on the way to a room's version leaves a check with no
+/// version rather than with that failure.
+///
+/// Only a missing record or a row that does not decode does. Every other error,
+/// a storage fault or a database pool failure included, is the read's own.
+pub(crate) fn version_absent(error: &Error) -> bool { error.is_missing() || undecodable(error) }
 
 #[implement(Service)]
 #[tracing::instrument(
@@ -574,6 +1135,10 @@ pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> 
 	skip(self),
 	ret(level = "trace"),
 )]
+/// Returns the short hash of a room's current state snapshot.
+///
+/// The lookup reads only the current room-to-state mapping and does not
+/// reconstruct the snapshot.
 pub async fn get_room_shortstatehash(&self, room_id: &RoomId) -> Result<ShortStateHash> {
 	self.db
 		.roomid_shortstatehash
@@ -582,7 +1147,26 @@ pub async fn get_room_shortstatehash(&self, room_id: &RoomId) -> Result<ShortSta
 		.deserialized()
 }
 
-/// Returns the state hash at this event.
+/// Returns the given state snapshot, else the room's current one.
+///
+/// A reader that may be handed a snapshot not yet installed, such as a remote
+/// join's pre-join state, resolves it here; `None` reads the room's mapping.
+#[implement(Service)]
+pub async fn snapshot_or_current(
+	&self,
+	room_id: &RoomId,
+	snapshot: Option<ShortStateHash>,
+) -> Result<ShortStateHash> {
+	match snapshot {
+		| Some(snapshot) => Ok(snapshot),
+		| None => self.get_room_shortstatehash(room_id).await,
+	}
+}
+
+/// Returns the state hash recorded for an event.
+///
+/// The event ID is first resolved to its short event ID before the snapshot
+/// association is read.
 #[implement(Service)]
 pub async fn pdu_shortstatehash(&self, event_id: &EventId) -> Result<ShortStateHash> {
 	self.services
@@ -592,13 +1176,15 @@ pub async fn pdu_shortstatehash(&self, event_id: &EventId) -> Result<ShortStateH
 		.await
 }
 
-/// Returns the state hash at this event.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug"
 	skip(self),
 	ret(level = "trace"),
 )]
+/// Returns the state hash recorded for a short event ID.
+///
+/// This is the direct lookup used after an event ID has already been shortened.
 pub async fn get_shortstatehash(&self, shorteventid: ShortEventId) -> Result<ShortStateHash> {
 	const BUFSIZE: usize = size_of::<ShortEventId>();
 
@@ -609,6 +1195,10 @@ pub async fn get_shortstatehash(&self, shorteventid: ShortEventId) -> Result<Sho
 		.deserialized()
 }
 
+/// Deletes a room's current state-hash mapping.
+///
+/// The supplied guard proves exclusive access to the room state mutation path;
+/// compressed snapshots and event associations remain stored.
 #[implement(Service)]
 pub(super) fn delete_room_shortstatehash(
 	&self,
@@ -620,8 +1210,15 @@ pub(super) fn delete_room_shortstatehash(
 	Ok(())
 }
 
-/// Collapses the room to a single forward extremity, keeping the one furthest
-/// along in stream order, and returns the number removed.
+/// Collapses a room to the resolvable forward extremity latest in stream order.
+///
+/// Rooms with at most one leaf, or with no leaf that resolves to a timeline
+/// count, are left unchanged. The return value is the number of leaves removed.
+///
+/// # Errors
+///
+/// Returns the error of a failed read of the stored leaves while replacing
+/// them, with nothing written.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug"
@@ -632,7 +1229,7 @@ pub async fn collapse_forward_extremities(
 	&self,
 	room_id: &RoomId,
 	state_lock: &RoomMutexGuard,
-) -> usize {
+) -> Result<usize> {
 	let extremities: ForwardExtremities = self
 		.get_forward_extremities(room_id)
 		.map(ToOwned::to_owned)
@@ -640,7 +1237,7 @@ pub async fn collapse_forward_extremities(
 		.await;
 
 	if extremities.len() <= 1 {
-		return 0;
+		return Ok(0);
 	}
 
 	let survivor = join_all(extremities.iter().map(async |event_id| {
@@ -658,13 +1255,29 @@ pub async fn collapse_forward_extremities(
 	.map(|(_, event_id)| event_id);
 
 	let Some(survivor) = survivor else {
-		return 0;
+		return Ok(0);
 	};
 
 	self.set_forward_extremities(room_id, once(&**survivor), state_lock)
-		.await;
+		.await?;
 
-	extremities.len().saturating_sub(1)
+	Ok(extremities.len().saturating_sub(1))
+}
+
+/// Reports whether a room has at least one forward extremity stored.
+///
+/// Only the create event can be built here without one, so a room this server
+/// never held or has purged reports `false`. A failed cursor read is returned
+/// as the error, never mistaken for an empty frontier.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip(self))]
+pub async fn has_forward_extremities(&self, room_id: &RoomId) -> Result<bool> {
+	let prefix = (room_id, Interfix);
+
+	pin!(self.db.roomid_pduleaves.keys_prefix_raw(&prefix))
+		.next()
+		.map(|next| next.transpose().map(|key| key.is_some()))
+		.await
 }
 
 #[implement(Service)]
@@ -672,17 +1285,35 @@ pub async fn collapse_forward_extremities(
 	level = "trace"
 	skip(self),
 )]
+/// Streams the event IDs currently stored as a room's forward extremities.
+///
+/// Invalid rows and cursor errors are omitted. Returned references borrow the
+/// database cursor and must be owned before they are retained across another
+/// poll.
 pub fn get_forward_extremities<'a>(
 	&'a self,
 	room_id: &'a RoomId,
 ) -> impl Stream<Item = &EventId> + Send + '_ {
+	self.forward_extremities_checked(room_id)
+		.ignore_err()
+}
+
+/// Streams the event IDs stored as a room's forward extremities, yielding an
+/// error for each row that does not decode and each failed cursor read.
+///
+/// Returned references borrow the database cursor and must be owned before
+/// they are retained across another poll.
+#[implement(Service)]
+pub(crate) fn forward_extremities_checked<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+) -> impl Stream<Item = Result<&EventId>> + Send + '_ {
 	let prefix = (room_id, Interfix);
 
 	self.db
 		.roomid_pduleaves
 		.keys_prefix(&prefix)
 		.map_ok(|(_, event_id): (Ignore, &EventId)| event_id)
-		.ignore_err()
 }
 
 #[implement(Service)]
@@ -691,28 +1322,69 @@ pub fn get_forward_extremities<'a>(
 	skip_all,
 	fields(%room_id),
 )]
+/// Replaces all stored forward extremities for a room in one write.
+///
+/// The state guard keeps another frontier update from landing between the scan
+/// of the old rows and the commit. A failed read of the old rows writes nothing
+/// and returns its error.
 pub async fn set_forward_extremities<'a, I>(
 	&'a self,
 	room_id: &'a RoomId,
 	event_ids: I,
+	state_lock: &'a RoomMutexGuard,
+) -> Result
+where
+	I: Iterator<Item = &'a EventId> + Send + 'a,
+{
+	self.stage_forward_extremities(self.services.db.txn(), room_id, event_ids, state_lock)
+		.map_ok(Txn::execute)
+		.await
+}
+
+/// Stages into `txn` the replacement of all of a room's forward extremities
+/// by `event_ids`.
+///
+/// Every stored row is deleted before the new ones are put, so a surviving
+/// leaf named in `event_ids` stays. A failed read of the old rows returns its
+/// error, since the replacement would leave rows it never read beside the new
+/// band.
+#[implement(Service)]
+pub async fn stage_forward_extremities<'a, I>(
+	&'a self,
+	txn: Txn,
+	room_id: &'a RoomId,
+	event_ids: I,
 	_state_lock: &'a RoomMutexGuard,
-) where
+) -> Result<Txn>
+where
 	I: Iterator<Item = &'a EventId> + Send + 'a,
 {
 	let prefix = (room_id, Interfix);
-	self.db
-		.roomid_pduleaves
-		.keys_prefix_raw(&prefix)
-		.ignore_err()
-		.ready_for_each(|key| self.db.roomid_pduleaves.remove(key))
-		.await;
+	let leaves = &self.db.roomid_pduleaves;
+	let keys = leaves.keys_prefix_raw(&prefix);
 
-	for event_id in event_ids {
-		let key = (room_id, event_id);
-		self.db.roomid_pduleaves.put_raw(key, event_id);
-	}
+	#[cfg(test)]
+	let keys = self.leaf_scan.scan(keys);
+
+	let txn = keys
+		.ready_try_fold(txn, |mut txn, key| {
+			txn.del_raw(leaves, key);
+			Ok(txn)
+		})
+		.await?;
+
+	let txn = event_ids.fold(txn, |mut txn, event_id| {
+		txn.put_raw(leaves, (room_id, event_id), event_id);
+		txn
+	});
+
+	Ok(txn)
 }
 
+/// Deletes every stored forward extremity for a room.
+///
+/// Cursor errors are ignored, so this best-effort cleanup always returns
+/// success after removing every row it can read.
 #[implement(Service)]
 pub(super) async fn delete_all_rooms_forward_extremities(&self, room_id: &RoomId) -> Result {
 	let prefix = (room_id, Interfix);

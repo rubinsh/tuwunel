@@ -4,7 +4,7 @@ use bytes::BytesMut;
 use http::Response as HttpResponse;
 use reqwest::{Error as ReqwestError, Response};
 use ruma::api::{
-	IncomingResponse, OutgoingRequest, OutgoingRequestExt, auth_scheme::AuthScheme,
+	IncomingResponseExt, OutgoingRequest, OutgoingRequestExt, auth_scheme::AuthScheme,
 	path_builder::PathBuilder,
 };
 use tuwunel_core::{
@@ -42,7 +42,8 @@ where
 		let push_path = self
 			.services
 			.config
-			.notification_push_path
+			.push
+			.notification_path
 			.trim_end_matches('/');
 
 		let dest = dest.trim_end_matches('/');
@@ -153,7 +154,13 @@ where
 			.expect("http::response::Builder is usable"),
 	);
 
-	let limit = self.services.config.max_response_size;
+	let limit = self
+		.services
+		.config
+		.network
+		.http
+		.max_response_size;
+
 	let body = read_response_capped(response, limit).await?;
 
 	if !status.is_success() {
@@ -165,7 +172,7 @@ where
 
 	let response = T::IncomingResponse::try_from_http_response(
 		http_response_builder
-			.body(body)
+			.body(body.as_ref())
 			.expect("reqwest body is valid http body"),
 	);
 
@@ -188,8 +195,8 @@ where
 fn pinned_peer_problem(expected: SocketAddr, remote: Option<SocketAddr>) -> Option<String> {
 	match remote {
 		| None => Some(
-			"The protected push gateway response has no peer address; the request did not \
-			 take the pinned route"
+			"The protected push gateway response has no peer address; the request did not take \
+			 the pinned route"
 				.to_owned(),
 		),
 		| Some(remote) if remote != expected => Some(format!(
@@ -215,8 +222,7 @@ mod tests {
 	#[test]
 	fn the_pinned_peer_passes() {
 		assert!(
-			pinned_peer_problem(addr("127.0.0.1:3101"), Some(addr("127.0.0.1:3101")))
-				.is_none()
+			pinned_peer_problem(addr("127.0.0.1:3101"), Some(addr("127.0.0.1:3101"))).is_none()
 		);
 	}
 

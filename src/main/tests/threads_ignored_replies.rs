@@ -1,0 +1,212 @@
+#![cfg(test)]
+
+use serde_json::{Value, json};
+use tuwunel_core::{
+	Err, Result, err, implement,
+	ruma::{EventId, OwnedEventId, RoomId},
+	utils::BoolExt,
+};
+use tuwunel_service::Services;
+
+use self::{
+	client::{Client, register},
+	fixture::boot,
+};
+
+mod client;
+mod fixture;
+
+#[path = "client/event.rs"]
+mod event;
+
+#[expect(dead_code)] // Only the raw GET is used from the add-on.
+#[path = "client/get.rs"]
+mod get;
+
+#[expect(dead_code)] // Only the self-membership action is used from the add-on.
+#[path = "client/membership.rs"]
+mod membership;
+
+#[path = "client/put.rs"]
+mod put;
+
+#[path = "client/thread.rs"]
+mod thread;
+
+const IGNORED_TOKEN: &str = "threads-ignored-replies-ignored-token";
+const READER_TOKEN: &str = "threads-ignored-replies-reader-token";
+const VISIBLE_TOKEN: &str = "threads-ignored-replies-visible-token";
+
+#[test]
+fn threads_retain_roots_when_every_reply_is_ignored() -> Result {
+	boot("threads-ignored-replies", ["rooms.relations.bundle_edits=true"], exercise)
+}
+
+async fn exercise(services: &Services, base: &str) -> Result {
+	let reader_id = register(services, "threadsreader", READER_TOKEN).await?;
+	let ignored_id = register(services, "threadsignored", IGNORED_TOKEN).await?;
+
+	let visible_id = register(services, "threadsvisible", VISIBLE_TOKEN).await?;
+
+	let reader = Client { services, base, token: READER_TOKEN };
+	let ignored = Client { services, base, token: IGNORED_TOKEN };
+	let visible = Client { services, base, token: VISIBLE_TOKEN };
+	let room = reader
+		.create_room(&json!({ "preset": "public_chat" }))
+		.await?;
+
+	ignored.act(&room, "join").await?;
+	visible.act(&room, "join").await?;
+
+	let root_visible = visible
+		.send_text(&room, "root-visible", "visible root")
+		.await?;
+
+	ignored
+		.reply(&room, "reply-visible", &root_visible)
+		.await?;
+
+	visible
+		.edit(&room, "edit-visible", &root_visible)
+		.await?;
+
+	let root_reader = reader
+		.send_text(&room, "root-reader", "reader root")
+		.await?;
+
+	ignored
+		.reply(&room, "reply-reader", &root_reader)
+		.await?;
+
+	let root_mixed = visible
+		.send_text(&room, "root-mixed", "mixed root")
+		.await?;
+
+	ignored
+		.reply(&room, "reply-mixed-ignored", &root_mixed)
+		.await?;
+
+	visible
+		.reply(&room, "reply-mixed-visible", &root_mixed)
+		.await?;
+
+	let root_ignored = ignored
+		.send_text(&room, "root-ignored", "ignored root")
+		.await?;
+
+	visible
+		.reply(&room, "reply-ignored-root", &root_ignored)
+		.await?;
+
+	reader
+		.set_ignored(&reader_id, &ignored_id)
+		.await?;
+
+	let first = reader.threads(&room, 2, None).await?;
+	let token = first
+		.get("next_batch")
+		.and_then(Value::as_str)
+		.ok_or_else(|| err!("first thread page omitted its continuation token"))?;
+
+	let second = reader.threads(&room, 2, Some(token)).await?;
+
+	second
+		.get("next_batch")
+		.is_none()
+		.into_option()
+		.ok_or_else(|| err!("final thread page retained a continuation token"))?;
+
+	let first_chunk = chunk(&first)?;
+	let second_chunk = chunk(&second)?;
+
+	if first_chunk.len() != 2 || second_chunk.len() != 2 {
+		return Err!("thread pagination did not retain all four roots");
+	}
+
+	let roots: Vec<&str> = first_chunk
+		.iter()
+		.chain(second_chunk)
+		.map(|event| {
+			event["event_id"]
+				.as_str()
+				.expect("event id should be a string")
+		})
+		.collect();
+
+	assert_eq!(
+		roots,
+		[
+			root_ignored.as_str(),
+			root_mixed.as_str(),
+			root_reader.as_str(),
+			root_visible.as_str(),
+		],
+		"thread roots lost their activity order",
+	);
+
+	let pages = [&first, &second];
+	let visible_root = event(&pages, &root_visible)?;
+	let reader_root = event(&pages, &root_reader)?;
+	let mixed_root = event(&pages, &root_mixed)?;
+	let ignored_root = event(&pages, &root_ignored)?;
+
+	assert_eq!(visible_root["content"]["body"], "visible root");
+	assert_eq!(reader_root["content"]["body"], "reader root");
+	assert!(thread_summary(visible_root).is_none());
+	assert!(thread_summary(reader_root).is_none());
+	assert!(
+		visible_root
+			.pointer("/unsigned/m.relations/m.replace")
+			.is_some()
+	);
+
+	let mixed_summary =
+		thread_summary(mixed_root).ok_or_else(|| err!("mixed thread omitted its summary"))?;
+
+	assert_eq!(mixed_summary["count"], 1);
+	assert_eq!(mixed_summary["latest_event"]["sender"], visible_id.as_str());
+
+	let ignored_summary = thread_summary(ignored_root)
+		.ok_or_else(|| err!("ignored root omitted its visible summary"))?;
+
+	assert_eq!(ignored_root["sender"], ignored_id.as_str());
+	assert_eq!(ignored_root["content"], json!({}));
+	assert_eq!(ignored_summary["count"], 1);
+	assert_eq!(ignored_summary["latest_event"]["sender"], visible_id.as_str());
+
+	Ok(())
+}
+
+fn chunk(response: &Value) -> Result<&[Value]> {
+	response["chunk"]
+		.as_array()
+		.map(Vec::as_slice)
+		.ok_or_else(|| err!("threads response omitted its chunk"))
+}
+
+fn event<'a>(pages: &'a [&Value], event_id: &EventId) -> Result<&'a Value> {
+	pages
+		.iter()
+		.filter_map(|page| page["chunk"].as_array())
+		.flatten()
+		.find(|event| event["event_id"] == event_id.as_str())
+		.ok_or_else(|| err!("threads response omitted {event_id}"))
+}
+
+fn thread_summary(event: &Value) -> Option<&Value> {
+	event.pointer("/unsigned/m.relations/m.thread")
+}
+
+#[implement(Client, params = "<'_>")]
+async fn edit(&self, room_id: &RoomId, txn: &str, root: &EventId) -> Result<OwnedEventId> {
+	let content = json!({
+		"msgtype": "m.text",
+		"body": "* edited visible root",
+		"m.new_content": { "msgtype": "m.text", "body": "edited visible root" },
+		"m.relates_to": { "rel_type": "m.replace", "event_id": root },
+	});
+
+	let path = format!("rooms/{room_id}/send/m.room.message/{txn}");
+
+	self.put_event(&path, &content).await
+}

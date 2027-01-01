@@ -1,9 +1,40 @@
-use futures::future::OptionFuture;
-use ruma::{CanonicalJsonObject, CanonicalJsonValue, RoomId, RoomVersionId};
-use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
-use tuwunel_core::{implement, matrix::pdu, utils::result::FlatOk};
+//! Outgoing federation event formatting.
+//!
+//! The formatter converts a canonical event object, or a stored event read by
+//! its ID, into the room-version shape expected by ruma's outgoing federation
+//! response types.
 
-/// This does not return a full `Pdu` it is only to satisfy ruma's types.
+use futures::future::OptionFuture;
+use ruma::{CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, RoomVersionId};
+use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
+use tuwunel_core::{Result, implement, utils::result::FlatOk};
+use tuwunel_matrix::pdu;
+
+/// Reads a stored event and formats it for an outgoing federation response.
+///
+/// The read's error is returned unchanged, so each caller keeps its own policy
+/// for an event it cannot serve; the formatting itself cannot fail.
+#[implement(super::Service)]
+pub async fn get_pdu_into(
+	&self,
+	event_id: &EventId,
+	room_version: Option<&RoomVersionId>,
+) -> Result<Box<RawJsonValue>> {
+	let pdu_json = self
+		.services
+		.timeline
+		.get_pdu_json(event_id)
+		.await?;
+
+	Ok(self.format_pdu_into(pdu_json, room_version).await)
+}
+
+/// Formats an event object for an outgoing federation response.
+///
+/// The supplied room version takes precedence; otherwise the room ID is used to
+/// look it up. When no version can be resolved, `event_id` and `unsigned` are
+/// removed and nothing else is rewritten. The returned raw JSON satisfies
+/// ruma's response type and is not a full PDU.
 #[implement(super::Service)]
 pub async fn format_pdu_into(
 	&self,
@@ -36,6 +67,7 @@ pub async fn format_pdu_into(
 		pdu_json = pdu::into_outgoing_federation(pdu_json, room_version);
 	} else {
 		pdu_json.remove("event_id");
+		pdu_json.remove("unsigned");
 	}
 
 	to_raw_value(&pdu_json).expect("CanonicalJson is valid serde_json::Value")

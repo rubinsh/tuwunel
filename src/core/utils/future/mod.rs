@@ -7,18 +7,24 @@ mod bool_ext;
 mod ext_ext;
 mod option_ext;
 mod option_stream;
+mod pending;
 mod ready_bool_ext;
 mod ready_eq_ext;
+#[cfg(test)]
+mod tests;
 mod try_ext_ext;
+mod within;
 
 pub use self::{
 	bool_ext::{BoolExt, and, and4, and5, and6, and7, or},
 	ext_ext::ExtExt,
 	option_ext::OptionFutureExt,
 	option_stream::OptionStream,
+	pending::pending_after,
 	ready_bool_ext::ReadyBoolExt,
 	ready_eq_ext::ReadyEqExt,
 	try_ext_ext::TryExtExt,
+	within::within,
 };
 
 /// Unwrap the value from a `Poll<Option<T>>`, early-returning from the

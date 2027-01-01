@@ -10,14 +10,14 @@ Tuwunel plays two roles here, and they are easy to confuse:
 - **As an authorization server**, Tuwunel is what a Matrix client authenticates
   against. It issues authorization codes, access tokens, and refresh tokens,
   and it publishes OAuth discovery metadata. That is what this page documents.
-- **As a relying party**, Tuwunel does not collect passwords itself. It
-  delegates authentication of the human to a configured upstream identity
-  provider (GitHub, Google, Keycloak, Authelia, your own Matrix Authentication
-  Service, and so on), covered on the [Identity Providers](providers.md) page.
+- **As a relying party**, Tuwunel can delegate authentication to a configured
+  upstream identity provider (GitHub, Google, Keycloak, Authelia, your own
+  Matrix Authentication Service, and so on), covered on the
+  [Identity Providers](providers.md) page. Native authentication instead
+  checks local account passwords.
 
 So the OIDC server is the Matrix-facing OAuth layer, while the actual login
-happens at whichever identity provider you configure. Next-gen auth needs both
-halves in place.
+happens through either native authentication or an upstream identity provider.
 
 ## Standards implemented
 
@@ -29,7 +29,7 @@ underlying OAuth behavior.
 |---|---|
 | MSC3861 | Next-generation auth for Matrix, the umbrella proposal |
 | MSC2964 | OAuth 2.0 authorization-code and refresh-token grants |
-| MSC2965 | Authorization server metadata discovery and the `auth_issuer` endpoint |
+| MSC2965 | Authorization server metadata discovery (`auth_metadata`) |
 | MSC2966 | Dynamic client registration |
 | MSC2967 | OAuth 2.0 API and device scopes for Matrix |
 | MSC3824 | OIDC-aware client hint (`oidc_aware_preferred`) |
@@ -76,18 +76,18 @@ OIDC server (Next-gen auth) requires `well_known.client` to be configured.
 For an interactive (browser) client, the authorization-code grant runs like
 this:
 
-1. The client discovers the issuer via `/_matrix/client/v1/auth_issuer`, then
-   fetches the metadata document to learn every endpoint URL.
+1. The client fetches the metadata document from
+   `/_matrix/client/v1/auth_metadata` to learn the issuer and every endpoint URL.
 2. The client (registering itself first if needed, see
    [Dynamic client registration](#dynamic-client-registration)) sends the user
    to `GET /_tuwunel/oidc/authorize` with a PKCE `code_challenge`.
-3. Tuwunel validates the request and redirects the browser to the upstream
-   identity provider's SSO flow
+3. Tuwunel validates the request. With native authentication enabled, the
+   browser sees a page offering password login and each configured upstream
+   provider. Otherwise Tuwunel redirects to the default provider's SSO flow
    (`/_matrix/client/v3/login/sso/redirect/<provider>`). A client may request a
-   specific provider with an `idp_id` query parameter; otherwise the default
-   provider is used.
-4. The user authenticates with that provider. The provider redirects back, and
-   Tuwunel finishes the exchange at `GET /_tuwunel/oidc/_complete`.
+   specific provider with an `idp_id` query parameter to skip the chooser.
+4. The user signs in with a local password or an upstream provider. Tuwunel
+   finishes the exchange at `GET /_tuwunel/oidc/_complete`.
 5. Tuwunel returns an authorization code to the client, which the client
    exchanges at `POST /_tuwunel/oidc/token` for an access token, a refresh
    token, and (when `openid` was requested) an ID token.
@@ -97,9 +97,9 @@ later step-up actions (see [Cross-signing protection](#cross-signing-protection)
 re-authenticate against the same provider.
 
 When native authentication is enabled and the request selects no upstream
-provider (or carries `prompt=create`), step 3 instead serves a local
-login/registration page at `GET /_tuwunel/oidc/native`. The user authenticates
-against a local account and the flow rejoins at `_complete` exactly as above.
+provider, step 3 serves the local login/registration page at
+`GET /_tuwunel/oidc/native`. The user can authenticate against a local account
+or choose one of the configured providers. The flow rejoins at `_complete`.
 See [Native authentication](#native-authentication).
 
 ## Endpoints
@@ -109,8 +109,7 @@ See [Native authentication](#native-authentication).
 | Endpoint | Description |
 |---|---|
 | `GET /.well-known/openid-configuration` | OIDC discovery document (RFC 8414) |
-| `GET /_matrix/client/v1/auth_issuer` | Matrix auth issuer discovery (MSC2965) |
-| `GET /_matrix/client/v1/auth_metadata` | Authorization server metadata |
+| `GET /_matrix/client/v1/auth_metadata` | Authorization server metadata (MSC2965) |
 | `GET /_matrix/client/unstable/org.matrix.msc2965/auth_issuer` | Unstable issuer endpoint |
 | `GET /_matrix/client/unstable/org.matrix.msc2965/auth_metadata` | Unstable metadata endpoint |
 
@@ -124,7 +123,7 @@ grant.
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/_tuwunel/oidc/authorize` | Authorization endpoint; starts the code flow |
-| `GET` | `/_tuwunel/oidc/_complete` | Completes authorization after the provider callback |
+| `GET`/`POST` | `/_tuwunel/oidc/_complete` | Completes authorization after the provider callback; the POST is the approval form's target |
 | `GET`/`POST` | `/_tuwunel/oidc/native` | Native login/registration page and submission (no upstream IdP) |
 | `POST` | `/_tuwunel/oidc/token` | Token endpoint; exchanges codes, refresh tokens, and device codes |
 | `POST` | `/_tuwunel/oidc/device_authorization` | Device authorization request (RFC 8628) |
@@ -161,10 +160,14 @@ constrained device), Tuwunel supports the device grant. The flow:
    user code, an `expires_in`, and a polling `interval`.
 2. The device shows the user the `user_code` and asks them to visit the
    verification URI on another device (phone or laptop).
-3. The user opens the page, enters the code (which is then verified against the
-   upstream identity provider as in any other login), and approves the request
+3. The user opens the page and enters the code, unless the link already
+   includes it. With `native_auth` enabled, they sign in on the built-in login
+   page. Otherwise, they sign in through the identity provider. A browser
+   already signed in to the built-in login page skips the password (see
+   [QR code login](qr-login.md#approving-from-a-signed-in-browser)).
+4. Tuwunel checks the code after sign-in. The user then approves the request
    on the consent page.
-4. Meanwhile the device polls `POST /_tuwunel/oidc/token` with
+5. Meanwhile the device polls `POST /_tuwunel/oidc/token` with
    `grant_type=urn:ietf:params:oauth:grant-type:device_code` and its
    `device_code`. Until the user approves, the token endpoint answers
    `authorization_pending`; once approved it returns the tokens.
@@ -189,26 +192,47 @@ behavior, so an existing deployment is unaffected until you opt in.
 
 | Option | Default | Description |
 |---|---|---|
-| `access_token_ttl` | `604800` | Access-token lifetime in seconds (7 days). After expiry a refresh-capable client is soft-logged-out until it refreshes. Shared with legacy refresh-token logins. |
+| `access_token_ttl` | `604800` | Access-token lifetime in seconds (7 days). After expiry a refresh-capable client is soft-logged-out until it refreshes. Shared with legacy refresh-token logins, and with JWT logins under [`jwt.expire_access_token`](jwt.md#session-lifetime). |
 | `refresh_token_ttl` | `0` | Refresh-token lifetime in seconds. `0` disables refresh-token expiry entirely. A typical enabled value is `259200` (three days). |
 | `refresh_token_idle_only` | `true` | When `true`, each successful refresh slides the deadline forward, so a session in continuous use never expires. When `false`, the deadline is fixed at first issuance and the user must re-authenticate after `refresh_token_ttl` regardless of activity. |
 | `refresh_token_hard_logout` | `false` | When `false`, an expired refresh token is rejected with `soft_logout: true`, letting the client keep its E2EE keys and resume the same device after re-auth. When `true`, expiry deletes the device entirely and signals `soft_logout: false`, so the next session is a fresh device. |
-| `refresh_token_reuse_grace` | `15` | Grace window in seconds for a benign double-submit. If a just-rotated refresh token is replayed within this window while its successor is still current, Tuwunel treats it as a client that lost the rotated response and reissues, rather than revoking. Set to `0` to treat every replay strictly. |
+| `refresh_token_reuse_grace` | `15` | Time in seconds during which a client can retry a refresh after losing the response. Set to `0` to disable this grace window. See the retry behavior below. |
 | `refresh_token_reuse_revoke` | `true` | When `true`, a refresh token replayed outside the grace window removes the device. When `false`, the replay is rejected but the device is left intact, which an operator fronting another OAuth client may prefer. |
+
+When a client retries with a refresh token that has already been used, Tuwunel
+can issue a fresh access token and keep the replacement refresh token. This
+requires the retry to arrive within `refresh_token_reuse_grace` and the
+replacement token to still be current and unexpired.
+
+If the replacement token has expired, a retry within the grace window triggers
+the logout behavior selected by `refresh_token_hard_logout`. If Tuwunel can no
+longer look up the replacement token, it rejects the retry without changing
+anything.
+
+Two requests can also try to refresh the same token at the same time. The
+request that loses that race can be rejected without revoking the device,
+even when `refresh_token_reuse_grace` is `0`.
 
 ### Native authentication
 
 | Option | Default | Description |
 |---|---|---|
-| `oidc_native_auth` | `false` | When `true`, the OIDC server serves a local login and registration page for clients that select no upstream provider, authenticating against this server's own accounts. Requires `well_known.client`. Coexists with configured identity providers. |
+| `oidc_native_auth` | `false` | When `true`, the OIDC server serves a login and registration page for clients that select no upstream provider. The login page offers local accounts alongside configured identity providers. Requires `well_known.client`. |
 
-With native auth enabled, an authorization request that selects no provider (or
-carries `prompt=create`) is served `GET /_tuwunel/oidc/native` instead of an SSO
-redirect. Registration there enforces the same `allow_registration`,
+With native auth enabled, an authorization request that selects no provider is
+served `GET /_tuwunel/oidc/native` instead of an automatic SSO redirect. With
+`single_sso` or `sso_custom_providers_page` set, the page offers one single
+sign-on entry for the default provider in place of the provider list. Once a
+provider is chosen, the request can only finish through that provider. A
+request with `prompt=create` opens the registration view. Registration there
+enforces the same `allow_registration`,
 registration-token, and `registration_terms` policy as the Matrix registration
 endpoint, and the metadata document advertises `prompt_values_supported =
-["create"]` so clients can offer account creation. Enabling this knob where the
-OIDC server was not already running takes effect on the next restart.
+["create"]` so clients can offer account creation. With
+`login_with_password = false` the page drops its password form and registration
+view, offering only the configured providers, and `create` is not advertised.
+Enabling this knob where the OIDC server was not already running takes effect
+on the next restart.
 
 ### Authorization hardening
 
@@ -223,7 +247,10 @@ OIDC server was not already running takes effect on the next restart.
 | Option | Default | Description |
 |---|---|---|
 | `oidc_registration_access_token` | (unset) | When set, the registration endpoint requires callers to present this value as an `Authorization: Bearer` credential. Matrix clients have no way to supply one, so any value here blocks next-gen auth for every ordinary client. Leave it unset unless the only callers are ones you register yourself. |
-| `oidc_registration_allowed_redirect_hosts` | `[]` | When non-empty, every `redirect_uri` presented at registration must use a host in this list, otherwise the registration is rejected. Empty imposes no host restriction. |
+| `oidc_registration_allowed_redirect_hosts` | `[]` | When non-empty, every `redirect_uri` presented at registration must match this list and the [accepted redirect URI rules](#accepted-redirect-uris), or the registration is rejected. An `https` URI matches an entry naming its host. An `http` URI to a loopback host matches an entry naming its host; any other `http` URI never matches. A URI of any other scheme, such as a private-use scheme (RFC 8252), matches an entry naming that scheme with a trailing colon: `io.element.android:` matches `io.element.android:/callback`. An entry without the colon names a host and a scheme alike. Matching ignores case. Empty imposes no restriction at registration and vouches for no client. A legacy SSO sign-in (one made through an identity provider, without next-gen auth) bound for a matching destination also returns there without a confirmation page. |
+| `authentication.oidc.approved_redirect_hosts` | `[]` | Redirect targets the operator vouches for, matched by the rules of `oidc_registration_allowed_redirect_hosts`. A sign-in bound for a match skips the approval page, and a legacy SSO sign-in its confirmation page. Unlike `oidc_registration_allowed_redirect_hosts`, it places no limit on registration: clients it does not name still register, and their users still see the approval page. |
+| `oidc_registration_require_client_uri` | `false` | Refuse a registration that carries no `client_uri`, so every client is held to the host rules in [Accepted redirect URIs](#accepted-redirect-uris). When false, a client may omit it, and one that supplies it is still held to those rules. |
+| `oidc_require_client_approval` | `true` | Show the user an approve/deny page naming the client before an authorization code is issued to a client the operator has not vetted. A client is vetted when its redirect URI matches `oidc_registration_allowed_redirect_hosts` or `authentication.oidc.approved_redirect_hosts`, by the rule the former describes. |
 
 ### Rate limiting
 
@@ -248,8 +275,116 @@ is required: any client that supports dynamic registration can authenticate.
 
 To bound which clients may register, use
 `oidc_registration_allowed_redirect_hosts`. It restricts registration to clients
-whose `redirect_uri` hosts you list, and ordinary Matrix clients keep working so
-long as their hosts appear in it.
+whose `redirect_uri` you list, and ordinary Matrix clients keep working so long
+as they appear in it. List a web client by host and a mobile client by its
+private-use scheme with a trailing colon, so a deployment serving Element X on
+both platforms reads:
+
+```toml
+oidc_registration_allowed_redirect_hosts = ["element.io", "io.element.android:"]
+```
+
+An entry that ends in a colon names a URI scheme and nothing else. It matches
+that scheme with or without an authority, so an `element:` entry covers a
+legacy SSO destination such as `element://connect`. Registration still applies
+the [accepted redirect URI rules](#accepted-redirect-uris), so
+`io.element.android:` admits a client registering
+`io.element.android:/callback`.
+
+An entry without the colon names a host and a scheme alike. `io.element.android`
+alone also trusts an `https` site of that name, which belongs to whoever owns
+that domain, and `element.io` also names a URI scheme of that spelling. Add the
+colon to every scheme entry.
+
+### Accepted redirect URIs
+
+Registration applies the redirect URI rules of the Matrix specification
+(MSC2966, after RFC 8252 §7), which tie each `redirect_uri` to the host of the
+client's `client_uri`. The binding keeps the website a client names consistent
+with where it receives the sign-in. A request that breaks a rule is refused
+with HTTP 400 and an `invalid_redirect_uri` or `invalid_client_metadata` error
+whose description names the rule.
+
+No `redirect_uri` may carry a fragment. Beyond that, what a client may register
+depends on its `application_type`:
+
+| `application_type` | Redirect URI | Rule |
+|---|---|---|
+| `web` (or absent) | `https` | No userinfo; the host is the `client_uri` host or a subdomain of it. |
+| `native` | Claimed `https` (a universal or app link) | The same rule as `web`. |
+| `native` | `http` on the loopback interface | The host is `localhost`, an IPv4 loopback address such as `127.0.0.1`, or `[::1]`. No port is registered, and any port is accepted at sign-in. |
+| `native` | Private-use scheme | No authority (`com.example.app:/callback`, not `com.example.app://callback`), and the scheme begins with the `client_uri` host in reverse-DNS order (`com.example` or `com.example.app` for `https://example.com`). |
+
+`client_uri` is optional unless `oidc_registration_require_client_uri` is set.
+When present it must be an `https` URL with a host and no userinfo, and
+`logo_uri`, `tos_uri` and `policy_uri` must sit on its host or a subdomain, as
+redirects do. A client that sends no `client_uri` has no host to share, so its
+`https` redirects may name any host and any private-use scheme containing a dot
+is accepted; the approval page then shows the redirect target as the client's
+website.
+
+A web client served from your own domain registers that domain as its
+`client_uri`. One that keeps its vendor's homepage there while redirecting to
+your domain is refused with `redirect_uri host must share the client_uri host`,
+whichever `application_type` it sends. Configure the client with its own
+origin: for FluffyChat Web, set `website`, `logoUrl`, `tos` and `privacyPolicy`
+in its `config.json` to URLs on the domain serving it.
+
+### Approving an unvetted client
+
+Open registration means anyone can register a client pointing at a redirect
+target they control, then send one of your users an authorization link for it.
+Nothing in the registration rules can tell that client apart from a legitimate
+one: they only require a client's own metadata to be self-consistent, and an
+attacker's metadata describes an attacker's domain consistently.
+
+So by default Tuwunel asks. When the redirect target of a sign-in is not vetted,
+the user is shown a page naming the client, its website, and where the sign-in
+is about to be handed, with Continue and Cancel buttons; the authorization code
+is minted only on Continue. A client counts as vetted when its redirect URI
+matches `oidc_registration_allowed_redirect_hosts` or
+`authentication.oidc.approved_redirect_hosts`. An initial access token
+deliberately does not vet anything, because closing registration says nothing
+about the clients that were already registered when you closed it.
+
+List the clients you serve to restore a sign-in with no extra step. Which list
+to use depends on whether registration stays open. The registration allowlist
+turns away every client it does not name, so use it only on a server that
+serves just the clients it lists. A server that stays open to every Matrix
+client lists the clients it serves in `authentication.oidc.approved_redirect_hosts`
+instead, which places no limit on registration. For example, a server that
+serves Element Web on its own host, `matrix.example.com`, sets:
+
+```toml
+[global.authentication.oidc]
+approved_redirect_hosts = ["matrix.example.com"]
+```
+
+Users of Element Web on that host then sign in with no extra step. Registration
+stays open, and every sign-in whose redirect URI matches neither list shows the
+prompt, each time, as Matrix Authentication Service does for every
+authorization-code sign-in.
+
+An entry in either list vouches for more than it may appear to. A scheme entry
+covers any app on the device that claims that scheme (RFC 8252 §8.6). A host
+entry covers every path and port on that exact host, an open redirector or a
+page of user content included, but none of its subdomains. Listing the server's
+own host vouches for everything served there, so list it only when no path on
+it serves content that untrusted users can script or redirects to an address
+taken from the request. See the warning under
+[Protocol flow reference](providers.md#protocol-flow-reference).
+
+The prompt is a step a person takes, inside a window sized for a machine:
+`login_token_ttl` defaults to two minutes, and a user who leaves the page
+sitting past it has to start the sign-in again. Raise it on a server that shows
+the prompt routinely.
+
+Set `oidc_require_client_approval` to `false` only if you accept that any
+registered client can be handed a user's authorization code on a single click.
+Tuwunel logs a warning naming the option at startup and on every configuration
+reload while it is disabled.
+
+### Closing registration entirely
 
 `oidc_registration_access_token` is a stricter control that carries a cost worth
 understanding before you enable it. RFC 7591 §3 makes the initial access token
@@ -276,8 +411,14 @@ for users authenticated through the OIDC server. From it a user can:
 
 - View their active OIDC sessions and see which client and identity provider
   each belongs to
-- End individual sessions
+- Sort their sessions by name, device ID, IP address, or last activity
+- End individual sessions, or select several and end them together
 - Edit their profile
+
+To end several sessions together, confirm your selection within
+`login_token_ttl` (two minutes by default) of signing in to the
+account-management page. If that time has passed, sign in again and select the
+sessions again.
 
 The page URL is advertised to clients as `account_management_uri` in the
 authorization server metadata (MSC4191).

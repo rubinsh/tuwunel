@@ -23,9 +23,9 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use tuwunel_core::{
 	debug, implement,
-	matrix::Event,
 	utils::{millis_since_unix_epoch, stream::ReadyExt},
 };
+use tuwunel_matrix::Event;
 
 pub use self::activity::ACTIVITY_TTL_MS;
 use self::{
@@ -184,7 +184,7 @@ async fn guard_verdict<E: Event>(
 	let sender = event.sender().as_str();
 
 	if settings.active_device_suppression()
-		&& let Ok(device_id) = self.get_pusher_device(pushkey).await
+		&& let Ok(device_id) = self.get_pusher_device(user_id, pushkey).await
 		&& self
 			.guard
 			.activity

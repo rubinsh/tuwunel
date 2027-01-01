@@ -33,7 +33,7 @@ pub(super) async fn room_prune_extremities(
 
 	let config = &self.services.server.config;
 	let target = target
-		.unwrap_or(config.forward_extremities_max)
+		.unwrap_or(config.rooms.extremities.max)
 		.max(1);
 
 	let goal = band.len().saturating_sub(target);
@@ -48,7 +48,7 @@ pub(super) async fn room_prune_extremities(
 		self.services
 			.state
 			.set_forward_extremities(&room_id, band.iter().map(Borrow::borrow), &state_lock)
-			.await;
+			.await?;
 	}
 
 	let verb = if dry_run { "Would prune" } else { "Pruned" };

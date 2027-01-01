@@ -1,5 +1,5 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, TryFutureExt, future::Either, pin_mut};
+use futures::{FutureExt, StreamExt, TryFutureExt, pin_mut};
 use ruma::{
 	DeviceId, RoomId, UInt, UserId,
 	api::{
@@ -14,18 +14,19 @@ use ruma::{
 };
 use serde::Deserialize;
 use tuwunel_core::{
-	Err, PduId, Result, at,
-	matrix::{
-		event::{Event, Matches, RelationTypeEqual},
-		pdu::{PduCount, PduEvent},
-	},
-	ref_at,
+	Err, Result, at, err, ref_at,
 	smallvec::SmallVec,
 	utils::{
 		BoolExt, IterStream, ReadyExt,
-		result::{FlatOk, LogErr},
+		math::usize_from_ruma_bounded,
+		result::LogErr,
 		stream::{BroadbandExt, TryIgnore, WidebandExt},
 	},
+};
+use tuwunel_matrix::{
+	PduId,
+	event::{Event, Matches, RelationTypeEqual},
+	pdu::{PduCount, PduEvent, Requester},
 };
 use tuwunel_service::{
 	Services,
@@ -37,18 +38,37 @@ use tuwunel_service::{
 	},
 };
 
-use crate::Ruma;
+use super::visibility_filter;
+use crate::{
+	RumaInline,
+	utils::{bundled, is_ignored_sender},
+};
 
 /// Shared inputs for [`get_messages`], the pagination core behind both the
 /// client-server `/messages` route and the admin room-messages endpoint.
-pub(crate) struct MessagesArgs<'a> {
+pub struct MessagesArgs<'a> {
+	/// Room whose timeline is paginated.
 	pub room_id: &'a RoomId,
+
+	/// User requesting the timeline page.
 	pub sender_user: &'a UserId,
+
+	/// Requesting device used for lazy-loading membership state.
 	pub sender_device: Option<&'a DeviceId>,
+
+	/// Optional starting pagination token.
 	pub from: Option<&'a str>,
+
+	/// Optional stopping pagination token.
 	pub to: Option<&'a str>,
+
+	/// Direction in which to paginate the timeline.
 	pub dir: Direction,
+
+	/// Requested maximum number of returned timeline events.
 	pub limit: Option<UInt>,
+
+	/// Filter for timeline events and membership state.
 	pub filter: &'a RoomEventFilter,
 
 	/// MSC3874 `not_rel_types`: leave out events with these relation types.
@@ -99,7 +119,7 @@ struct NotRelTypes {
 /// MSC3874 `not_rel_types` from a request's raw `filter` parameter, so a
 /// client can page a room's main timeline without its thread replies. A
 /// filter ID, or a filter without the field, excludes nothing.
-pub(crate) fn not_rel_types(raw_filter: Option<&str>) -> RelTypes {
+fn not_rel_types(raw_filter: Option<&str>) -> RelTypes {
 	raw_filter
 		.and_then(|filter| serde_json::from_str::<NotRelTypes>(filter).ok())
 		.unwrap_or_default()
@@ -121,7 +141,7 @@ const LIMIT_DEFAULT: usize = 10;
 ///   where the user was joined, depending on `history_visibility`)
 pub(crate) async fn get_message_events_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_message_events::v3::Request>,
+	body: RumaInline<get_message_events::v3::Request>,
 ) -> Result<get_message_events::v3::Response> {
 	get_messages(&services, MessagesArgs {
 		room_id: &body.room_id,
@@ -139,9 +159,10 @@ pub(crate) async fn get_message_events_route(
 }
 
 /// Paginates a room's timeline, applying the request filter and (unless
-/// `bypass_visibility`) the per-user visibility and ignore filters. Powers the
-/// client-server `/messages` route and its admin bypass twin.
-pub(crate) async fn get_messages(
+/// `bypass_visibility`) the per-user visibility and ignore filters.
+///
+/// Powers the client-server `/messages` route and its admin bypass twin.
+pub async fn get_messages(
 	services: &Services,
 	args: MessagesArgs<'_>,
 ) -> Result<get_message_events::v3::Response> {
@@ -173,18 +194,21 @@ pub(crate) async fn get_messages(
 
 	let from: PduCount = from
 		.map(str::parse)
-		.transpose()?
+		.transpose()
+		.map_err(|_| err!(Request(InvalidParam("Invalid `from` token."))))?
 		.unwrap_or_else(|| match dir {
 			| Direction::Forward => PduCount::min(),
 			| Direction::Backward => PduCount::max(),
 		});
 
-	let to: Option<PduCount> = to.map(str::parse).flat_ok();
+	let to: Option<PduCount> = to
+		.map(str::parse)
+		.transpose()
+		.map_err(|_| err!(Request(InvalidParam("Invalid `to` token."))))?
+		.map(|to: PduCount| to.walk_to(dir));
 
-	let limit: usize = limit
-		.and_then(|limit| limit.try_into().ok())
-		.unwrap_or(LIMIT_DEFAULT)
-		.min(LIMIT_MAX);
+	let limit = limit
+		.map_or(LIMIT_DEFAULT, |limit| usize_from_ruma_bounded(limit, LIMIT_DEFAULT, LIMIT_MAX));
 
 	if matches!(dir, Direction::Backward) {
 		services
@@ -195,19 +219,25 @@ pub(crate) async fn get_messages(
 			.ok();
 	}
 
+	let requester = Requester {
+		user_id: sender_user,
+		device_id: sender_device,
+	};
+
+	// MSC4492: a backward page includes the event at its `from` token.
+	let bound = Some(from.walk_from(dir));
 	let it = match dir {
-		| Direction::Forward => Either::Left(
-			services
-				.timeline
-				.pdus(Some(sender_user), room_id, Some(from))
-				.ignore_err(),
-		),
-		| Direction::Backward => Either::Right(
-			services
-				.timeline
-				.pdus_rev(Some(sender_user), room_id, Some(from))
-				.ignore_err(),
-		),
+		| Direction::Forward => services
+			.timeline
+			.pdus(Some(requester), room_id, bound)
+			.ignore_err()
+			.left_stream(),
+
+		| Direction::Backward => services
+			.timeline
+			.pdus_rev(Some(requester), room_id, bound)
+			.ignore_err()
+			.right_stream(),
 	};
 
 	let encrypted = services
@@ -216,9 +246,17 @@ pub(crate) async fn get_messages(
 		.await;
 
 	let shortroomid = services.short.get_shortroomid(room_id).await?;
+	let mut scanned = None;
+	let reached_to = |count: PduCount| {
+		to.is_some_and(|to| match dir {
+			| Direction::Forward => count >= to,
+			| Direction::Backward => count <= to,
+		})
+	};
 
 	let events: Vec<_> = it
-		.ready_take_while(|(count, _)| Some(*count) != to)
+		.inspect(|(count, _)| scanned = Some(*count))
+		.ready_take_while(|(count, _)| !reached_to(*count))
 		.ready_filter_map(|item| event_filter(item, filter))
 		.ready_filter(|(_, pdu)| {
 			!not_rel_types
@@ -229,14 +267,7 @@ pub(crate) async fn get_messages(
 		.wide_filter_map(|item| event_filters(services, sender_user, item, bypass_visibility))
 		.take(limit)
 		.wide_then(|item| add_membership_unsigned(services, item, sender_user, encrypted))
-		.wide_then(async |(count, pdu)| {
-			let pdu = services
-				.pdu_metadata
-				.bundle_aggregations(sender_user, pdu)
-				.await;
-
-			(count, pdu)
-		})
+		.wide_then(|item| bundled(services, requester, item))
 		.collect()
 		.await;
 
@@ -260,11 +291,17 @@ pub(crate) async fn get_messages(
 		.map(IterStream::stream)
 		.into_stream()
 		.flatten()
-		.broad_filter_map(async |user_id| get_member_event(services, room_id, &user_id).await)
+		.broad_filter_map(async |user_id| {
+			get_member_event(services, requester, room_id, &user_id).await
+		})
 		.collect()
 		.await;
 
-	let next_token = events.last().map(at!(0));
+	// `inspect` records the rejected boundary item, distinguishing a `to` stop
+	// from stream exhaustion.
+	let stopped_at_to = scanned.is_some_and(reached_to);
+	let exhausted = matches!(dir, Direction::Backward) && events.len() < limit && !stopped_at_to;
+	let next_token = if exhausted { scanned } else { events.last().map(at!(0)) };
 
 	let chunk = events
 		.into_iter()
@@ -274,7 +311,7 @@ pub(crate) async fn get_messages(
 
 	Ok(get_message_events::v3::Response {
 		start: from.to_string(),
-		end: next_token.as_ref().map(ToString::to_string),
+		end: next_token.map(|count| count.token_past(dir).to_string()),
 		chunk,
 		state,
 	})
@@ -330,12 +367,14 @@ where
 
 async fn get_member_event(
 	services: &Services,
+	requester: Requester<'_>,
 	room_id: &RoomId,
 	user_id: &UserId,
 ) -> Option<Raw<AnyStateEvent>> {
 	services
 		.state_accessor
 		.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
+		.map_ok(|event| event.served_unfolded_to(Some(requester)))
 		.map_ok(Event::into_format)
 		.await
 		.ok()
@@ -416,37 +455,18 @@ where
 		return true;
 	}
 
-	if IGNORED_MESSAGE_TYPES
-		.binary_search(event.kind())
-		.is_err()
+	// MSC4480: an ignored sender's sticky event is never delivered, whatever its type.
+	let sticky = event.sticky().is_some() && event.state_key().is_none();
+
+	if !sticky
+		&& IGNORED_MESSAGE_TYPES
+			.binary_search(event.kind())
+			.is_err()
 	{
 		return false;
 	}
 
-	let ignored_server = services
-		.config
-		.is_forbidden_remote_server_name(event.sender().server_name());
-
-	ignored_server
-		|| services
-			.users
-			.user_is_ignored(event.sender(), user_id)
-			.await
-}
-
-#[inline]
-pub(crate) async fn visibility_filter(
-	services: &Services,
-	item: PdusIterItem,
-	user_id: &UserId,
-) -> Option<PdusIterItem> {
-	let (_, pdu) = &item;
-
-	services
-		.state_accessor
-		.user_can_see_event(user_id, pdu.room_id(), pdu.event_id())
-		.await
-		.then_some(item)
+	is_ignored_sender(services, event.sender(), user_id).await
 }
 
 #[inline]
@@ -480,7 +500,7 @@ pub(crate) async fn annotate_membership(
 
 /// `annotate_membership` consume-and-return adapter for stream chains.
 #[inline]
-pub(crate) async fn with_membership(
+pub async fn with_membership(
 	services: &Services,
 	mut pdu: PduEvent,
 	user_id: &UserId,

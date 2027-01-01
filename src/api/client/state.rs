@@ -1,14 +1,15 @@
 use axum::extract::State;
-use futures::{FutureExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use ruma::{
-	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomAliasId, RoomId,
-	UserId,
+	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
+	OwnedRoomAliasId, RoomId, UserId,
 	api::client::state::{
 		get_state_event_for_key::{self, v3::StateEventFormat},
 		get_state_events, send_state_event,
 	},
 	events::{
 		AnyStateEventContent, StateEventType,
+		invite_permission_config::InvitePermission,
 		room::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
@@ -21,16 +22,20 @@ use ruma::{
 };
 use serde_json::{json, value::to_raw_value};
 use tuwunel_core::{
-	Err, Result, err, is_false,
-	matrix::{
-		Event,
-		pdu::{PduBuilder, PduEvent},
-	},
-	utils::{BoolExt, stream::TryBroadbandExt},
+	Err, Result, err,
+	result::NotFound,
+	utils::{json::serialized_len, stream::BroadbandExt},
 };
-use tuwunel_service::Services;
+use tuwunel_matrix::{
+	Event,
+	pdu::{Content, PduBuilder, PduEvent},
+};
+use tuwunel_service::{
+	Services, antispam::Vetted, membership::RemoteInvite, profile::check_member_content,
+	rooms::timeline::Local,
+};
 
-use crate::{Ruma, RumaResponse, client::with_membership};
+use crate::{Ruma, RumaInline, RumaResponse, utils::invite_check, with_membership};
 
 /// # `PUT /_matrix/client/*/rooms/{roomId}/state/{eventType}/{stateKey}`
 ///
@@ -59,30 +64,18 @@ pub(crate) async fn send_state_event_for_key_route(
 	})
 }
 
-/// # `PUT /_matrix/client/*/rooms/{roomId}/state/{eventType}`
-///
-/// Sends a state event into the room.
-pub(crate) async fn send_state_event_for_empty_key_route(
-	State(services): State<crate::State>,
-	body: Ruma<send_state_event::v3::Request>,
-) -> Result<RumaResponse<send_state_event::v3::Response>> {
-	send_state_event_for_key_route(State(services), body)
-		.boxed()
-		.await
-		.map(RumaResponse)
-}
-
 /// # `GET /_matrix/client/v3/rooms/{roomid}/state`
 ///
 /// Get all state events for a room.
 ///
-/// - If not joined: Only works if current room history visibility is world
-///   readable
+/// A caller who is not joined reads the state as of their departure if they
+/// left the room, and otherwise only while its history visibility admits them.
 pub(crate) async fn get_state_events_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_state_events::v3::Request>,
 ) -> Result<get_state_events::v3::Response> {
-	let sender_user = body.sender_user();
+	let requester = body.requester();
+	let sender_user = requester.user_id;
 
 	if !services
 		.state_accessor
@@ -97,16 +90,25 @@ pub(crate) async fn get_state_events_route(
 		.is_encrypted_room(&body.room_id)
 		.await;
 
+	let state = services
+		.state_accessor
+		.user_visible_state(sender_user, &body.room_id, None)
+		.map(|result| {
+			result?.ok_or_else(|| {
+				err!(Request(Forbidden("You don't have permission to view the room state.")))
+			})
+		})
+		.await?;
+
 	let room_state = services
 		.state_accessor
-		.room_state_full_pdus(&body.room_id)
-		.map_ok(Event::into_pdu)
-		.broad_and_then(async |pdu| {
-			Ok(with_membership(&services, pdu, sender_user, encrypted).await)
-		})
-		.map_ok(Event::into_format)
-		.try_collect()
-		.await?;
+		.view_full_pdus(state)
+		.map(Event::into_pdu)
+		.map(|pdu| pdu.served_unfolded_to(Some(requester)))
+		.broad_then(async |pdu| with_membership(&services, pdu, sender_user, encrypted).await)
+		.map(Event::into_format)
+		.collect()
+		.await;
 
 	Ok(get_state_events::v3::Response { room_state })
 }
@@ -114,16 +116,17 @@ pub(crate) async fn get_state_events_route(
 /// # `GET /_matrix/client/v3/rooms/{roomid}/state/{eventType}/{stateKey}`
 ///
 /// Get single state event of a room with the specified state key.
-/// The optional query parameter `?format=event|content` allows returning the
-/// full room state event or just the state event's content (default behaviour)
 ///
-/// - If not joined: Only works if current room history visibility is world
-///   readable
+/// The optional query parameter `?format=event|content` allows returning the
+/// full room state event or just the state event's content (default behaviour).
+/// A caller who is not joined reads the state as of their departure if they
+/// left the room, and otherwise only while its history visibility admits them.
 pub(crate) async fn get_state_events_for_key_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_state_event_for_key::v3::Request>,
+	body: RumaInline<get_state_event_for_key::v3::Request>,
 ) -> Result<get_state_event_for_key::v3::Response> {
-	let sender_user = body.sender_user();
+	let requester = body.requester();
+	let sender_user = requester.user_id;
 
 	if !services
 		.state_accessor
@@ -135,17 +138,33 @@ pub(crate) async fn get_state_events_for_key_route(
 		))));
 	}
 
+	let failed = |e| {
+		err!(Request(NotFound(debug_warn!(
+			room_id = ?body.room_id,
+			event_type = ?body.event_type,
+			"Failed to get state event: {e}.",
+		))))
+	};
+
+	let state = services
+		.state_accessor
+		.user_visible_state(sender_user, &body.room_id, None)
+		.map_err(failed)
+		.map(|result| {
+			result?.ok_or_else(|| {
+				err!(Request(NotFound(debug_warn!(
+					"You don't have permission to view the room state."
+				))))
+			})
+		})
+		.await?;
+
 	let event = services
 		.state_accessor
-		.room_state_get(&body.room_id, &body.event_type, &body.state_key)
-		.await
-		.map_err(|e| {
-			err!(Request(NotFound(debug_warn!(
-				room_id = ?body.room_id,
-				event_type = ?body.event_type,
-				"Failed to get state event: {e}.",
-			))))
-		})?;
+		.view_get(&state, &body.event_type, &body.state_key)
+		.map_err(failed)
+		.map_ok(|event| event.served_unfolded_to(Some(requester)))
+		.await?;
 
 	let event_or_content = match body.format {
 		| StateEventFormat::Event => json!({
@@ -170,14 +189,14 @@ pub(crate) async fn get_state_events_for_key_route(
 /// # `GET /_matrix/client/v3/rooms/{roomid}/state/{eventType}`
 ///
 /// Get single state event of a room.
-/// The optional query parameter `?format=event|content` allows returning the
-/// full room state event or just the state event's content (default behaviour)
 ///
-/// - If not joined: Only works if current room history visibility is world
-///   readable
+/// The optional query parameter `?format=event|content` allows returning the
+/// full room state event or just the state event's content (default behaviour).
+/// A caller who is not joined reads the state as of their departure if they
+/// left the room, and otherwise only while its history visibility admits them.
 pub(crate) async fn get_state_events_for_empty_key_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_state_event_for_key::v3::Request>,
+	body: RumaInline<get_state_event_for_key::v3::Request>,
 ) -> Result<RumaResponse<get_state_event_for_key::v3::Response>> {
 	get_state_events_for_key_route(State(services), body)
 		.await
@@ -193,8 +212,43 @@ async fn send_state_event_for_key_helper(
 	state_key: &str,
 	timestamp: Option<MilliSecondsSinceUnixEpoch>,
 ) -> Result<OwnedEventId> {
-	allowed_to_send_state_event(services, sender, room_id, event_type, state_key, json).await?;
+	let vetted =
+		allowed_to_send_state_event(services, sender, room_id, event_type, state_key, json)
+			.await?;
+
+	let pdu = PduBuilder {
+		event_type: event_type.clone().into(),
+		content: Content::from_raw_value(json.json()),
+		state_key: Some(state_key.into()),
+		timestamp,
+		..Default::default()
+	};
+
 	let state_lock = services.state.mutex.lock(room_id).await;
+
+	if *event_type == StateEventType::RoomMember {
+		check_member_content_size(services, sender, room_id, state_key, json).await?;
+	}
+
+	services
+		.antispam
+		.confirm_join(vetted, sender, room_id)
+		.await?;
+
+	if let Some(invitee) = services.membership.remote_invitee(&pdu) {
+		return services
+			.membership
+			.federate_invite(RemoteInvite {
+				sender,
+				invitee: &invitee,
+				room_id,
+				invite: pdu,
+				state_lock,
+				answer_within: None,
+			})
+			.await
+			.and_then(|(event_id, sent)| sent.map(|()| event_id));
+	}
 
 	let current = match state_dedup_eligible(event_type, timestamp.as_ref()) {
 		| false => None,
@@ -202,8 +256,7 @@ async fn send_state_event_for_key_helper(
 			.state_accessor
 			.room_state_get(room_id, event_type, state_key)
 			.await
-			.map(Some)
-			.or_else(|error| error.is_not_found().then_some(None).ok_or(error))?,
+			.optional()?,
 	};
 
 	if let Some(current) = current
@@ -221,24 +274,78 @@ async fn send_state_event_for_key_helper(
 		}
 	}
 
-	let event_id = services
-		.timeline
-		.build_and_append_pdu(
-			PduBuilder {
-				event_type: event_type.to_string().into(),
-				content: serde_json::from_str(json.json().get())?,
-				state_key: Some(state_key.into()),
-				timestamp,
-				..Default::default()
-			},
-			sender,
-			room_id,
-			&state_lock,
-		)
-		.boxed()
-		.await?;
+	let local = Local {
+		sender,
+		room_id,
+		client_txn: None,
+		state_lock: &state_lock,
+		ask_antispam: true,
+	};
 
-	Ok(event_id)
+	services
+		.timeline
+		.build_and_append_pdu_with(pdu, local)
+		.await
+}
+
+/// Refuses a client's member event that is over the configured budget, or that
+/// newly stores a display name or avatar URL past its limit.
+///
+/// A stored name or avatar the write leaves unchanged is not bounded again, as long
+/// as the whole content fits the byte cap. A missing or unreadable stored event
+/// checks every value, as a first write does.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn check_member_content_size(
+	services: &Services,
+	sender: &UserId,
+	room_id: &RoomId,
+	state_key: &str,
+	json: &Raw<AnyStateEventContent>,
+) -> Result {
+	let content = json.deserialize_as_unchecked::<CanonicalJsonObject>()?;
+	let max_bytes = services.config.profile.member_event_max_bytes;
+	let length = serialized_len(&content)?;
+
+	// A non-string value is not bounded here; the typed content rejects it.
+	let string_field = |field: &str| {
+		content
+			.get(field)
+			.and_then(CanonicalJsonValue::as_str)
+	};
+
+	let check = |displayname, avatar_url| {
+		check_member_content(max_bytes, length, displayname, avatar_url)
+	};
+
+	if check(string_field("displayname"), string_field("avatar_url")).is_ok() {
+		return Ok(());
+	}
+
+	let stored = services
+		.state_accessor
+		.room_state_get_content::<CanonicalJsonObject>(
+			room_id,
+			&StateEventType::RoomMember,
+			state_key,
+		)
+		.map(Result::ok)
+		.await;
+
+	// The owner re-sending its own stored content stores nothing new.
+	if sender.as_str() == state_key && stored.as_ref() == Some(&content) {
+		return Ok(());
+	}
+
+	let is_new = |field: &str| {
+		stored
+			.as_ref()
+			.and_then(|stored| stored.get(field))
+			.ne(&content.get(field))
+	};
+
+	let changed = |field: &str| string_field(field).filter(|_| is_new(field));
+
+	check(changed("displayname"), changed("avatar_url"))
 }
 
 fn state_dedup_eligible(
@@ -251,7 +358,7 @@ fn state_dedup_eligible(
 /// Whether an incoming state event is a content-identical resend by its own
 /// author.
 ///
-/// The caller's guard returns before `state_res::auth_check` runs, so every
+/// The caller's guard returns before `tuwunel_matrix::room::state::resolution::auth_check` runs, so every
 /// conjunct gating that early return must be a version-invariant fact that can
 /// only suppress a dedup, never permit one. Membership class qualifies; power
 /// levels and per-type rules do not, and wanting an exact status code there is
@@ -272,14 +379,23 @@ fn is_duplicate_state(
 	Ok(current_content == *content)
 }
 
-async fn allowed_to_send_state_event(
+/// Applies the server's policy for sending a state event, before the room
+/// lock.
+///
+/// Refuses what room auth alone would allow but this server forbids: changes
+/// to `m.room.create`, a server ACL that would lock this server out, admin
+/// room exposure, foreign aliases, and membership changes the sender is
+/// barred from. A self-join of a sender already in the room comes back as
+/// [`Vetted::WhileJoined`]; the caller confirms membership under the room's
+/// lock.
+pub(crate) async fn allowed_to_send_state_event(
 	services: &Services,
 	sender: &UserId,
 	room_id: &RoomId,
 	event_type: &StateEventType,
 	state_key: &str,
 	json: &Raw<AnyStateEventContent>,
-) -> Result {
+) -> Result<Vetted> {
 	let suspended = services.users.is_suspended(sender).await;
 
 	if suspended && !matches!(event_type, StateEventType::RoomMember) {
@@ -299,15 +415,17 @@ async fn allowed_to_send_state_event(
 		| StateEventType::RoomCanonicalAlias =>
 			validate_canonical_alias(services, room_id, json).await,
 		| StateEventType::RoomMember =>
-			validate_member(services, sender, room_id, state_key, json, suspended).await,
+			return validate_member(services, sender, room_id, state_key, json, suspended).await,
 		| _ => Ok(()),
 	}
+	.map(|()| Vetted::Settled)
 }
 
 fn validate_encryption(services: &Services) -> Result {
 	services
 		.config
-		.allow_encryption
+		.encryption
+		.allow
 		.then_some(())
 		.ok_or_else(|| err!(Request(Forbidden("Encryption is disabled on this homeserver."))))
 }
@@ -470,7 +588,7 @@ async fn validate_member(
 	state_key: &str,
 	json: &Raw<AnyStateEventContent>,
 	suspended: bool,
-) -> Result {
+) -> Result<Vetted> {
 	let membership_content = json
 		.deserialize_as_unchecked::<RoomMemberEventContent>()
 		.map_err(|e| {
@@ -490,51 +608,53 @@ async fn validate_member(
 		return Err!(Request(UserSuspended("Account is suspended.")));
 	}
 
-	if membership_content.membership == MembershipState::Invite
-		&& services.globals.user_is_local(&target_user)
-		&& services.users.invites_blocked(&target_user).await
+	if !matches!(membership_content.membership, MembershipState::Leave | MembershipState::Ban)
+		&& services.metadata.is_banned(room_id).await
+		&& !services.admin.user_is_admin(sender).await
 	{
-		return Err!(Request(InviteBlocked("{target_user} has blocked invites.")));
+		return Err!(Request(Forbidden("This room is banned on this homeserver.")));
 	}
 
-	let Some(authorising_user) = membership_content.join_authorized_via_users_server else {
-		return Ok(());
-	};
+	let invite = membership_content.membership == MembershipState::Invite;
 
-	if membership_content.membership != MembershipState::Join {
+	if invite {
+		invite_check(services, sender, room_id).await?;
+	}
+
+	if invite
+		&& services.globals.user_is_local(&target_user)
+		&& services
+			.users
+			.invite_permission(sender, &target_user)
+			.await
+			.eq(&InvitePermission::Block)
+	{
+		return Err!(Request(InviteBlocked("{target_user} has blocked this invite.")));
+	}
+
+	// A remote invite is built without the timeline's member checks, so refuse it here.
+	if membership_content
+		.join_authorized_via_users_server
+		.is_some()
+		&& membership_content.membership != MembershipState::Join
+	{
 		return Err!(Request(BadJson(
 			"join_authorised_via_users_server is only for member joins"
 		)));
 	}
 
-	// Already joined or invited: no restricted-join authorisation needed.
-	if services
-		.state_cache
-		.user_membership(&target_user, room_id)
-		.await
-		.is_some_and(|m| matches!(m, MembershipState::Join | MembershipState::Invite))
-	{
-		return Ok(());
-	}
+	let antispam = &services.antispam;
 
-	if !services.globals.user_is_local(&authorising_user) {
-		return Err!(Request(InvalidParam(
-			"Authorising user {authorising_user} does not belong to this homeserver"
-		)));
+	match membership_content.membership {
+		| MembershipState::Invite =>
+			antispam
+				.user_may_invite(sender, &target_user, room_id)
+				.map_ok(|()| Vetted::Settled)
+				.await,
+		| MembershipState::Join if target_user == sender =>
+			antispam.may_join(sender, room_id).await,
+		| _ => Ok(Vetted::Settled),
 	}
-
-	services
-		.state_cache
-		.is_joined(&authorising_user, room_id)
-		.map(is_false!())
-		.map(BoolExt::into_result)
-		.map_err(|()| {
-			err!(Request(InvalidParam(
-				"Authorising user {authorising_user} is not in the room. They cannot authorise \
-				 the join."
-			)))
-		})
-		.await
 }
 
 #[cfg(test)]

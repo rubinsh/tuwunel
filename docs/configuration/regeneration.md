@@ -2,15 +2,14 @@
 
 Tuwunel can rebuild an existing configuration with the schema and documentation
 compiled into the current binary. Explicitly configured values remain active,
-aliases are rewritten to their canonical names, and fields return to the order
-used by the current example configuration. Unset fields remain commented so
+aliases are rewritten to their canonical paths, and sections follow the current example configuration: global first, then each parent followed by its children, with siblings in alphabetical order. Unset fields remain commented so
 that future default changes still apply. Dynamic sections such as identity
 providers, appservices, and storage providers are rendered from their current
 instances.
 
 Regeneration only writes a configuration document. The standalone command exits
 before normal server startup and does not open the database. The admin command
-does not reload the generated file.
+does not reload the generated file. Loading an existing configuration never rewrites it; regeneration is optional, and supported flat names continue to work throughout 2.x.
 
 ## Commands
 
@@ -47,13 +46,13 @@ environment and unknown-key controls apply only to regeneration, not pristine
 example generation.
 
 Without `--include-env`, file-backed values are retained and environment-backed
-values are identified by comments naming their environment variables. This
+values are identified by comments naming the actual environment variables used, including legacy spellings. This
 avoids making a temporary environment override persistent. Command-line
 overrides such as `-O` are never copied into the generated file.
 
 Using `--include-env` can copy secrets and temporary overrides from the process
 environment into the file. Those values remain configured if the environment
-variables are later removed.
+variables are later removed. Their annotations still name the actual source variables, including legacy spellings or a variable that supplied an entire table.
 
 Deprecated and unknown keys remain active by default, with an explanatory
 comment. This preserves the behavior and startup warnings of the input. Valid
@@ -73,7 +72,9 @@ Tuwunel applies the following safeguards:
 - An existing destination is never replaced unless `--force` is supplied.
 - Forced replacement preserves the destination's mode and ownership, and saves
   its previous contents to an adjacent `.bak` file. Replacement is refused if
-  that backup already exists.
+  that backup already exists. Preserving the ownership of a destination owned by
+  another account needs privilege the service rarely holds; see
+  [Destinations under systemd](#destinations-under-systemd).
 - On macOS, forced replacement also carries the destination's ACLs and extended
   attributes onto the replacement, and onto its backup on a best-effort basis.
 - Nonregular destinations, including symbolic links, are refused.
@@ -87,8 +88,35 @@ Tuwunel applies the following safeguards:
 The admin command returns only the destination and a summary. It does not send
 the configuration or its secrets to the admin room.
 
-The destination for an admin command must be writable by the Tuwunel service
-account.
+## Destinations under systemd
+
+The packaged units confine the server to a small set of writable paths, so
+`ReadWritePaths=` decides where the admin command can write, not the file mode
+alone. The Debian, Red Hat, and Arch units each grant `/etc/tuwunel`. A
+destination outside every granted path is refused before anything is written,
+however permissive its mode.
+
+Regenerating to a new file never depends on ownership, but the granted directory
+must also be writable by the service account. Forced replacement additionally
+carries the existing file's ownership onto its replacement, which succeeds
+without privilege only when that file already belongs to that account.
+
+Under `DynamicUser=yes` the account is reallocated on every boot, so it owns
+neither the configuration directory nor the file in it. Regeneration there needs
+a destination the service can write, such as the directory named by
+`StateDirectory=`, and forced replacement of the active configuration is not
+available. [Review and adopt the result](#review-and-adopt-the-result) covers
+installing the generated file afterwards.
+
+The units also answer a blocked system call with `EPERM`, which reaches the log
+as an ordinary permission error. When a regeneration failure reports a
+permission problem on a path that looks writable, compare it against the unit's
+`ReadWritePaths=` and `SystemCallFilter=` settings before changing anything on
+disk:
+
+```console
+systemctl show tuwunel -p ReadWritePaths -p SystemCallFilter -p User
+```
 
 ## Limitations
 
@@ -99,7 +127,7 @@ account.
 - Headerless input is normalized into `[global]`. Named profiles other than
   `default` and `global` are refused.
 - Multiple input files lose their layer boundaries in the combined output.
-- Regeneration uses the schema of the binary that runs the command.
+- Regeneration uses the schema of the binary that runs the command. Canonical output from a 2.x binary is intended for 2.x; it is not promised to load on 1.x. Retain the original configuration or its backup if you need to roll back to 1.x.
 - The generated file is not reloaded or adopted automatically.
 
 ## Review and adopt the result
@@ -127,7 +155,8 @@ backup before repeating a forced replacement. Restart Tuwunel or use
 [configuration reload](../deploying/configuration-reload.md) only after
 reviewing the generated file.
 
-For a running server, write to a new absolute path first:
+For a running server, write to a new absolute path the service can reach, per
+[Destinations under systemd](#destinations-under-systemd):
 
 ```text
 !admin server regenerate-config /etc/tuwunel/tuwunel.toml.new

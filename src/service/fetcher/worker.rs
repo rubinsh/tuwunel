@@ -6,7 +6,6 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
-	num::NonZeroUsize,
 	sync::{Arc, Weak},
 };
 
@@ -14,7 +13,7 @@ use bytes::Bytes;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use ruma::OwnedServerName;
 use tokio::sync::watch::channel;
-use tuwunel_core::{debug_warn, implement, trace};
+use tuwunel_core::{debug_warn, implement, trace, utils::math::effective_cap};
 
 use super::{
 	Failure, Msg, Opts, Outcome, Service,
@@ -27,8 +26,10 @@ use super::{
 type FetchFuture<'a> = BoxFuture<'a, (Key, SharedResult)>;
 type FetchFutures<'a> = FuturesUnordered<FetchFuture<'a>>;
 
-/// Service worker. Owns the request map, the deferral queue, and every
-/// in-flight fetch on its stack, so no lock guards any of them.
+/// Runs the single owner task for request, deferral, and in-flight state.
+///
+/// The request map, pending queue, and fetch futures are owned exclusively by
+/// this task, so no lock guards them.
 #[implement(Service)]
 pub(super) async fn run_worker(self: Arc<Self>) {
 	let mut inflight: HashMap<Key, Inflight> = HashMap::new();
@@ -109,7 +110,7 @@ fn dispatch<'a>(
 	inflight: &mut HashMap<Key, Inflight>,
 	futures: &FetchFutures<'a>,
 ) {
-	let Msg { key, opts, reply } = msg;
+	let Msg { key, reply } = msg;
 	let interest = Arc::new(());
 	let (tx, rx) = channel(None);
 
@@ -118,7 +119,7 @@ fn dispatch<'a>(
 		return;
 	}
 
-	let opts = Arc::new(opts);
+	let opts = key.opts();
 	let weak = Arc::downgrade(&interest);
 	inflight.insert(key.clone(), Inflight {
 		tx,
@@ -140,6 +141,7 @@ fn push_attempt<'a>(
 	opts: Arc<Opts>,
 	weak: Weak<()>,
 ) {
+	// type-erasure boundary
 	futures.push(async move { (key, self.run_attempts(&opts, &weak).await) }.boxed());
 }
 
@@ -207,7 +209,10 @@ async fn run_attempts(&self, opts: &Opts, interest: &Weak<()>) -> SharedResult {
 		.map_or((0, 0), |services| {
 			let config = &services.server.config;
 
-			(config.fetch_fanout_max_width, config.fetch_fanout_rounds)
+			(
+				config.federation.history.fetch_fanout_max_width,
+				config.federation.history.fetch_fanout_rounds,
+			)
 		});
 
 	let max_width = effective_cap(opts.fanout_max_width, config_width);
@@ -264,14 +269,6 @@ async fn run_attempts(&self, opts: &Opts, interest: &Weak<()>) -> SharedResult {
 	}
 
 	Err(Failure::NotFound { attempted })
-}
-
-/// Effective ceiling combining an `opts` cap with a config sentinel, where a
-/// `None` opts value or a `0` config value means unbounded and the tighter
-/// wins.
-pub(super) fn effective_cap(opt: Option<NonZeroUsize>, config: usize) -> usize {
-	opt.map_or(usize::MAX, NonZeroUsize::get)
-		.min(NonZeroUsize::new(config).map_or(usize::MAX, NonZeroUsize::get))
 }
 
 /// Fetch one candidate and validate it: `Some(bytes)` on a clean response,

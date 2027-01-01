@@ -1,4 +1,8 @@
+// Fires in clap's Subcommand derive output, which an item-level allow does not reach.
+#![expect(clippy::large_unopt_stack_frames)]
+
 mod add_email;
+mod clear_one_time_keys;
 mod create_user;
 mod deactivate;
 mod deactivate_all;
@@ -19,12 +23,17 @@ mod list_users;
 mod make_user_admin;
 mod put_room_tag;
 mod redact_event;
+mod redact_recent;
+mod refresh_profile;
 mod reject_invites;
 mod reset_password;
+mod revoke_admin;
 mod set_profile_key;
 mod unerase;
 
-use clap::{ArgGroup, Subcommand, ValueEnum};
+use std::num::NonZeroUsize;
+
+use clap::{ArgAction, ArgGroup, Subcommand, ValueEnum};
 use futures::FutureExt;
 use ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId, UserId};
 use tuwunel_core::Result;
@@ -71,9 +80,16 @@ pub(super) enum UserCommand {
 	},
 
 	/// - Reset user password
+	///
+	/// Logs out every device of the user unless `--no-logout-devices` is given.
 	ResetPassword {
+		/// Keep the user's devices logged in
+		#[arg(long = "no-logout-devices", action = ArgAction::SetFalse)]
+		logout_devices: bool,
+
 		/// Username of the user for whom the password should be reset
 		username: String,
+
 		/// New password for the user, if unspecified one is generated
 		password: Option<String>,
 	},
@@ -144,6 +160,19 @@ pub(super) enum UserCommand {
 		device_id: OwnedDeviceId,
 	},
 
+	/// - Clear the one-time keys of every local device, or of one user's
+	///   devices
+	///
+	/// Run it after restoring the database from a backup: keys claimed since
+	/// the backup was taken would otherwise be issued again, and messages
+	/// encrypted with them cannot be decrypted. Clients upload new keys at
+	/// their next sync, and fallback keys are kept; a device that never syncs,
+	/// such as a dehydrated device, relies on its fallback key until replaced.
+	ClearOneTimeKeys {
+		/// Only this local user's devices
+		username: Option<String>,
+	},
+
 	/// - List local users by recent activity.
 	LastActive {
 		#[arg(short, long)]
@@ -199,6 +228,11 @@ pub(super) enum UserCommand {
 		user_id: String,
 	},
 
+	/// - Revoke server-admin privileges from a user.
+	RevokeAdmin {
+		user_id: String,
+	},
+
 	/// - Set a user profile key (display name, avatar url, etc) to a value
 	#[command(group(
 		ArgGroup::new("value_or_clear")
@@ -206,7 +240,8 @@ pub(super) enum UserCommand {
 			.args(["value", "clear"]),
 	))]
 	SetProfileKey {
-		/// User for whom the profile key should be set
+		/// User for whom the profile key should be set; a remote user accepts
+		/// only `--clear`, without `--propagate-to`
 		user_id: String,
 
 		/// Profile key name (e.g. displayname, avatar_url, m.tz, or a custom
@@ -216,13 +251,21 @@ pub(super) enum UserCommand {
 		/// Value to set (used as string if not parseable as JSON)
 		value: Vec<String>,
 
-		/// Remove the profile key instead of setting a value
+		/// Remove the profile key instead of setting a value; a remote user's
+		/// key returns on its next lookup if their server still serves it
 		#[arg(short, long)]
 		clear: bool,
 
 		/// How to propagate the change to the user's joined rooms
 		#[arg(short, long)]
 		propagate_to: Option<PropagateTo>,
+	},
+
+	/// - Re-fetch a remote user's profile, dropping cached fields their server
+	///   no longer serves
+	RefreshProfile {
+		/// Remote user whose cached profile should be refreshed
+		user_id: OwnedUserId,
 	},
 
 	/// - Puts a room tag for the specified user and room ID.
@@ -257,6 +300,16 @@ pub(super) enum UserCommand {
 	/// This is only valid for local users
 	RedactEvent {
 		event_id: OwnedEventId,
+	},
+
+	/// - Redact a local user's most recent unredacted messages in a room.
+	///
+	/// Counts plaintext and encrypted messages, excluding state events.
+	/// Redactions are sent as the original sender, newest first.
+	RedactRecent {
+		user_id: String,
+		room_id: OwnedRoomOrAliasId,
+		count: NonZeroUsize,
 	},
 
 	/// - Force joins a specified list of local users to join the specified

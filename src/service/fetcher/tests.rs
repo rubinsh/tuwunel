@@ -1,10 +1,16 @@
+//! Exercises coalescing, cancellation, failover, fanout, and response validation.
+//!
+//! The cases cover capacity backpressure, option identity, staged rounds,
+//! operation-specific transport, and accepted response shapes.
+
 use std::{collections::HashMap, num::NonZeroUsize, sync::Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::FutureExt;
 use ruma::{
-	OwnedEventId, OwnedRoomId, OwnedServerName, RoomVersionId, ServerName, event_id, room_id,
-	server_name,
+	MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedServerName, RoomVersionId,
+	ServerName, UInt, api::Direction, event_id, room_id, server_name,
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tokio::{
@@ -13,8 +19,8 @@ use tokio::{
 };
 use tuwunel_core::err;
 
-use super::{worker::effective_cap, *};
-use crate::federation::Candidates;
+use super::*;
+use crate::{Service as _, federation::Candidates};
 
 impl Service {
 	fn test(
@@ -59,6 +65,9 @@ enum Behavior {
 
 	/// Valid JSON array of two events ([`BATCH_BODY`]).
 	Batch,
+
+	/// Valid empty JSON array.
+	EmptyBatch,
 
 	/// Block until released, then answer with garbage.
 	BlockGarbage,
@@ -184,6 +193,7 @@ impl Transport for MockTransport {
 			| Behavior::Garbage => Ok(Bytes::from_static(b"not json")),
 			| Behavior::Fail => Err(err!("mock transport failure")),
 			| Behavior::Batch => Ok(Bytes::from_static(BATCH_BODY)),
+			| Behavior::EmptyBatch => Ok(Bytes::from_static(b"[]")),
 			| Behavior::BlockGarbage => {
 				let mut guard = CancelGuard {
 					dropped: &self.dropped,
@@ -329,6 +339,47 @@ async fn coalesces_concurrent_fetches() {
 }
 
 #[tokio::test]
+async fn incompatible_validation_options_do_not_coalesce() {
+	let server = server_name!("a.test.local").to_owned();
+	let event = event_id!("$ev:test.local").to_owned();
+
+	let mock = Arc::new(MockTransport::new([(server.clone(), Behavior::BlockGarbage)]));
+	let select = Arc::new(MockSelect::new([(event.clone(), vec![server.clone()])]));
+	let svc = Service::test_spawn(mock.clone(), select, 4);
+
+	let strict = {
+		let svc = svc.clone();
+		let opts = test_opts(&event);
+
+		spawn(async move { svc.fetch(opts).await })
+	};
+
+	wait_for(|| mock.call_count() == 1).await;
+
+	let relaxed = {
+		let svc = svc.clone();
+		let opts = test_opts(&event).checks(false);
+
+		spawn(async move { svc.fetch(opts).await })
+	};
+
+	wait_for(|| mock.call_count() == 2).await;
+	settle().await;
+	mock.release(&server);
+	mock.release(&server);
+
+	strict
+		.await
+		.expect("join strict fetch")
+		.expect_err("strict validation accepts garbage");
+
+	relaxed
+		.await
+		.expect("join relaxed fetch")
+		.expect("relaxed validation rejects garbage");
+}
+
+#[tokio::test]
 async fn fails_over_past_poisoned_server() {
 	let a = server_name!("a.test.local").to_owned();
 	let b = server_name!("b.test.local").to_owned();
@@ -447,6 +498,27 @@ async fn worker_stops_when_callers_drop() {
 	settle().await;
 
 	assert_eq!(mock.calls(), vec![a], "worker aborts at the attempt boundary; B untried");
+}
+
+#[tokio::test]
+async fn interrupt_cancels_queued_requests() {
+	let event = event_id!("$ev:test.local").to_owned();
+	let svc = Service::test(Arc::new(MockTransport::new([])), Arc::new(MockSelect::new([])), 4);
+
+	let (reply, reply_rx) = channel();
+	let key = Key::new(test_opts(&event));
+
+	svc.channel
+		.0
+		.send(Msg { key, reply })
+		.expect("queued before the close");
+
+	svc.interrupt().await;
+
+	assert!(
+		matches!(reply_rx.now_or_never(), Some(Err(_))),
+		"a request queued at close is dropped, not left waiting"
+	);
 }
 
 #[tokio::test]
@@ -627,16 +699,6 @@ fn fanout_for_op_profiles() {
 		assert_eq!(dark.fanout_max_width, None);
 		assert_eq!(dark.fanout_rounds, None);
 	}
-}
-
-#[test]
-fn effective_cap_clamps() {
-	assert_eq!(effective_cap(Some(nz(4)), 0), 4);
-	assert_eq!(effective_cap(None, 0), usize::MAX);
-
-	assert_eq!(effective_cap(Some(nz(4)), 2), 2, "config tightens the opts cap");
-	assert_eq!(effective_cap(Some(nz(2)), 4), 2, "config never widens the opts cap");
-	assert_eq!(effective_cap(None, 3), 3, "config bounds an unbounded profile");
 }
 
 #[tokio::test]
@@ -826,6 +888,7 @@ async fn attempt_limit_caps_total_contacts() {
 		.iter()
 		.cloned()
 		.map(|server| (server, Behavior::Fail));
+
 	let mock = Arc::new(MockTransport::new(behaviors));
 	let select = Arc::new(MockSelect::new([(event.clone(), pool.clone())]));
 	let svc = Service::test_spawn(mock.clone(), select, 4);
@@ -844,18 +907,66 @@ async fn attempt_limit_caps_total_contacts() {
 	assert_eq!(mock.calls(), pool[..3].to_vec(), "first three candidates, in order");
 }
 
+#[tokio::test]
+async fn backfill_empty_batches_respect_attempt_limit() {
+	let pool = pool8()[..5].to_vec();
+	let event = event_id!("$ev:test.local").to_owned();
+
+	let behaviors = pool
+		.iter()
+		.cloned()
+		.map(|server| (server, Behavior::EmptyBatch));
+
+	let mock = Arc::new(MockTransport::new(behaviors));
+	let select = Arc::new(MockSelect::fixed(pool.clone()));
+	let svc = Service::test_spawn(mock.clone(), select, 4);
+
+	let opts = Opts::new(Op::Backfill, room())
+		.event_id(event)
+		.backfill_limit(nz(100))
+		.fanout(FanoutGrowth::Geometric { base: nz(1), factor: nz(2) })
+		.attempt_limit(nz(3));
+
+	let error = svc
+		.fetch(opts)
+		.await
+		.expect_err("empty backfill batches exhaust the candidates");
+
+	assert!(error.is_not_found(), "unexpected error: {error}");
+	assert_eq!(mock.call_count(), 3, "attempt_limit caps empty batches");
+	assert_eq!(mock.calls(), pool[..3].to_vec(), "first three candidates, in order");
+}
+
 #[test]
 fn missing_events_key_folds_order_and_separates_window() {
 	let a = event_id!("$a:test.local").to_owned();
 	let b = event_id!("$b:test.local").to_owned();
-	let key = |opts: &Opts| Key::new(opts);
+	let key = |opts: &Opts| Key::new(opts.clone());
 
 	let forward = Opts::new(Op::MissingEvents, room()).latest_events([a.clone(), b.clone()]);
 	let reverse = Opts::new(Op::MissingEvents, room()).latest_events([b.clone(), a.clone()]);
+
 	assert_eq!(key(&forward), key(&reverse), "the window key folds request order");
+	let earliest_forward =
+		Opts::new(Op::MissingEvents, room()).earliest_events([a.clone(), b.clone()]);
+
+	let earliest_reverse =
+		Opts::new(Op::MissingEvents, room()).earliest_events([b.clone(), a.clone()]);
+
+	assert_eq!(
+		key(&earliest_forward),
+		key(&earliest_reverse),
+		"the earliest window key folds request order"
+	);
 
 	let a_only = Opts::new(Op::MissingEvents, room()).latest_events([a.clone()]);
+
 	assert_ne!(key(&forward), key(&a_only), "a different window is a different key");
+
+	let duplicate =
+		Opts::new(Op::MissingEvents, room()).latest_events([a.clone(), a.clone(), b.clone()]);
+
+	assert_ne!(key(&forward), key(&duplicate), "window multiplicity is significant");
 
 	let latest_a = Opts::new(Op::MissingEvents, room())
 		.latest_events([a.clone()])
@@ -864,6 +975,95 @@ fn missing_events_key_folds_order_and_separates_window() {
 		.latest_events([b])
 		.earliest_events([a]);
 	assert_ne!(key(&latest_a), key(&latest_b), "earliest and latest do not commute");
+
+	let short = forward.clone().backfill_limit(nz(10));
+	let long = forward.backfill_limit(nz(20));
+
+	assert_ne!(key(&short), key(&long), "batch limits do not coalesce");
+}
+
+#[test]
+fn key_separates_incompatible_options() {
+	let event = event_id!("$ev:test.local").to_owned();
+	let other_event = event_id!("$other:test.local").to_owned();
+	let other_room = room_id!("!other:test.local").to_owned();
+	let server = server_name!("a.test.local").to_owned();
+	let other = server_name!("b.test.local").to_owned();
+	let ts = MilliSecondsSinceUnixEpoch(UInt::from(1_u32));
+	let later_ts = MilliSecondsSinceUnixEpoch(UInt::from(2_u32));
+	let base = test_opts(&event);
+	let differs = |opts: &Opts, field| {
+		assert_ne!(
+			Key::new(base.clone()),
+			Key::new(opts.clone()),
+			"different {field} must not coalesce"
+		);
+	};
+
+	differs(&Opts { op: Op::AuthEvent, ..base.clone() }, "operation");
+	let other_room_opts = Opts {
+		room_id: Some(other_room),
+		..base.clone()
+	};
+
+	differs(&other_room_opts, "room");
+
+	let other_event_opts = Opts {
+		event_id: Some(other_event),
+		..base.clone()
+	};
+
+	differs(&other_event_opts, "event");
+
+	differs(&Opts { ts: Some(ts), ..base.clone() }, "timestamp");
+
+	let forward_opts = Opts {
+		dir: Some(Direction::Forward),
+		..base.clone()
+	};
+
+	differs(&forward_opts, "direction");
+
+	differs(&base.clone().hint(server.clone()), "hint");
+	differs(&base.clone().candidates([server.clone()]), "candidate scope");
+	let ordered = base
+		.clone()
+		.candidates([server.clone(), other.clone()]);
+
+	let reversed = base.clone().candidates([other, server]);
+
+	assert_ne!(
+		Key::new(ordered),
+		Key::new(reversed),
+		"different candidate order must not coalesce"
+	);
+	differs(&base.clone().room_version(RoomVersionId::V1), "room version");
+	differs(&base.clone().attempt_limit(nz(2)), "attempt limit");
+	differs(&base.clone().backfill_limit(nz(20)), "batch limit");
+	differs(&base.clone().fanout(FanoutGrowth::Fixed(nz(2))), "fan-out growth");
+	differs(&base.clone().fanout_max_width(nz(2)), "fan-out width");
+	differs(&base.clone().fanout_rounds(nz(2)), "fan-out rounds");
+	differs(&Opts { check_event_id: true, ..base.clone() }, "event-id check");
+	differs(&Opts { check_conforms: false, ..base.clone() }, "conformance check");
+	differs(&Opts { check_hashes: true, ..base.clone() }, "content-hash check");
+	let non_authoritative_opts = Opts {
+		authoritative_redaction: false,
+		..base.clone()
+	};
+
+	differs(&non_authoritative_opts, "redaction policy");
+
+	differs(&Opts { check_signature: true, ..base.clone() }, "signature check");
+
+	let timestamp = Opts::new(Op::TimestampToEvent, room())
+		.ts(ts)
+		.dir(Direction::Forward);
+
+	let later = timestamp.clone().ts(later_ts);
+	let backward = timestamp.clone().dir(Direction::Backward);
+
+	assert_ne!(Key::new(timestamp.clone()), Key::new(later), "timestamps do not coalesce");
+	assert_ne!(Key::new(timestamp), Key::new(backward), "opposite directions do not coalesce");
 }
 
 #[tokio::test]
@@ -920,6 +1120,25 @@ async fn missing_events_batch_round_trips() {
 }
 
 #[tokio::test]
+async fn missing_events_accepts_empty_batch() {
+	let server = server_name!("s.test.local").to_owned();
+	let mock = Arc::new(MockTransport::new([(server.clone(), Behavior::EmptyBatch)]));
+	let select = Arc::new(MockSelect::fixed([server.clone()]));
+	let svc = Service::test_spawn(mock, select, 4);
+
+	let opts = Opts::new(Op::MissingEvents, room())
+		.latest_events([event_id!("$l:test.local").to_owned()]);
+
+	let outcome = svc
+		.fetch(opts)
+		.await
+		.expect("empty missing-events batch accepted");
+
+	assert_eq!(&*outcome.bytes, b"[]", "the empty batch round-trips verbatim");
+	assert_eq!(outcome.origin, server, "the answering server is reported");
+}
+
+#[tokio::test]
 async fn backfill_parses_pdu_batch() {
 	let server = server_name!("s.test.local").to_owned();
 	let mock = Arc::new(MockTransport::new([(server.clone(), Behavior::Batch)]));
@@ -937,4 +1156,26 @@ async fn backfill_parses_pdu_batch() {
 
 	assert_eq!(pdus.len(), 2, "both pdus survive the round-trip");
 	assert_eq!(outcome.origin, server, "the answering server is reported");
+}
+
+#[tokio::test]
+async fn backfill_fails_over_past_empty_batch() {
+	let a = server_name!("a.test.local").to_owned();
+	let b = server_name!("b.test.local").to_owned();
+	let mock = Arc::new(MockTransport::new([
+		(a.clone(), Behavior::EmptyBatch),
+		(b.clone(), Behavior::Batch),
+	]));
+
+	let select = Arc::new(MockSelect::fixed([a.clone(), b.clone()]));
+	let svc = Service::test_spawn(mock.clone(), select, 4);
+
+	let opts = Opts::new(Op::Backfill, room())
+		.event_id(event_id!("$first:test.local").to_owned())
+		.backfill_limit(nz(100));
+
+	let outcome = svc.fetch(opts).await.expect("backfill fetched");
+
+	assert_eq!(outcome.origin, b, "the nonempty server answers");
+	assert_eq!(mock.calls(), vec![a, b], "the empty batch is a miss");
 }

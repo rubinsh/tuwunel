@@ -1,6 +1,9 @@
-use tuwunel_core::{Result, result::NotFound};
+use tuwunel_core::Result;
 
-use super::conduit::migrate_conduit_knocks;
+use super::{
+	IMPORTED_CONDUIT_KNOCKS, conduit::migrate_conduit_knocks, markers::stamp as stamp_marker,
+	pending,
+};
 use crate::Services;
 
 /// Imports a Conduit database's pending knocks once.
@@ -10,16 +13,15 @@ use crate::Services;
 /// only the first time; a re-import would resurrect a knock the user later
 /// resolved.
 pub(super) async fn import_conduit_knocks(services: &Services) -> Result {
+	services.server.check_running()?;
+
 	let db = &services.db;
 
-	let pending = db["global"]
-		.get(b"imported_conduit_knocks")
-		.await
-		.is_not_found();
-
-	if pending && db.open_cf("roomuserid_knockcount")?.is_some() {
+	if db.open_cf("roomuserid_knockcount")?.is_some()
+		&& pending(services, IMPORTED_CONDUIT_KNOCKS).await?
+	{
 		migrate_conduit_knocks(services).await?;
-		db["global"].insert(b"imported_conduit_knocks", []);
+		stamp_marker(db, IMPORTED_CONDUIT_KNOCKS).await?;
 	}
 
 	Ok(())

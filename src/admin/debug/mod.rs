@@ -1,11 +1,16 @@
+// Fires in clap's Subcommand derive output, which an item-level allow does not reach.
+#![expect(clippy::large_unopt_stack_frames)]
+
+mod antispam_metrics;
+mod backoff_metrics;
 mod change_log_level;
+#[cfg(feature = "jwt_login")]
 mod create_jwt;
 mod database_files;
 mod database_stats;
 mod delete_forward_extremities;
 mod dump_pdus;
 mod echo;
-mod event_fetcher;
 mod first_pdu_in_room;
 mod force_device_list_updates;
 mod force_set_room_state_from_server;
@@ -23,14 +28,18 @@ mod list_dependencies;
 mod memory_stats;
 mod parse_pdu;
 mod ping;
+mod prev_walk_metrics;
+mod prev_walk_rooms;
 mod rebuild_relation_index;
 mod rebuild_thread_index;
 mod resolve_true_destination;
 mod resync_database;
 mod runtime_interval;
 mod runtime_metrics;
+mod show_remote_pdu;
 mod sign_json;
 mod state_at_incoming;
+mod state_local_metrics;
 mod task_interval;
 mod task_metrics;
 pub(crate) mod tester;
@@ -44,8 +53,11 @@ use ruma::{OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName};
 use tuwunel_core::Result;
 use tuwunel_service::rooms::short::ShortRoomId;
 
-use self::{event_fetcher::EventFetcherCommand, tester::TesterCommand};
-use crate::admin_command_dispatch;
+use self::tester::TesterCommand;
+use crate::{
+	admin_command_dispatch,
+	event_fetcher::{self, EventFetcherCommand},
+};
 
 #[admin_command_dispatch]
 #[derive(Debug, Subcommand)]
@@ -83,6 +95,16 @@ pub(super) enum DebugCommand {
 
 		/// PduCount integer
 		count: i64,
+	},
+
+	/// - Requests a PDU from a remote server and prints the result. The PDU is
+	///   not inserted into the database.
+	ShowRemotePdu {
+		/// An event ID (a $ followed by the base64 reference hash)
+		event_id: OwnedEventId,
+
+		/// Server to fetch the PDU from
+		server: OwnedServerName,
 	},
 
 	/// - Attempts to retrieve a PDU from a remote server. Inserts it into our
@@ -257,6 +279,40 @@ pub(super) enum DebugCommand {
 	/// - Print detailed tokio task metrics accumulated in total.
 	TaskMetrics,
 
+	/// - Print process-lifetime state-local build metrics.
+	///
+	/// Difference two snapshots to observe an interval.
+	StateLocalMetrics,
+
+	/// - Print process-lifetime incoming prev-walk metrics.
+	///
+	/// Difference two snapshots to observe an interval.
+	PrevWalkMetrics,
+
+	/// - Print process-lifetime antispam receiver verdict counters.
+	///
+	/// Difference two snapshots to observe an interval.
+	AntispamMetrics,
+
+	/// - Print process-lifetime backoff verdict metrics.
+	///
+	/// Difference two snapshots to observe an interval.
+	BackoffMetrics,
+
+	/// - Print the prev walk passes recorded per room, kept for up to three days.
+	///
+	/// Without a room, lists the rooms with the most recorded passes and their
+	/// totals. With a room, lists its latest passes. A pass is recorded when it
+	/// ends, unless a backoff hold withheld it or its fetch left nothing to walk.
+	PrevWalkRooms {
+		/// The room to list the latest passes of
+		room_id: Option<OwnedRoomId>,
+
+		/// How many rooms or passes to list
+		#[arg(short, long, default_value_t = 20)]
+		limit: usize,
+	},
+
 	/// - Print detailed tokio task metrics accumulated since last command
 	///   invocation.
 	TaskInterval,
@@ -290,6 +346,7 @@ pub(super) enum DebugCommand {
 	},
 
 	/// - Create a JWT token for login
+	#[cfg(feature = "jwt_login")]
 	CreateJwt {
 		/// Localpart of the user's MXID
 		user: String,
@@ -331,8 +388,9 @@ pub(super) enum DebugCommand {
 		dir: String,
 	},
 
-	/// - Run a read-only local state derivation for one stored event and report
-	///   the outcome
+	/// - Run a diagnostic local state derivation for one stored event and report
+	///   the outcome without writing room state, resolved-state memos, or
+	///   production counters
 	StateAtIncoming {
 		/// An event ID (a $ followed by the base64 reference hash)
 		event_id: OwnedEventId,
@@ -340,6 +398,7 @@ pub(super) enum DebugCommand {
 
 	/// - Drive the federation event-fetcher service directly (diagnostic)
 	#[command(subcommand)]
+	#[clap(hide = true)]
 	EventFetcher(EventFetcherCommand),
 
 	/// - Developer test stubs

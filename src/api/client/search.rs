@@ -1,7 +1,14 @@
 use std::collections::BTreeMap;
 
 use axum::extract::State;
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::join};
+use futures::{
+	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt,
+	future::{
+		Either::{Left, Right},
+		join,
+	},
+};
+use itertools::Itertools;
 use ruma::{
 	OwnedRoomId, RoomId, UInt, UserId,
 	api::client::search::search_events::{
@@ -17,20 +24,24 @@ use ruma::{
 use search_events::v3::{Request, Response};
 use tuwunel_core::{
 	Err, Result, at, is_true,
-	matrix::Event,
-	result::FlatOk,
 	utils::{
 		IterStream,
+		math::usize_from_ruma_bounded,
 		option::OptionExt,
 		stream::{ReadyExt, TryIgnore, WidebandExt},
 	},
 };
+use tuwunel_matrix::{Event, PduCount, Requester};
 use tuwunel_service::{
 	Services,
 	rooms::{search::RoomQuery, timeline::PdusIterItem},
 };
 
-use crate::{Ruma, client::message::visibility_filter};
+use super::visibility_filter;
+use crate::{
+	Ruma,
+	utils::{bundled, context_tokens},
+};
 
 type RoomStates = BTreeMap<OwnedRoomId, RoomState>;
 type RoomState = Vec<Raw<AnyStateEvent>>;
@@ -38,7 +49,6 @@ type RoomState = Vec<Raw<AnyStateEvent>>;
 const LIMIT_DEFAULT: usize = 10;
 const LIMIT_MAX: usize = 100;
 const CONTEXT_MAX: usize = 20;
-const BATCH_MAX: usize = 20;
 
 /// # `POST /_matrix/client/r0/search`
 ///
@@ -50,13 +60,13 @@ pub(crate) async fn search_events_route(
 	State(services): State<crate::State>,
 	body: Ruma<Request>,
 ) -> Result<Response> {
-	let sender_user = body.sender_user();
+	let requester = body.requester();
 	let next_batch = body.next_batch.as_deref();
 	let room_events = body
 		.search_categories
 		.room_events
 		.as_ref()
-		.map_async(|criteria| category_room_events(&services, sender_user, next_batch, criteria))
+		.map_async(|criteria| category_room_events(&services, requester, next_batch, criteria))
 		.await
 		.transpose()?;
 
@@ -70,42 +80,36 @@ pub(crate) async fn search_events_route(
 #[expect(clippy::map_unwrap_or)]
 async fn category_room_events(
 	services: &Services,
-	sender_user: &UserId,
+	requester: Requester<'_>,
 	next_batch: Option<&str>,
 	criteria: &Criteria,
 ) -> Result<ResultRoomEvents> {
 	let filter = &criteria.filter;
 
-	let limit: usize = filter
+	let limit = filter
 		.limit
-		.map(TryInto::try_into)
-		.flat_ok()
-		.unwrap_or(LIMIT_DEFAULT)
-		.min(LIMIT_MAX);
+		.map_or(LIMIT_DEFAULT, |limit| usize_from_ruma_bounded(limit, LIMIT_DEFAULT, LIMIT_MAX));
 
-	let next_batch: usize = next_batch
-		.map(str::parse)
-		.transpose()?
-		.unwrap_or(0)
-		.min(limit.saturating_mul(BATCH_MAX));
+	let before: Option<PduCount> = next_batch.map(str::parse).transpose()?;
 
 	let rooms = filter
 		.rooms
 		.clone()
 		.map(IntoIterator::into_iter)
 		.map(IterStream::stream)
-		.map(StreamExt::boxed)
+		.map(Left)
 		.unwrap_or_else(|| {
-			services
+			let joined = services
 				.state_cache
-				.rooms_joined(sender_user)
-				.map(ToOwned::to_owned)
-				.boxed()
+				.rooms_joined(requester.user_id)
+				.map(ToOwned::to_owned);
+
+			Right(joined)
 		});
 
 	let results: Vec<_> = rooms
 		.filter_map(async |room_id| {
-			check_room_visible(services, sender_user, &room_id, criteria)
+			check_room_visible(services, requester.user_id, &room_id, criteria)
 				.await
 				.is_ok()
 				.then_some(room_id)
@@ -113,9 +117,9 @@ async fn category_room_events(
 		.filter_map(async |room_id| {
 			let query = RoomQuery {
 				room_id: &room_id,
-				user_id: Some(sender_user),
+				requester: Some(requester),
 				criteria,
-				skip: next_batch,
+				before,
 				limit,
 			};
 
@@ -140,7 +144,7 @@ async fn category_room_events(
 		.stream()
 		.ready_filter(|_| criteria.include_state.is_some_and(is_true!()))
 		.filter_map(async |(room_id, ..)| {
-			procure_room_state(services, room_id)
+			procure_room_state(services, requester, room_id)
 				.map_ok(|state| (room_id.clone(), state))
 				.await
 				.ok()
@@ -148,19 +152,29 @@ async fn category_room_events(
 		.collect()
 		.await;
 
-	let results: Vec<SearchResult> = results
+	let page: Vec<_> = results
 		.into_iter()
 		.map(at!(2))
-		.flatten()
+		.kmerge_by(|(a, _), (b, _)| a > b)
+		.take(limit)
+		.collect();
+
+	let next_batch = page
+		.last()
+		.filter(|_| page.len() >= limit)
+		.map(|(count, _)| count.to_string());
+
+	let results: Vec<SearchResult> = page
+		.into_iter()
+		.map(at!(1))
 		.stream()
 		.map(Event::into_pdu)
 		.wide_then(async |pdu| {
-			let context =
-				event_context(services, sender_user, &pdu, &criteria.event_context).await;
+			let context = event_context(services, requester, &pdu, &criteria.event_context).await;
 
 			let pdu = services
 				.pdu_metadata
-				.bundle_aggregations(sender_user, pdu)
+				.bundle_aggregations(requester, pdu)
 				.await;
 
 			SearchResult {
@@ -178,11 +192,6 @@ async fn category_room_events(
 		.map(str::to_lowercase)
 		.collect();
 
-	let next_batch = (results.len() >= limit)
-		.then_some(next_batch.saturating_add(results.len()))
-		.as_ref()
-		.map(ToString::to_string);
-
 	Ok(ResultRoomEvents {
 		count: Some(total),
 		next_batch,
@@ -195,7 +204,7 @@ async fn category_room_events(
 
 async fn event_context<E>(
 	services: &Services,
-	sender_user: &UserId,
+	requester: Requester<'_>,
 	pdu: &E,
 	event_context: &EventContext,
 ) -> EventContextResult
@@ -217,43 +226,23 @@ where
 	};
 
 	let room_id = pdu.room_id();
-	let bounded = |limit: UInt| limit.try_into().unwrap_or(0).min(CONTEXT_MAX);
-	let before_limit = bounded(event_context.before_limit);
-	let after_limit = bounded(event_context.after_limit);
+	let before_limit = usize_from_ruma_bounded(event_context.before_limit, 0, CONTEXT_MAX);
+	let after_limit = usize_from_ruma_bounded(event_context.after_limit, 0, CONTEXT_MAX);
 
-	let events_before = collect_context_half(
-		services,
-		services
-			.timeline
-			.pdus_rev(Some(sender_user), room_id, Some(base_count)),
-		sender_user,
-		before_limit,
-	);
+	let pdus_before = services
+		.timeline
+		.pdus_rev(Some(requester), room_id, Some(base_count));
 
-	let events_after = collect_context_half(
-		services,
-		services
-			.timeline
-			.pdus(Some(sender_user), room_id, Some(base_count)),
-		sender_user,
-		after_limit,
-	);
+	let pdus_after = services
+		.timeline
+		.pdus(Some(requester), room_id, Some(base_count));
+
+	let events_before = collect_context_half(services, pdus_before, requester, before_limit);
+	let events_after = collect_context_half(services, pdus_after, requester, after_limit);
 
 	let (events_before, events_after) = join(events_before, events_after).await;
 
-	let start = events_before
-		.last()
-		.map(at!(0))
-		.or(Some(base_count))
-		.as_ref()
-		.map(ToString::to_string);
-
-	let end = events_after
-		.last()
-		.map(at!(0))
-		.or_else(|| Some(base_count.saturating_add(1)))
-		.as_ref()
-		.map(ToString::to_string);
+	let (start, end) = context_tokens(base_count, &events_before, &events_after);
 
 	let events_before = events_before
 		.into_iter()
@@ -268,8 +257,8 @@ where
 		.collect();
 
 	EventContextResult {
-		start,
-		end,
+		start: Some(start),
+		end: Some(end),
 		events_before,
 		events_after,
 		profile_info: BTreeMap::new(),
@@ -279,31 +268,30 @@ where
 async fn collect_context_half<'a, S>(
 	services: &'a Services,
 	pdus: S,
-	sender_user: &'a UserId,
+	requester: Requester<'a>,
 	take: usize,
 ) -> Vec<PdusIterItem>
 where
 	S: Stream<Item = Result<PdusIterItem>> + Send + 'a,
 {
 	pdus.ignore_err()
-		.wide_filter_map(|item| visibility_filter(services, item, sender_user))
+		.wide_filter_map(|item| visibility_filter(services, item, requester.user_id))
 		.take(take)
-		.wide_then(async |(count, pdu)| {
-			let pdu = services
-				.pdu_metadata
-				.bundle_aggregations(sender_user, pdu)
-				.await;
-
-			(count, pdu)
-		})
+		.wide_then(|item| bundled(services, requester, item))
 		.collect()
 		.await
 }
 
-async fn procure_room_state(services: &Services, room_id: &RoomId) -> Result<RoomState> {
+async fn procure_room_state(
+	services: &Services,
+	requester: Requester<'_>,
+	room_id: &RoomId,
+) -> Result<RoomState> {
 	let state = services
 		.state_accessor
 		.room_state_full_pdus(room_id)
+		.map_ok(Event::into_pdu)
+		.map_ok(|pdu| pdu.served_unfolded_to(Some(requester)))
 		.map_ok(Event::into_format)
 		.try_collect()
 		.await?;

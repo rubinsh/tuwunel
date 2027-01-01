@@ -1,16 +1,26 @@
-use std::{env::temp_dir, fs, process};
+use std::{
+	env::temp_dir,
+	fs::{self, create_dir_all, remove_dir_all},
+	path::Path,
+	process::id,
+	sync::Arc,
+	thread::spawn,
+};
 
 use rocksdb::{
-	Cache, DB, Env, Options,
+	Cache, DB, Env as RocksEnv, Options,
 	backup::{BackupEngine, BackupEngineOptions, RestoreOptions},
 };
+use tuwunel_core::err;
 
 use super::{
-	cf_opts::register_pool,
+	cf_opts::{register_pool, set_preview_retention},
 	context::{ColCache, ColCaches, SHARED_POOL},
 	descriptor::{self, CacheDisp, Descriptor},
-	open::is_remnant,
+	env::Env,
+	open::{drop_columns, is_remnant},
 };
+use crate::{maps::descriptor, or_else};
 
 fn fresh_caches() -> ColCaches {
 	let shared = ColCache {
@@ -111,33 +121,45 @@ fn shared_disposition_joins_global_pool() {
 
 #[test]
 fn restore_selects_backup_and_preserves_media_dir() {
-	let root = temp_dir().join(format!("tuwunel-restore-test-{}", process::id()));
+	let root = temp_dir().join(format!("tuwunel-restore-test-{}", id()));
 	let db_dir = root.join("db");
 	let backup_dir = root.join("backup");
-	fs::create_dir_all(&db_dir).expect("create db dir");
-	fs::create_dir_all(&backup_dir).expect("create backup dir");
 
-	let mut opts = Options::default();
-	opts.create_if_missing(true);
+	create_dir_all(&db_dir).expect("create db dir");
+	create_dir_all(&backup_dir).expect("create backup dir");
 
-	// Takes the default environment directly rather than the shared one, so a
-	// concurrent teardown of that one can still reach these pools.
-	let env = Env::new().expect("create env");
+	let env = Env::acquire_with_priorities(false, false).expect("acquire environment");
+	let other = Env::acquire_with_priorities(false, false).expect("acquire another owner");
+
+	assert!(Arc::ptr_eq(&env, &other));
+
 	let backup_opts = BackupEngineOptions::new(&backup_dir).expect("create backup options");
-	let mut engine = BackupEngine::open(&backup_opts, &env).expect("open backup engine");
+	let opts = options(&env.lock().expect("environment locked"));
+	let engine = BackupEngine::open(&backup_opts, &env.lock().expect("environment locked"))
+		.expect("open backup engine");
 
 	let db = DB::open(&opts, &db_dir).expect("open fresh db");
+	let owner = Arc::downgrade(&other);
+
+	spawn(move || drop(other))
+		.join()
+		.expect("drop overlapping environment owner");
+
+	assert!(
+		owner
+			.upgrade()
+			.is_some_and(|owner| Arc::ptr_eq(&env, &owner))
+	);
+
 	db.put(b"first", b"before backup")
 		.expect("put first");
-	engine
-		.create_new_backup_flush(&db, true)
-		.expect("create backup #1");
+
+	let engine = create_backup(engine, &db);
 
 	db.put(b"second", b"after backup #1")
 		.expect("put second");
-	engine
-		.create_new_backup_flush(&db, true)
-		.expect("create backup #2");
+
+	let engine = create_backup(engine, &db);
 
 	drop(db);
 
@@ -150,12 +172,11 @@ fn restore_selects_backup_and_preserves_media_dir() {
 	assert_eq!(ids, [1, 2], "backup ids ascend from 1, reserving 0 for most-recent");
 
 	let media = db_dir.join("media");
-	fs::create_dir_all(&media).expect("create media dir");
+
+	create_dir_all(&media).expect("create media dir");
 	fs::write(media.join("marker"), b"media file").expect("write media marker");
 
-	engine
-		.restore_from_backup(&db_dir, &db_dir, &RestoreOptions::default(), 1)
-		.expect("restore backup #1");
+	let engine = restore_backup(engine, &db_dir);
 
 	let marker = fs::read(media.join("marker")).expect("media dir survives restore");
 
@@ -175,7 +196,35 @@ fn restore_selects_backup_and_preserves_media_dir() {
 	);
 
 	drop(db);
-	fs::remove_dir_all(&root).ok();
+	drop(engine);
+	drop(opts);
+	drop(env);
+	remove_dir_all(&root).ok();
+}
+
+fn options(env: &RocksEnv) -> Options {
+	let mut opts = Options::default();
+
+	opts.create_if_missing(true);
+	opts.set_env(env);
+
+	opts
+}
+
+fn create_backup(mut engine: BackupEngine, db: &DB) -> BackupEngine {
+	engine
+		.create_new_backup_flush(db, true)
+		.expect("create backup");
+
+	engine
+}
+
+fn restore_backup(mut engine: BackupEngine, dir: &Path) -> BackupEngine {
+	engine
+		.restore_from_backup(dir, dir, &RestoreOptions::default(), 1)
+		.expect("restore backup #1");
+
+	engine
 }
 
 #[test]
@@ -192,4 +241,75 @@ fn remnants_classified_by_name() {
 	assert!(!is_remnant("conduit.db"));
 	assert!(!is_remnant(".sst"));
 	assert!(!is_remnant("backup.log"));
+}
+
+#[test]
+fn dropped_columns_continue_after_failures_and_retry() {
+	let root = temp_dir().join(format!("tuwunel-drop-columns-test-{}", id()));
+
+	create_dir_all(&root).expect("create database dir");
+
+	let env = Env::acquire_with_priorities(false, false).expect("acquire environment");
+	let opts = options(&env.lock().expect("environment locked"));
+
+	let db = DB::open(&opts, &root).expect("open database");
+
+	for name in ["first", "second", "third"] {
+		db.create_cf(name, &opts).expect("create column");
+	}
+
+	let result = drop_columns(["first", "second", "third"], |name| match name {
+		| "first" | "third" => Err(err!(Database("injected drop failure"))),
+		| _ => db.drop_cf(name).or_else(or_else),
+	});
+
+	let error = result
+		.expect_err("injected failures must fail the reap")
+		.to_string();
+
+	assert!(
+		error.contains("Failed to delete 2 dropped database columns: first, third"),
+		"error must count and name every failure: {error}"
+	);
+
+	drop(db);
+	let remaining = DB::list_cf(&opts, &root).expect("list columns after partial reap");
+
+	assert!(remaining.iter().any(|name| name == "first"));
+	assert!(!remaining.iter().any(|name| name == "second"));
+	assert!(remaining.iter().any(|name| name == "third"));
+
+	let db = DB::open_cf(&opts, &root, &remaining).expect("reopen database");
+
+	let retry = remaining
+		.iter()
+		.map(String::as_str)
+		.filter(|&name| name.ne("default"));
+
+	drop_columns(retry, |name| db.drop_cf(name).or_else(or_else))
+		.expect("retry drops every remaining column");
+
+	drop(db);
+
+	assert_eq!(DB::list_cf(&opts, &root).expect("list columns after successful retry"), [
+		"default"
+	]);
+
+	drop(opts);
+	drop(env);
+	remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preview_columns_cover_configured_lifetime() {
+	for ttl in [0, 60 * 60 * 24, 60 * 60 * 24 * 365] {
+		let mut preview = *descriptor("url_preview");
+		let mut lazy_media = *descriptor("mediaid_lazy");
+
+		set_preview_retention(&mut preview, ttl);
+		set_preview_retention(&mut lazy_media, ttl);
+
+		assert!(preview.ttl >= ttl, "url_preview ttl below the configured lifetime");
+		assert!(lazy_media.ttl >= preview.ttl, "mediaid_lazy ttl below url_preview ttl");
+	}
 }

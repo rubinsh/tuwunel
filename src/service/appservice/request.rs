@@ -3,15 +3,14 @@ use std::{fmt::Debug, mem};
 use bytes::{Bytes, BytesMut};
 use reqwest::Request;
 use ruma::api::{
-	IncomingResponse, OutgoingRequest, OutgoingRequestExt,
-	appservice::Registration,
-	auth_scheme::{AuthScheme, SendAccessToken},
-	path_builder::PathBuilder,
+	IncomingResponseExt, OutgoingRequest, OutgoingRequestExt, appservice::Registration,
+	auth_scheme::AuthScheme, path_builder::PathBuilder,
 };
 use tuwunel_core::{
 	Err, Result, debug_error, err, implement, trace, utils::string_from_bytes, warn,
 };
 
+use super::destination;
 use crate::client::read_response_capped;
 
 /// Sends a request to an appservice
@@ -26,24 +25,19 @@ pub async fn send_request<T>(
 ) -> Result<Option<T::IncomingResponse>>
 where
 	T: OutgoingRequest + Debug + Send,
-	for<'a> T::Authentication: AuthScheme<Input<'a> = SendAccessToken<'a>>,
+	for<'a> T::Authentication: AuthScheme<Input<'a> = &'a str>,
 	for<'a> T::PathBuilder: PathBuilder<Input<'a> = ()>,
 {
-	let client = &self.services.client.appservice;
-
-	let Some(dest) = registration.url else {
+	let Some(dest) = destination(&registration) else {
 		return Ok(None);
 	};
 
-	if dest == *"null" || dest.is_empty() {
-		return Ok(None);
-	}
-
 	trace!("Appservice URL \"{dest}\", Appservice ID: {}", registration.id);
 
+	let (base, client) = self.transport(dest)?;
 	let hs_token = registration.hs_token.as_str();
 	let mut http_request = request
-		.try_into_http_request::<BytesMut>(&dest, SendAccessToken::IfRequired(hs_token), ())
+		.try_into_http_request::<BytesMut>(base, hs_token, ())
 		.map_err(|e| {
 			err!(BadServerResponse(
 				warn!(appservice = %registration.id, "Failed to find destination {dest}: {e:?}")
@@ -59,6 +53,9 @@ where
 		.execute(reqwest_request)
 		.await
 		.map_err(|e| {
+			// The URL carries the hs_token in its access_token query.
+			let e = e.without_url();
+
 			warn!(
 				"Could not send request to appservice \"{}\" at {dest}: {e:?}",
 				registration.id
@@ -79,7 +76,13 @@ where
 			.expect("http::response::Builder is usable"),
 	);
 
-	let limit = self.services.config.max_response_size;
+	let limit = self
+		.services
+		.config
+		.network
+		.http
+		.max_response_size;
+
 	let body = read_response_capped(response, limit)
 		.await
 		.map_err(|e| {
@@ -99,7 +102,7 @@ where
 
 	let response = T::IncomingResponse::try_from_http_response(
 		http_response_builder
-			.body(body)
+			.body(body.as_ref())
 			.expect("reqwest body is valid http body"),
 	);
 

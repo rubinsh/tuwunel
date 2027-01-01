@@ -6,6 +6,7 @@ mod del;
 mod del_prefix;
 mod get;
 mod get_batch;
+mod id;
 mod insert;
 mod keys;
 mod keys_from;
@@ -32,17 +33,24 @@ use std::{
 	ffi::CStr,
 	fmt,
 	fmt::{Debug, Display},
+	path::Path,
 	sync::Arc,
 };
 
-use rocksdb::{AsColumnFamilyRef, ColumnFamily, DBCommon, ReadOptions, WriteOptions};
+use rocksdb::{
+	AsColumnFamilyRef, ColumnFamily, DBCommon, ReadOptions, WriteOptions, checkpoint::Checkpoint,
+};
 use tuwunel_core::Result;
 
-pub(crate) use self::options::{
-	cache_iter_options_default, cache_read_options_default, iter_options_default,
-	read_options_default, write_options_default,
-};
+pub use self::id::MapId;
 use self::watch::Watch;
+pub(crate) use self::{
+	get::CachedRead,
+	options::{
+		cache_iter_options_default, cache_read_options_default, iter_options_default,
+		read_options_default, scan_options_default, write_options_default,
+	},
+};
 /// Stream extensions for batched map reads.
 ///
 /// `Get` accepts raw keys, while `Qry` serializes structured keys before
@@ -55,7 +63,7 @@ use crate::{Engine, util::map_err};
 /// A map retains its column-family handle and the engine that owns it. Point
 /// operations reuse read and write options prepared when the map opens.
 pub struct Map {
-	name: &'static str,
+	name: Box<str>,
 	watch: Watch,
 	cf: Arc<ColumnFamily>,
 	engine: Arc<Engine>,
@@ -70,9 +78,9 @@ impl Map {
 	/// The returned map keeps the engine alive for at least as long as its
 	/// column-family handle. Its read and write options are initialized from
 	/// the engine configuration.
-	pub(crate) fn open(engine: &Arc<Engine>, name: &'static str) -> Result<Arc<Self>> {
+	pub(crate) fn open(engine: &Arc<Engine>, name: &str) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
-			name,
+			name: name.into(),
 			watch: Watch::default(),
 			cf: open::open(engine, name),
 			engine: engine.clone(),
@@ -102,6 +110,20 @@ impl Map {
 		DBCommon::flush_cf_opt(&self.engine.db, &cf, &flushoptions).map_err(map_err)
 	}
 
+	/// Exports this map's column family to a physical checkpoint at `path`.
+	///
+	/// RocksDB flushes the column family before exporting its live SST files.
+	#[tracing::instrument(level = "info", skip(self))]
+	pub fn checkpoint(&self, path: &Path) -> Result {
+		let checkpoint = Checkpoint::new(&self.engine.db).map_err(map_err)?;
+		let cf = self.cf();
+
+		checkpoint
+			.export_column_family(&cf, path)
+			.map(drop)
+			.map_err(map_err)
+	}
+
 	/// Reads an integer RocksDB property for this map.
 	///
 	/// The property query is scoped to this map's column family. Engine errors
@@ -122,10 +144,9 @@ impl Map {
 
 	/// Returns the column-family name of this map.
 	///
-	/// The name is fixed when the map opens and lives for the duration of the
-	/// process.
+	/// The name is fixed when the map opens.
 	#[inline]
-	pub fn name(&self) -> &str { self.name }
+	pub fn name(&self) -> &str { &self.name }
 
 	/// Returns the engine that owns this map.
 	///

@@ -9,15 +9,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use rocksdb::DBCompressionType as CompressionType;
 use tuwunel_core::Result;
 
-// The descriptor aliases keep this file's other qualified descriptor
-// spellings clean under unused_qualifications.
 use crate::{
 	Engine, Map,
-	engine::descriptor::{
-		self, CacheDisp, DROPPED as LEGACY_AUTH_CHAIN_DESCRIPTOR, Descriptor,
-		RANDOM_SMALL as PRIVATE_READ_SYNC_DESCRIPTOR,
-		RANDOM_SMALL_CACHE as THREEPID_SESSION_DESCRIPTOR,
-	},
+	engine::descriptor::{self, CacheDisp, Descriptor},
 };
 
 /// Indexes opened logical maps by column-family name.
@@ -25,6 +19,8 @@ use crate::{
 /// Keys are static names from the descriptor catalog, and values share each
 /// opened [`Map`] through an `Arc`. Dropped or unavailable families are absent.
 pub(super) type Maps = BTreeMap<MapsKey, MapsVal>;
+
+pub(super) type Indexed = Box<[Option<MapsVal>]>;
 
 /// Names a column family in the map catalog.
 ///
@@ -42,19 +38,36 @@ pub(super) type MapsVal = Arc<Map>;
 ///
 /// The returned index contains only descriptors that are live and present in
 /// the opened database. Individual map handles share the supplied engine.
-pub(super) fn open(engine: &Arc<Engine>) -> Result<Maps> { open_list(engine, MAPS) }
+/// The second index follows `MAPS`, with `None` for dropped or absent families.
+pub(super) fn open(engine: &Arc<Engine>) -> Result<(Maps, Indexed)> { open_list(engine, MAPS) }
 
 /// Opens maps from an explicit descriptor list.
 ///
 /// Dropped descriptors and column families missing from the engine are skipped.
 /// Any failure to open a retained map aborts construction of the index.
+/// The second index follows `MAPS`, with `None` for dropped or absent families.
 #[tracing::instrument(name = "maps", level = "debug", skip_all)]
-pub(super) fn open_list(engine: &Arc<Engine>, maps: &[Descriptor]) -> Result<Maps> {
-	maps.iter()
+pub(super) fn open_list(engine: &Arc<Engine>, maps: &[Descriptor]) -> Result<(Maps, Indexed)> {
+	let maps: Maps = maps
+		.iter()
 		.filter(|desc| !desc.dropped)
 		.filter(|desc| engine.has_cf(desc.name))
 		.map(|desc| Ok((desc.name, Map::open(engine, desc.name)?)))
-		.collect()
+		.collect::<Result<_>>()?;
+
+	let indexed = MAPS
+		.iter()
+		.map(|desc| maps.get(desc.name).cloned())
+		.collect();
+
+	Ok((maps, indexed))
+}
+
+#[cfg(test)]
+pub(crate) fn descriptor(name: &str) -> &'static Descriptor {
+	MAPS.iter()
+		.find(|desc| desc.name.eq(name))
+		.expect("descriptor present")
 }
 
 /// Defines the built-in column-family catalog and its RocksDB tuning.
@@ -104,8 +117,24 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "delayid_event",
+		key_size_hint: Some(32),
+		val_size_hint: Some(384),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "delayid_finalised",
+		ttl: 60 * 60 * 24 * 7, // MSC4140 lookup; about a week, less at the size cap
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "disabledroomids",
 		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "dueat_delayid",
+		key_size_hint: Some(48),
+		..descriptor::SEQUENTIAL_SMALL
 	},
 	Descriptor {
 		name: "email_userid",
@@ -174,6 +203,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "keychangeid_devicechange",
+		..descriptor::SEQUENTIAL_SMALL
+	},
+	Descriptor {
 		name: "keychangeid_userid",
 		..descriptor::RANDOM
 	},
@@ -186,6 +219,20 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "lkparticipant_delegation",
+		key_size_hint: Some(88),
+		val_size_hint: Some(128),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "lkparticipant_roomuserid",
+		ttl: 60 * 60 * 24 * 7, // a participant connected for longer escapes revalidation
+		// A row per participant, of about 180 bytes: some 3 million, a week at 420,000 a day.
+		// An evicted row escapes revalidation, so the cap sits far above organic load.
+		limit_size: 1024 * 1024 * 512,
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "logintoken_expiresatuserid",
 		..descriptor::RANDOM_SMALL
 	},
@@ -195,7 +242,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "mediaid_lazy",
-		ttl: 60 * 60 * 24 * 30, // must outlive url_preview so live previews resolve
+		ttl: 60 * 60 * 24 * 30, // raised by media.url_preview.cache_ttl; must outlive url_preview
 		limit_size: 1024 * 1024 * 512,
 		..descriptor::RANDOM_SMALL_CACHE
 	},
@@ -274,6 +321,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "origin_vapidtoken",
+		ttl: 60 * 60 * 12, // VAPID token reuse; signed anew a minute before expiry
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "pduid_pdu",
 		cache_disp: CacheDisp::SharedWith("eventid_outlierpdu"),
 		key_size_hint: Some(16),
@@ -281,6 +333,21 @@ pub(super) static MAPS: &[Descriptor] = &[
 		block_size: 2048,
 		index_size: 512,
 		..descriptor::SEQUENTIAL
+	},
+	Descriptor {
+		name: "pduid_stickyuntil",
+		key_size_hint: Some(16),
+		val_size_hint: Some(8),
+		..descriptor::SEQUENTIAL_SMALL
+	},
+	Descriptor {
+		name: "pendingredactions",
+		key_size_hint: Some(136),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "profilechangeid_userid",
+		..descriptor::RANDOM
 	},
 	Descriptor {
 		name: "publicroomids",
@@ -291,7 +358,15 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "pushkeysender_pusher",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "presenceid_presence",
+		cache_disp: CacheDisp::Unique,
+		key_size_hint: Some(32),
+		val_size_hint: Some(96),
+		block_size: 1024 * 4,
 		..descriptor::SEQUENTIAL_SMALL
 	},
 	Descriptor {
@@ -304,13 +379,27 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "relatesto_typed",
-		key_size_hint: Some(40),
+		key_size_hint: Some(33),
 		val_size_hint: Some(8),
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
 		name: "registrationtoken_info",
 		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "roomeffectpdu_obligation",
+		key_size_hint: Some(17),
+		val_size_hint: Some(0),
+		scan_flush_thresh: 1000,
+		..descriptor::SEQUENTIAL_SMALL
+	},
+	Descriptor {
+		name: "roomeffectpdu_parked",
+		key_size_hint: Some(17),
+		val_size_hint: Some(12),
+		scan_flush_thresh: 1000,
+		..descriptor::SEQUENTIAL_SMALL
 	},
 	Descriptor {
 		name: "roomid_knockedcount",
@@ -347,9 +436,15 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "roomid_softfailedsticky",
+		key_size_hint: Some(64),
+		val_size_hint: Some(8),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "roomid_spacehierarchy",
 		limit_size: 1024 * 1024 * 64,
-		ttl: 60 * 60 * 24 * 7, // above spacehierarchy_cache_ttl_max (18h default)
+		ttl: 60 * 60 * 24 * 7, // above cache.space_hierarchy.ttl_max (18h default)
 		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
@@ -370,12 +465,20 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::DROPPED
 	},
 	Descriptor {
+		name: "roomtseventid_prevwalk",
+		cache_disp: CacheDisp::Unique, // admin sweeps would evict the shared pool
+		cache_shards: 8,               // 512 KiB each, RocksDB's default minimum shard
+		block_size: 4096,              // scanned, never point-read
+		ttl: 60 * 60 * 24 * 3,         // the "up to three days" the view's docs name
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "roomuserdataid_accountdata",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
 		name: "roomuserid_invitecount",
-		val_size_hint: Some(8),
+		val_size_hint: Some(53),
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -396,6 +499,14 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM
 	},
 	Descriptor {
+		name: "roomuserid_lkparticipant",
+		ttl: 60 * 60 * 24 * 7, // a participant connected for longer escapes its kick
+		// A row per token, of about 200 bytes: some 2.7 million, a week at 380,000 a day.
+		// An evicted row escapes its kick, so the cap sits far above organic load.
+		limit_size: 1024 * 1024 * 512,
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "roomuserid_knockedcount",
 		val_size_hint: Some(8),
 		..descriptor::RANDOM_SMALL
@@ -404,11 +515,9 @@ pub(super) static MAPS: &[Descriptor] = &[
 		name: "roomuserid_privateread",
 		..descriptor::RANDOM_SMALL
 	},
-	// Aliased: importing RANDOM_SMALL unaliased makes every qualified sibling
-	// an unused_qualifications error.
 	Descriptor {
 		name: "roomuserid_privatereadsync",
-		..PRIVATE_READ_SYNC_DESCRIPTOR
+		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
 		name: "roomuseroncejoinedids",
@@ -419,7 +528,15 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "senderkey_emailcursor",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "senderkey_pusher",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "senderkeyroom_emailthrottle",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -472,8 +589,12 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "servershortroomid_park",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "shorteventid_authchain",
-		..LEGACY_AUTH_CHAIN_DESCRIPTOR
+		..descriptor::DROPPED
 	},
 	Descriptor {
 		name: "shorteventid_eventid",
@@ -520,6 +641,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM
 	},
 	Descriptor {
+		name: "stepid_marker",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "threadactivityid_rootid",
 		key_size_hint: Some(16),
 		..descriptor::SEQUENTIAL_SMALL
@@ -537,7 +662,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	Descriptor {
 		name: "threepidsid_pending",
 		ttl: 60 * 60 * 24, // pending validation session; minutes to complete
-		..THREEPID_SESSION_DESCRIPTOR
+		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
 		name: "timeredacted_eventid",
@@ -550,8 +675,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "tofrom_relation",
-		key_size_hint: Some(8),
-		val_size_hint: Some(8),
+		key_size_hint: Some(16),
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -569,7 +693,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "url_preview",
-		ttl: 60 * 60 * 24 * 7, // dead after CachedPreview::EXPIRE (24h)
+		ttl: 60 * 60 * 24 * 7, // floor; media.url_preview.cache_ttl raises it when higher
 		limit_size: 1024 * 1024 * 128,
 		..descriptor::RANDOM_SMALL_CACHE
 	},
@@ -609,7 +733,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	Descriptor {
 		name: "userdevicesessionid_threepid",
 		ttl: 60 * 60 * 24, // interactive-auth session; minutes to complete
-		..THREEPID_SESSION_DESCRIPTOR
+		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
 		name: "userdevicesessionid_uiaainfo",
@@ -630,6 +754,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "userid_blurhash",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "userid_delayid",
+		key_size_hint: Some(80),
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -691,6 +820,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 	Descriptor {
 		name: "userid_usersigningkeyid",
 		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "useridbrowsersession_createdat",
+		ttl: 60 * 60 * 24 * 90, // the browser_session_ttl cap; reads also check expiry
+		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
 		name: "useridcount_notification",

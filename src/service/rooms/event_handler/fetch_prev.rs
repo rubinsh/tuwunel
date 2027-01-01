@@ -1,33 +1,55 @@
 use std::{collections::HashMap, iter::once, time::Duration};
 
 use futures::{
-	FutureExt, StreamExt,
+	FutureExt, StreamExt, TryStreamExt,
 	stream::{FuturesOrdered, FuturesUnordered},
 };
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	RoomId, RoomVersionId, ServerName, int, uint,
+	int, uint,
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tokio::time::{Instant, timeout_at};
 use tuwunel_core::{
-	Result, debug_warn, err, implement,
-	matrix::{
-		Event, PduEvent,
-		event::gen_event_id,
-		pdu::{MAX_PREV_EVENTS, check_room_id},
-	},
+	Result, err, implement,
 	utils::{
 		BoolExt,
 		stream::{IterStream, automatic_width},
 	},
 };
-
-use crate::{
-	fetcher::{EventWindow, Op, Opts},
-	rooms::state_res::topological_sort,
+use tuwunel_matrix::{
+	Event, PduEvent,
+	event::gen_event_id,
+	pdu::{MAX_PREV_EVENTS, check_room_id},
+	room::state::resolution::topological_sort,
 };
 
+use super::eval::Eval;
+use crate::fetcher::{EventWindow, Op, Opts};
+
+pub(super) type Pdus = HashMap<OwnedEventId, (PduEvent, CanonicalJsonObject)>;
+
+/// An incoming event's missing previous events, walked backwards.
+///
+/// The incoming event's handler upgrades the walked events and records
+/// `capped` in the prev-walk counters.
+pub(super) struct PrevFetch {
+	/// Walked event ids in topological order, including placeholders for events
+	/// that failed to fetch or fell past the cap.
+	pub(super) sorted: Vec<OwnedEventId>,
+
+	/// Fetched PDUs of the walked events.
+	pub(super) pdus: Pdus,
+
+	/// Whether the `max_fetch_prev_events` cap cut the walk.
+	pub(super) capped: bool,
+}
+
+/// Walk an incoming event's missing previous events backwards.
+///
+/// Each fetched event queues its own missing previous events in turn, until
+/// they reach the timeline, predate the room, or exceed the
+/// `max_fetch_prev_events` cap.
 #[implement(super::Service)]
 #[tracing::instrument(
 	level = "debug",
@@ -37,17 +59,12 @@ use crate::{
 		events = %initial_set.clone().count(),
 	),
 )]
-#[expect(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) async fn fetch_prev<'a, Events>(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
-	incoming_event_id: &EventId,
+	eval @ Eval { origin, room_id, .. }: Eval<'_>,
+	first_normal_ts: MilliSecondsSinceUnixEpoch,
 	initial_set: Events,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
-	first_ts_in_room: MilliSecondsSinceUnixEpoch,
-) -> Result<(Vec<OwnedEventId>, HashMap<OwnedEventId, (PduEvent, CanonicalJsonObject)>)>
+) -> Result<PrevFetch>
 where
 	Events: Iterator<Item = &'a EventId> + Clone + Send,
 {
@@ -57,50 +74,62 @@ where
 		.any(async |event_id| !self.services.timeline.pdu_exists(event_id).await)
 		.await;
 
-	let wait_ms = self.services.server.config.fetch_prev_wait_ms;
+	let wait_ms = self
+		.services
+		.server
+		.config
+		.federation
+		.history
+		.fetch_prev_wait_ms;
+
 	let has_gap = (has_gap && wait_ms > 0)
 		.then_async(|| self.await_prev_gap(initial_set.clone(), Duration::from_millis(wait_ms)))
 		.await
 		.unwrap_or(has_gap);
 
 	has_gap
-		.then_async(|| {
-			self.prefetch_missing_events(
-				origin,
-				room_id,
-				incoming_event_id,
-				room_version,
-				recursion_level,
-			)
-		})
+		.then_async(|| self.prefetch_missing_events(eval))
 		.await;
 
 	let mut todo_outlier_stack: FuturesOrdered<_> = initial_set
-		.stream()
-		.map(ToOwned::to_owned)
-		.filter_map(async |event_id| {
-			self.services
+		.try_stream()
+		.map_ok(ToOwned::to_owned)
+		.try_filter_map(async |event_id| {
+			// A prev event already in the timeline is not walked below, so its room is
+			// checked here instead.
+			match self
+				.services
 				.timeline
-				.non_outlier_pdu_exists(&event_id)
+				.get_non_outlier_pdu(&event_id)
 				.await
-				.is_err()
-				.then_some(event_id)
+			{
+				| Ok(pdu) => check_room_id(&pdu, room_id).map(|()| None),
+				| Err(_) => Ok(Some(event_id)),
+			}
 		})
-		.map(async |event_id| {
+		.map_ok(async |event_id| {
 			let events = once(event_id.as_ref());
-			let auth = self
-				.fetch_auth(origin, room_id, events, room_version, recursion_level)
-				.await;
+			let auth = self.fetch_auth(eval, events).await;
 
 			(event_id, auth)
 		})
-		.map(FutureExt::boxed)
-		.collect()
-		.await;
+		.map_ok(FutureExt::boxed) // heterogeneous FuturesOrdered
+		.try_collect()
+		.await?;
 
-	let mut amount = 0;
-	let mut eventid_info = HashMap::new();
+	let limit: usize = self
+		.services
+		.server
+		.config
+		.federation
+		.history
+		.max_fetch_prev_events
+		.into();
+
+	let mut amount = 0_usize;
+	let mut pdus = HashMap::new();
 	let mut graph: HashMap<OwnedEventId, _> = HashMap::with_capacity(todo_outlier_stack.len());
+
 	while let Some((prev_event_id, mut outlier)) = todo_outlier_stack.next().await {
 		self.services.server.check_running()?;
 
@@ -112,9 +141,9 @@ where
 
 		check_room_id(&pdu, room_id)?;
 
-		let limit = self.services.server.config.max_fetch_prev_events;
 		if amount > limit {
-			debug_warn!(?limit, "Max prev event limit reached!");
+			// keep counting so the capped check below sees the cut
+			amount = amount.saturating_add(1);
 			graph.insert(prev_event_id.clone(), Default::default());
 			continue;
 		}
@@ -134,7 +163,9 @@ where
 			continue;
 		};
 
-		if pdu.origin_server_ts() > first_ts_in_room {
+		// handle_prev_pdu upgrades events this old too, so their prev events must be
+		// walked and room-checked as well.
+		if pdu.origin_server_ts() >= first_normal_ts {
 			amount = amount.saturating_add(1);
 			debug_assert!(
 				pdu.prev_events().count() <= MAX_PREV_EVENTS,
@@ -149,19 +180,13 @@ where
 				let prev_prev = prev_prev.to_owned();
 				let fetch = async move {
 					let fetch = self
-						.fetch_auth(
-							origin,
-							room_id,
-							once(prev_prev.as_ref()),
-							room_version,
-							recursion_level,
-						)
+						.fetch_auth(eval, once(prev_prev.as_ref()))
 						.await;
 
 					(prev_prev, fetch)
 				};
 
-				todo_outlier_stack.push_back(fetch.boxed());
+				todo_outlier_stack.push_back(fetch.boxed()); // heterogeneous FuturesOrdered
 			}
 
 			graph.insert(
@@ -173,11 +198,11 @@ where
 			graph.insert(prev_event_id.clone(), Default::default());
 		}
 
-		eventid_info.insert(prev_event_id.clone(), (pdu, json));
+		pdus.insert(prev_event_id.clone(), (pdu, json));
 	}
 
 	let event_fetch = async |event_id: OwnedEventId| {
-		let origin_server_ts = eventid_info
+		let origin_server_ts = pdus
 			.get(&event_id)
 			.map_or_else(|| uint!(0), |info| info.0.origin_server_ts().get());
 
@@ -199,11 +224,14 @@ where
 	);
 
 	debug_assert!(
-		sorted.len() >= eventid_info.len(),
-		"returned topologically sorted events differ from eventid_info"
+		sorted.len() >= pdus.len(),
+		"returned topologically sorted events differ from pdus"
 	);
 
-	Ok((sorted, eventid_info))
+	// at most limit + 1 events are admitted, so more means one was cut
+	let capped = amount > limit.saturating_add(1);
+
+	Ok(PrevFetch { sorted, pdus, capped })
 }
 
 #[implement(super::Service)]
@@ -245,11 +273,13 @@ where
 #[tracing::instrument(name = "missing", level = "debug", skip_all)]
 async fn prefetch_missing_events(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
-	incoming_event_id: &EventId,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
+	eval @ Eval {
+		origin,
+		room_id,
+		event_id: incoming_event_id,
+		room_version,
+		..
+	}: Eval<'_>,
 ) {
 	let boundary: EventWindow = self
 		.services
@@ -279,9 +309,9 @@ async fn prefetch_missing_events(
 		.into_iter()
 		.stream()
 		.for_each_concurrent(automatic_width(), async |pdu| {
-			self.land_missing_event(origin, room_id, &pdu, room_version, recursion_level)
-				.await
-				.ok();
+			self.land_missing_event(eval, &pdu)
+				.map(Result::ok)
+				.await;
 		})
 		.await;
 }
@@ -292,11 +322,8 @@ async fn prefetch_missing_events(
 #[tracing::instrument(name = "land", level = "trace", skip_all)]
 async fn land_missing_event(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
+	eval @ Eval { room_id, room_version, .. }: Eval<'_>,
 	pdu: &RawJsonValue,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
 ) -> Result {
 	let value: CanonicalJsonObject = serde_json::from_str(pdu.get())
 		.map_err(|e| err!(BadServerResponse("missing-events pdu is not canonical json: {e}")))?;
@@ -311,16 +338,14 @@ async fn land_missing_event(
 		})?;
 
 	let event_id = gen_event_id(&value, room_version)?;
+	let missing = Eval {
+		event_id: &event_id,
+		auth_events_known: false,
+		..eval
+	};
 
-	Box::pin(self.handle_outlier_pdu(
-		origin,
-		room_id,
-		&event_id,
-		value,
-		room_version,
-		recursion_level,
-		false,
-	))
-	.await
-	.map(|_| ())
+	// cold arm: missing events
+	Box::pin(self.handle_outlier_pdu(missing, value))
+		.await
+		.map(|_| ())
 }

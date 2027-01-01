@@ -1,4 +1,18 @@
 {
+  # Substituters offering prebuilt Tuwunel store paths. Nix only honours these
+  # for trusted users; everyone else is prompted to accept them, or can add the
+  # same values to nix.conf. See docs/deploying/nixos.md.
+  nixConfig = {
+    extra-substituters = [
+      "https://cache.tuwunel.chat"
+      "https://tuwunel.cachix.org"
+    ];
+    extra-trusted-public-keys = [
+      "cache.tuwunel.chat-1:ZafUaXiRMozDa9N2SWim6EdzH0EEjWjwfvlTxXvcjLA="
+      "tuwunel.cachix.org-1:VRecUeDcaPxtYDA6bnMF3snPM7VYX8K605z4uuG2nWc="
+    ];
+  };
+
   inputs = {
     attic.url = "github:zhaofengli/attic?ref=main";
     cachix.url = "github:cachix/cachix?ref=master";
@@ -40,13 +54,32 @@
         };
         pkgsHostStatic = pkgsHost.pkgsStatic;
 
-        # The Rust toolchain to use
-        toolchain = inputs.fenix.packages.${system}.fromToolchainFile {
-          file = ./rust-toolchain.toml;
-
-          # See also `rust-toolchain.toml`
-          sha256 = "sha256-gh/xTkxKHL4eiRXzWv8KP7vfjSk61Iq48x47BEDFgfk=";
-        };
+        # The Rust toolchain to use: the stable release at the locked fenix
+        # revision, so updating the fenix input advances it. The components
+        # and targets mirror `rust-toolchain.toml`, which pins the minimum
+        # supported version instead.
+        toolchain =
+          let
+            fenix = inputs.fenix.packages.${system};
+          in
+          fenix.combine (
+            [
+              (fenix.stable.withComponents [
+                "cargo"
+                "clippy"
+                "rust-analyzer"
+                "rust-src"
+                "rustc"
+                "rustfmt"
+              ])
+            ]
+            ++ map (target: fenix.targets.${target}.stable.rust-std) [
+              "x86_64-unknown-linux-gnu"
+              "x86_64-unknown-linux-musl"
+              "aarch64-unknown-linux-gnu"
+              "aarch64-unknown-linux-musl"
+            ]
+          );
 
         mkScope =
           pkgs:
@@ -58,15 +91,9 @@
             inherit inputs;
             main = self.callPackage ./nix/pkgs/main { };
             oci-image = self.callPackage ./nix/pkgs/oci-image { };
-            tini = pkgs.tini.overrideAttrs {
-              # newer clang/gcc is unhappy with tini-static: <https://3.dog/~strawberry/pb/c8y4>
-              patches = [
-                (pkgs.fetchpatch {
-                  url = "https://patch-diff.githubusercontent.com/raw/krallin/tini/pull/224.patch";
-                  hash = "sha256-4bTfAhRyIT71VALhHY13hUgbjLEUyvgkIJMt3w9ag3k=";
-                })
-              ];
-            };
+            # tini comes from nixpkgs unmodified: it already carries the musl
+            # basename fix this used to patch in, plus the two that raise
+            # cmake_minimum_required for cmake 4.
             liburing = pkgs.liburing.overrideAttrs {
               # Tests weren't building
               outputs = [
@@ -232,8 +259,6 @@
         packages = {
           default = scopeHost.main.override {
             disable_features = [
-              # dont include experimental features
-              "experimental"
               # jemalloc profiling/stats features are expensive and shouldn't
               # be expected on non-debug builds.
               "jemalloc_prof"
@@ -247,8 +272,6 @@
             # debug build users expect full logs
             disable_release_max_log_level = true;
             disable_features = [
-              # dont include experimental features
-              "experimental"
               # this is non-functional on nix for some reason
               "tuwunel_mods"
             ];
@@ -258,8 +281,6 @@
             profile = "test";
             disable_release_max_log_level = true;
             disable_features = [
-              # dont include experimental features
-              "experimental"
               # this is non-functional on nix for some reason
               "tuwunel_mods"
             ];
@@ -267,8 +288,6 @@
           all-features = scopeHost.main.override {
             all_features = true;
             disable_features = [
-              # dont include experimental features
-              "experimental"
               # jemalloc profiling/stats features are expensive and shouldn't
               # be expected on non-debug builds.
               "jemalloc_prof"
@@ -283,8 +302,6 @@
             # debug build users expect full logs
             disable_release_max_log_level = true;
             disable_features = [
-              # dont include experimental features
-              "experimental"
               # this is non-functional on nix for some reason
               "tuwunel_mods"
             ];
@@ -295,8 +312,6 @@
             main = scopeHost.main.override {
               all_features = true;
               disable_features = [
-                # dont include experimental features
-                "experimental"
                 # jemalloc profiling/stats features are expensive and shouldn't
                 # be expected on non-debug builds.
                 "jemalloc_prof"
@@ -313,8 +328,6 @@
               # debug build users expect full logs
               disable_release_max_log_level = true;
               disable_features = [
-                # dont include experimental features
-                "experimental"
                 # tuwunel_mods is a development-only hot reload feature
                 "tuwunel_mods"
               ];
@@ -344,17 +357,6 @@
                     value = scopeCrossStatic.main;
                   }
 
-                  # An output for a statically-linked binary with x86_64 haswell
-                  # target optimisations
-                  {
-                    name = "${binaryName}-x86_64-haswell-optimised";
-                    value = scopeCrossStatic.main.override {
-                      x86_64_haswell_target_optimised = (
-                        if (crossSystem == "x86_64-linux-gnu" || crossSystem == "x86_64-linux-musl") then true else false
-                      );
-                    };
-                  }
-
                   # An output for a statically-linked unstripped debug ("dev") binary
                   {
                     name = "${binaryName}-debug";
@@ -373,8 +375,6 @@
                       profile = "test";
                       disable_release_max_log_level = true;
                       disable_features = [
-                        # dont include experimental features
-                        "experimental"
                         # tuwunel_mods is a development-only hot reload feature
                         "tuwunel_mods"
                       ];
@@ -387,8 +387,6 @@
                     value = scopeCrossStatic.main.override {
                       all_features = true;
                       disable_features = [
-                        # dont include experimental features
-                        "experimental"
                         # jemalloc profiling/stats features are expensive and shouldn't
                         # be expected on non-debug builds.
                         "jemalloc_prof"
@@ -396,28 +394,6 @@
                         # tuwunel_mods is a development-only hot reload feature
                         "tuwunel_mods"
                       ];
-                    };
-                  }
-
-                  # An output for a statically-linked binary with `--all-features` and with x86_64 haswell
-                  # target optimisations
-                  {
-                    name = "${binaryName}-all-features-x86_64-haswell-optimised";
-                    value = scopeCrossStatic.main.override {
-                      all_features = true;
-                      disable_features = [
-                        # dont include experimental features
-                        "experimental"
-                        # jemalloc profiling/stats features are expensive and shouldn't
-                        # be expected on non-debug builds.
-                        "jemalloc_prof"
-                        "jemalloc_stats"
-                        # tuwunel_mods is a development-only hot reload feature
-                        "tuwunel_mods"
-                      ];
-                      x86_64_haswell_target_optimised = (
-                        if (crossSystem == "x86_64-linux-gnu" || crossSystem == "x86_64-linux-musl") then true else false
-                      );
                     };
                   }
 
@@ -430,8 +406,6 @@
                       # debug build users expect full logs
                       disable_release_max_log_level = true;
                       disable_features = [
-                        # dont include experimental features
-                        "experimental"
                         # tuwunel_mods is a development-only hot reload feature
                         "tuwunel_mods"
                       ];
@@ -442,19 +416,6 @@
                   {
                     name = "oci-image-${crossSystem}";
                     value = scopeCrossStatic.oci-image;
-                  }
-
-                  # An output for an OCI image based on that binary with x86_64 haswell
-                  # target optimisations
-                  {
-                    name = "oci-image-${crossSystem}-x86_64-haswell-optimised";
-                    value = scopeCrossStatic.oci-image.override {
-                      main = scopeCrossStatic.main.override {
-                        x86_64_haswell_target_optimised = (
-                          if (crossSystem == "x86_64-linux-gnu" || crossSystem == "x86_64-linux-musl") then true else false
-                        );
-                      };
-                    };
                   }
 
                   # An output for an OCI image based on that unstripped debug ("dev") binary
@@ -476,8 +437,6 @@
                       main = scopeCrossStatic.main.override {
                         all_features = true;
                         disable_features = [
-                          # dont include experimental features
-                          "experimental"
                           # jemalloc profiling/stats features are expensive and shouldn't
                           # be expected on non-debug builds.
                           "jemalloc_prof"
@@ -485,30 +444,6 @@
                           # tuwunel_mods is a development-only hot reload feature
                           "tuwunel_mods"
                         ];
-                      };
-                    };
-                  }
-
-                  # An output for an OCI image based on that binary with `--all-features` and with x86_64 haswell
-                  # target optimisations
-                  {
-                    name = "oci-image-${crossSystem}-all-features-x86_64-haswell-optimised";
-                    value = scopeCrossStatic.oci-image.override {
-                      main = scopeCrossStatic.main.override {
-                        all_features = true;
-                        disable_features = [
-                          # dont include experimental features
-                          "experimental"
-                          # jemalloc profiling/stats features are expensive and shouldn't
-                          # be expected on non-debug builds.
-                          "jemalloc_prof"
-                          "jemalloc_stats"
-                          # tuwunel_mods is a development-only hot reload feature
-                          "tuwunel_mods"
-                        ];
-                        x86_64_haswell_target_optimised = (
-                          if (crossSystem == "x86_64-linux-gnu" || crossSystem == "x86_64-linux-musl") then true else false
-                        );
                       };
                     };
                   }
@@ -523,8 +458,6 @@
                         # debug build users expect full logs
                         disable_release_max_log_level = true;
                         disable_features = [
-                          # dont include experimental features
-                          "experimental"
                           # tuwunel_mods is a development-only hot reload feature
                           "tuwunel_mods"
                         ];
@@ -542,7 +475,6 @@
               [
                 #"x86_64-apple-darwin"
                 #"aarch64-apple-darwin"
-                "x86_64-linux-gnu"
                 "x86_64-linux-musl"
                 "aarch64-linux-musl"
               ]
@@ -556,8 +488,6 @@
               main = prev.main.override {
                 all_features = true;
                 disable_features = [
-                  # dont include experimental features
-                  "experimental"
                   # jemalloc profiling/stats features are expensive and shouldn't
                   # be expected on non-debug builds.
                   "jemalloc_prof"

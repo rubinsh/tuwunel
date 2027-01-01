@@ -55,31 +55,55 @@ by the checks further down this page.
 
 The default feature set includes `io_uring` and `systemd`, both of which are
 Linux only. Every NetBSD build therefore has to opt out of the defaults and name
-its features explicitly:
+its features explicitly.
+
+The list below is the default set with `io_uring` and `systemd` removed.
+
+> [!NOTE]
+> The features added to the default set in 2.0 have not yet been tested on
+> NetBSD.
 
 ```
 brotli_compression
+bzip2_compression
+console
+cpu_affinity
+direct_tls
 element_hacks
+email
+gcs_storage
 gzip_compression
 jemalloc
 jemalloc_conf
+jwt_login
+ldap
+livekit
+lz4_compression
+markdown
+mas
 media_thumbnail
+oidc
 release_max_log_level
+s3_storage
+sentry_telemetry
+synapse_admin
 url_preview
 zstd_compression
 ```
 
-That is the default set with `io_uring` and `systemd` removed.
-
 
 ## Building
+
+Run the build from the root of the Tuwunel source tree. The command below
+uses the current tree's features. For `1.8.3`, use the `default` list in that
+release's `src/main/Cargo.toml` and omit `io_uring` and `systemd`.
 
 ```sh
 export PATH=/usr/pkg/bin:/usr/pkg/sbin:$PATH
 export LIBCLANG_PATH=/usr/pkg/lib
 
 cargo build --release -p tuwunel --no-default-features \
-    --features brotli_compression,element_hacks,gzip_compression,jemalloc,jemalloc_conf,media_thumbnail,release_max_log_level,url_preview,zstd_compression
+    --features brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,url_preview,zstd_compression
 ```
 
 No source changes or compiler flag workarounds are needed. The pinned RocksDB
@@ -170,24 +194,6 @@ database_path = "/var/db/tuwunel"
 ```sh
 tuwunel -c /usr/pkg/etc/tuwunel/tuwunel.toml
 ```
-
-### The jemalloc notice
-
-Every invocation, `--version` included, writes to standard error:
-
-```
-<jemalloc>: No getcpu support: percpu_arena:percpu
-<jemalloc>: perCPU arena getcpu() not available. Setting narenas to 24.
-```
-
-The second line was seen on `amd64`; the arena count in it follows the CPU count.
-
-Tuwunel compiles a `malloc_conf` string into the binary that asks for
-`percpu_arena:percpu`, which needs a way to ask which CPU the calling thread is
-running on. NetBSD does not offer one, so jemalloc falls back to its normal
-arena assignment and says so. Nothing else changes, and the notice is cosmetic.
-Building without the `jemalloc_conf` feature silences it, at the cost of the
-rest of the tuned allocator configuration.
 
 
 ## Running under rc.d

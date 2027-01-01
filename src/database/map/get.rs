@@ -1,17 +1,20 @@
 use std::{fmt::Debug, sync::Arc};
 
-use futures::{
-	FutureExt, TryFutureExt,
-	future::{Either, ready},
-};
-use rocksdb::{DBPinnableSlice, ReadOptions};
-use tokio::task;
+use futures::{FutureExt, TryFutureExt, future::ready};
+use rocksdb::{DBPinnableSlice, ReadOptions, WriteBatchWithIndex};
+use tokio::task::consume_budget;
 use tuwunel_core::{Err, Result, err, implement, utils::result::MapExpect};
 
 use crate::{
 	Handle,
 	util::{is_incomplete, map_err, or_else},
 };
+
+/// The outcome of a point read at the block-cache tier.
+///
+/// A value answers the read, and an error is a confirmed absence or a failure;
+/// `Ok(None)` is a miss, which still needs a read from storage.
+pub(crate) type CachedRead<'a> = Result<Option<Handle<'a>>>;
 
 /// Fetches a raw key asynchronously and returns a pinned value handle.
 ///
@@ -27,13 +30,32 @@ pub fn get<K>(
 where
 	K: AsRef<[u8]> + Debug + ?Sized,
 {
+	let cached = self.get_cached(key);
+
+	self.complete_get(cached, key)
+}
+
+/// Completes a point read from the result of its cache-tier attempt.
+///
+/// A found value, an absence or a failure answers after consuming cooperative
+/// scheduler budget, while a miss (`Ok(None)`) reads the key on the engine's
+/// blocking pool.
+#[implement(super::Map)]
+#[inline]
+pub(crate) fn complete_get<'a, K>(
+	self: &'a Arc<Self>,
+	cached: CachedRead<'a>,
+	key: &K,
+) -> impl Future<Output = Result<Handle<'a>>> + Send + use<'a, K>
+where
+	K: AsRef<[u8]> + ?Sized,
+{
 	use crate::pool::Get;
 
-	let cached = self.get_cached(key);
 	if matches!(cached, Err(_) | Ok(Some(_))) {
-		return Either::Left(
-			task::consume_budget().map(move |()| cached.map_expect("data found in cache")),
-		);
+		return consume_budget()
+			.map(move |()| cached.map_expect("data found in cache"))
+			.left_future();
 	}
 
 	debug_assert!(matches!(cached, Ok(None)), "expected status Incomplete");
@@ -43,12 +65,11 @@ where
 		res: None,
 	};
 
-	Either::Right(
-		self.engine
-			.pool
-			.execute_get(cmd)
-			.and_then(|mut res| ready(res.remove(0))),
-	)
+	self.engine
+		.pool
+		.execute_get(cmd)
+		.and_then(|mut res| ready(res.remove(0)))
+		.right_future()
 }
 
 /// Fetches a raw key from block cache without storage I/O.
@@ -57,11 +78,32 @@ where
 /// remains an error.
 #[implement(super::Map)]
 #[tracing::instrument(skip(self, key), name = "cache", level = "trace")]
-pub(crate) fn get_cached<K>(&self, key: &K) -> Result<Option<Handle<'_>>>
+pub(crate) fn get_cached<K>(&self, key: &K) -> CachedRead<'_>
 where
 	K: AsRef<[u8]> + Debug + ?Sized,
 {
 	let res = self.get_blocking_opts(key, &self.cache_read_options);
+	cached_handle_from(res)
+}
+
+/// Fetches a raw key from an indexed write batch, else from block cache.
+///
+/// The batch's last operation on the key answers without reading the database:
+/// a put with a copy of its value, a delete as not found. A key the batch lacks
+/// is read from block cache as `get_cached` reads it, a miss being `Ok(None)`.
+#[implement(super::Map)]
+#[tracing::instrument(skip(self, batch, key), name = "indexed", level = "trace")]
+pub(crate) fn get_cached_indexed<K>(&self, batch: &WriteBatchWithIndex, key: &K) -> CachedRead<'_>
+where
+	K: AsRef<[u8]> + ?Sized,
+{
+	let res = batch.get_pinned_from_batch_and_db_cf(
+		&self.engine.db,
+		&self.cf(),
+		key,
+		&self.cache_read_options,
+	);
+
 	cached_handle_from(res)
 }
 
@@ -118,7 +160,7 @@ pub(super) fn handle_from(
 #[inline]
 pub(super) fn cached_handle_from(
 	result: Result<Option<DBPinnableSlice<'_>>, rocksdb::Error>,
-) -> Result<Option<Handle<'_>>> {
+) -> CachedRead<'_> {
 	match result {
 		// cache hit; not found
 		| Ok(None) => Err!(Request(NotFound("Not found in database"))),

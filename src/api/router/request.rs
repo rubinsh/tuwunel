@@ -1,17 +1,19 @@
 use std::str;
 
-use axum::{RequestExt, RequestPartsExt, extract::Path};
+use axum::{
+	RequestExt, RequestPartsExt,
+	body::{Body, to_bytes},
+	extract::Path,
+};
 use axum_extra::extract::cookie::CookieJar;
 use bytes::Bytes;
 use http::request::Parts;
 use serde::Deserialize;
-use tuwunel_core::{Result, err, smallstr::SmallString, smallvec::SmallVec, trace};
+use tuwunel_core::{Result, err, smallstr::SmallString, smallvec::SmallVec};
 use tuwunel_service::Services;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct QueryParams {
-	pub(super) access_token: Option<String>,
-
 	pub(super) user_id: Option<UserId>,
 
 	pub(super) device_id: Option<DeviceId>,
@@ -49,32 +51,43 @@ pub(super) type PathParam = SmallString<[u8; 32]>;
 #[tracing::instrument(
 	name = "parse",
 	level = "trace",
-	skip(services),
+	skip_all,
 	err(level = "debug")
-	ret(level = "trace"),
 )]
-pub(super) async fn from(
-	services: &Services,
-	request: http::Request<axum::body::Body>,
-) -> Result<Request> {
+pub(super) async fn from(services: &Services, request: http::Request<Body>) -> Result<Request> {
 	let limited = request.with_limited_body();
 	let (mut parts, body) = limited.into_parts();
-	trace!(?parts, ?body);
-
-	let cookie: CookieJar = parts.extract().await?;
-	trace!(?cookie);
-
 	let path: Path<PathParams> = parts.extract().await?;
-	trace!(?path);
+
+	from_parts(services, parts, body, path).await
+}
+
+/// Builds a request from its parts and the path parameters its route matched.
+///
+/// A request no route matched passes no parameters.
+pub(super) async fn from_parts(
+	services: &Services,
+	parts: Parts,
+	body: Body,
+	path: Path<PathParams>,
+) -> Result<Request> {
+	let cookie = CookieJar::from_headers(&parts.headers);
 
 	let query = parts.uri.query().unwrap_or_default();
 	let query = serde_html_form::from_str(query)
 		.map_err(|e| err!(Request(Unknown("Failed to read query parameters: {e}"))))?;
 
-	let max_body_size = services.server.config.max_request_size;
-	let body = axum::body::to_bytes(body, max_body_size)
-		.await
-		.map_err(|e| err!(Request(TooLarge("Request body too large: {e}"))))?;
+	let body = read_body(services, body).await?;
 
 	Ok(Request { cookie, path, query, body, parts })
+}
+
+/// Reads a request body up to the configured request size.
+///
+/// A longer body is refused as too large.
+#[tracing::instrument(level = "trace", skip_all, err(level = "debug"))]
+pub async fn read_body(services: &Services, body: Body) -> Result<Bytes> {
+	to_bytes(body, services.server.config.http.max_request_size)
+		.await
+		.map_err(|e| err!(Request(TooLarge("Request body too large: {e}"))))
 }

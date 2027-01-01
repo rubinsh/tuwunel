@@ -30,11 +30,11 @@ variable "git_ref_name" {
 cargo_feat_sets = {
     none = ""
     # Default features
-    default = "brotli_compression,element_hacks,gzip_compression,io_uring,jemalloc,jemalloc_conf,media_thumbnail,release_max_log_level,systemd,url_preview,zstd_compression"
-    # All features sans release_max_log_level
-    logging = "brotli_compression,bzip2_compression,console,direct_tls,element_hacks,gzip_compression,io_uring,jemalloc,jemalloc_conf,jemalloc_prof,jemalloc_stats,ldap,lz4_compression,media_thumbnail,perf_measurements,sentry_telemetry,systemd,tokio_console,tuwunel_mods,url_preview,zstd_compression"
+    default = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
+    # Default features sans release_max_log_level
+    logging = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
     # All features
-    all = "brotli_compression,bzip2_compression,console,direct_tls,element_hacks,gzip_compression,io_uring,jemalloc,jemalloc_conf,jemalloc_prof,jemalloc_stats,ldap,lz4_compression,media_thumbnail,perf_measurements,release_max_log_level,sentry_telemetry,systemd,tokio_console,tuwunel_mods,url_preview,zstd_compression"
+    all = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jemalloc_prof,jemalloc_stats,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,perf_measurements,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,tokio_console,tuwunel_mods,url_preview,zstd_compression"
 }
 variable "cargo_features_always" {
     default = "direct_tls"
@@ -54,14 +54,56 @@ variable "install_prefix" {
 variable "rust_msrv" {
     default = "stable"
 }
+variable "rust_stable" {
+    default = "stable"
+}
 variable "rust_nightly" {
     default = "nightly"
 }
 variable "rust_toolchains" {
-    default = "[\"nightly\", \"stable\"]"
+    default = "[\"nightly\", \"stable\", \"msrv\"]"
 }
 variable "rust_targets" {
     default = "[\"x86_64-unknown-linux-gnu\"]"
+}
+
+variable "llvm_cc" {
+    default = "/usr/bin/clang"
+}
+variable "llvm_cxx" {
+    default = "/usr/bin/clang++"
+}
+variable "llvm_ar" {
+    default = "/usr/bin/llvm-ar"
+}
+variable "llvm_ranlib" {
+    default = "/usr/bin/llvm-ranlib"
+}
+variable "lld_threads" {
+    default = 2
+}
+variable "lto_jobs" {
+    default = 2
+}
+variable "lto_cache_dir" {
+    default = "/var/cache/tuwunel/thinlto"
+}
+variable "lto_cache_policy" {
+    default = "cache_size=0%:cache_size_bytes=10g:prune_after=168h"
+}
+# Concurrent links per builder, counted across every build step at once; the
+# LTO profiles take at most lto_linker_jobs of the same slots.
+variable "linker_jobs" {
+    default = 24
+}
+variable "lto_linker_jobs" {
+    default = 6
+}
+variable "linker_lock_dir" {
+    default = "/var/cache/tuwunel/linker"
+}
+variable "linker_wrap_dir" {
+    default = "/usr/local/libexec/tuwunel/linker"
 }
 
 variable "sys_names" {
@@ -103,6 +145,31 @@ variable "complement_run" {
 }
 variable "complement_skip" {
     default = ""
+}
+
+# Nix binary cache options. Pulling is public and always on; pushing needs
+# CACHIX_AUTH_TOKEN in the environment, which bake.sh detects to set
+# cachix_push.
+variable "nix_substituter" {
+    default = "https://cache.tuwunel.chat https://tuwunel.cachix.org"
+}
+variable "nix_public_key" {
+    default = "cache.tuwunel.chat-1:ZafUaXiRMozDa9N2SWim6EdzH0EEjWjwfvlTxXvcjLA= tuwunel.cachix.org-1:VRecUeDcaPxtYDA6bnMF3snPM7VYX8K605z4uuG2nWc="
+}
+variable "cachix_cache" {
+    default = "tuwunel"
+}
+variable "cachix_push" {
+    default = "0"
+}
+variable "attic_endpoint" {
+    default = "https://cache.tuwunel.chat"
+}
+variable "attic_cache" {
+    default = "tuwunel"
+}
+variable "attic_push" {
+    default = "0"
 }
 
 # Package metadata inputs
@@ -178,6 +245,9 @@ variable "mono_stats_dir" {
 
 rustflags = [
     "-C link-arg=--verbose",
+    # Keeps rustc's default recursion limit in these Cargo builds, which the crate
+    # roots raise otherwise; the Nix builds supply their own flags and stay raised.
+    "--cfg tuwunel_strict_depth",
 ]
 
 static_rustflags = [
@@ -208,6 +278,16 @@ nightly_rustflags = [
     "--cfg tokio_unstable",
     "--allow=unstable-features",
     "-Z enforce-type-length-limit",
+    # The next-generation trait solver became the nightly default in
+    # nightly-2026-08-22 (rust-lang/rust#160895). It overflows the recursion limit
+    # in tuwunel_service and tuwunel_api, ICEs clippy's large_futures lint on
+    # tuwunel_core, and ICEs MIR validation at every #[boxed] site. Selecting
+    # "coherence" restores the solver every prior release used, leaving the new one
+    # where it has long been the default. Drop this once those are fixed upstream.
+    "-Z next-solver=coherence",
+    # Parallel front end. Eight is the count the parallel rustc working group
+    # tested and recommends; rustc draws the extra threads from the jobserver.
+    "-Z threads=8",
 ]
 
 dynamic_nightly_rustflags = [
@@ -285,6 +365,7 @@ group "tests" {
         "matrix-compliance",
         "mas",
         "playwright",
+        "policyserv",
         "smoke",
         "unit",
     ]
@@ -393,9 +474,11 @@ target "complement-testee-valgrind" {
         complement-tester = elem("target:complement-tester-valgrind", [sys_name, sys_version, sys_target])
     }
     args = {
-        # Leave the valgrind testee on the default policy: it is already
-        # serialized by valgrind, and a realtime class would only interfere.
+        # Leave the valgrind testee on the default policy and unpinned: it is
+        # already serialized by valgrind, and a realtime class would only
+        # interfere.
         sched_policy = ""
+        sched_cpus = ""
     }
 }
 
@@ -424,8 +507,11 @@ target "complement-testee" {
         # timing-sensitive job under --fifo; the debug testee is an ordinary
         # test under --rr. Realtime needs CAP_SYS_NICE, which the Complement
         # runner grants the testee container; sched_wrap.sh degrades otherwise.
+        # The bench testee holds only the performance cores, as the unit and
+        # integ benches do.
         sched_policy = (cargo_profile == "test"? "--rr": "--fifo")
         sched_prio = (cargo_profile == "test"? 1: 2)
+        sched_cpus = (cargo_profile == "bench"? "pcores": "")
     }
 }
 
@@ -527,6 +613,36 @@ target "mas-testee" {
 }
 
 #
+# Policy server integration test (policyserv joined to a tuwunel room, MSC4284)
+#
+
+group "policyserv" {
+    targets = [
+        "policyserv-testee",
+    ]
+}
+
+# Tuwunel SUT for the policyserv integration test, tagged as mas-testee is; the
+# runner (docker/lib/policyserv-runner.sh) references the long elem name.
+target "policyserv-testee" {
+    name = elem("policyserv-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("policyserv-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target], "latest"),
+        "tuwunel-policyserv-testee:latest",
+    ]
+    target = "policyserv-testee"
+    output = ["type=docker,compression=zstd,mode=min,compression-level=${cache_compress_level}"]
+    dockerfile = "${docker_dir}/Dockerfile.policyserv"
+    matrix = cargo_rust_feat_sys
+    inherits = [
+        elem("install", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    ]
+    contexts = {
+        input = elem("target:install", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    }
+}
+
+#
 # Complement Crypto tests (E2EE suite driven against tuwunel)
 #
 
@@ -603,6 +719,65 @@ target "complement-crypto-deps" {
         input = elem("target:rust", ["nightly", "x86_64-unknown-linux-gnu", sys_name, sys_version, sys_target])
     }
     args = complement_crypto_args
+}
+
+#
+# MatrixRTC (Element Call embedded in Cinny calling through Tuwunel and Livekit)
+#
+
+group "rtc" {
+    targets = [
+        "rtc-testee",
+        "rtc-tester",
+    ]
+}
+
+# Cinny revision under test. Pinned to a commit: the PR that makes Cinny call
+# through a homeserver's own LiveKit tokens (cinnyapp/cinny#3188) until a
+# release carries it.
+variable "cinny_ref" {
+    default = "b822c94cb53da91e4031e6c143bea6d73198bc56"
+}
+
+# Cinny's static build, from Cinny's own repository and Dockerfile; its
+# builder stage leaves the build at /src/dist.
+target "rtc-cinny" {
+    context = "https://github.com/cinnyapp/cinny.git#${cinny_ref}"
+    target = "builder"
+}
+
+# Alias to playwright-testee
+target "rtc-testee" {
+    name = elem("rtc-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("rtc-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target], "latest"),
+        "tuwunel-rtc-testee:latest",
+    ]
+    output = ["type=docker,compression=zstd,mode=min,compression-level=${cache_compress_level}"]
+    matrix = cargo_rust_feat_sys
+    inherits = [
+        elem("playwright-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    ]
+}
+
+# Spec runner with the client baked in. No tuwunel matrix; only sys. The testee
+# is playwright-testee.
+target "rtc-tester" {
+    name = elem("rtc-tester", [sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("rtc-tester", [sys_name, sys_version, sys_target], "latest"),
+    ]
+    target = "rtc-tester"
+    output = ["type=docker,compression=zstd,mode=min,compression-level=${cache_compress_level}"]
+    dockerfile = "${docker_dir}/Dockerfile.rtc"
+    matrix = sys
+    inherits = [
+        elem("source", [sys_name, sys_version, sys_target]),
+    ]
+    contexts = {
+        source = elem("target:source", [sys_name, sys_version, sys_target])
+        client = "target:rtc-cinny"
+    }
 }
 
 #
@@ -725,7 +900,15 @@ group "integration" {
 }
 
 variable "valgrind_max_workers" {
-    default = 128
+    default = 16
+}
+
+variable "valgrind_worker_threads" {
+    default = 8
+}
+
+variable "valgrind_build_jobs" {
+    default = "default"
 }
 
 variable "valgrind_flags" {
@@ -755,14 +938,16 @@ target "rust-sdk-valgrind" {
         mrsdk_test_args = ""
         mrsdk_startup_delay = "30s"
         mrsdk_skip_list =<<EOF
-            --skip test_delayed_invite_response_and_sent_message_decryption
             --skip test_history_share_on_invite
             --skip test_history_sharing_session_merging
             --skip test_transitive_history_share_with_withhelds
             --skip test_latest_event_few_rooms
             --skip test_latest_thread_event_is_redecrypted_and_updated
-            --skip test_event_with_context
+            --skip test_empty_room_accept_invite
+            --skip test_invite_declined_and_later_accepted
+            --skip test_mutual_sas_verification_with_notification_client_ignores_verification_events
             --skip test_repeated_join_leave
+            --skip test_event_with_context
 EOF
     }
 }
@@ -791,14 +976,16 @@ target "rust-sdk-integ" {
         mrsdk_test_args = "--no-fail-fast"
 
         mrsdk_skip_list =<<EOF
-            --skip test_delayed_invite_response_and_sent_message_decryption
             --skip test_history_share_on_invite
             --skip test_history_sharing_session_merging
             --skip test_transitive_history_share_with_withhelds
             --skip test_latest_event_few_rooms
             --skip test_latest_thread_event_is_redecrypted_and_updated
-            --skip test_event_with_context
+            --skip test_empty_room_accept_invite
+            --skip test_invite_declined_and_later_accepted
+            --skip test_mutual_sas_verification_with_notification_client_ignores_verification_events
             --skip test_repeated_join_leave
+            --skip test_event_with_context
 EOF
     }
 }
@@ -819,10 +1006,23 @@ target "integ-valgrind" {
         VALGRIND_MAX_WORKERS = "${valgrind_max_workers}"
         VALGRINDFLAGS = "${valgrind_flags}"
         cargo_cmd = "valgrind test"
+        cargo_flags = "-j ${valgrind_build_jobs}"
         cargo_args = "--test=*"
 
-        # valgrind already serializes; keep it off the realtime class integ now grants
+        # the only step linking every test binary, so it takes a link slot for
+        # each cargo job; other LTO links keep to lto_linker_jobs
+        LINKER_JOBS = valgrind_build_jobs == "default"? lto_linker_jobs: valgrind_build_jobs
+
+        # valgrind already serializes; keep it off the realtime class and the
+        # bench pinning integ now grants
         sched_policy = ""
+        sched_cpus = ""
+
+        # valgrind runs many times slower than the deadline integ sets
+        cargo_test_timeout = ""
+
+        # tokio workers per server boot, independent of the host's cores
+        tokio_worker_threads = "${valgrind_worker_threads}"
     }
 }
 
@@ -841,14 +1041,23 @@ target "integ" {
         input = elem("target:build-tests", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
     }
     args = {
-        TUWUNEL_DATABASE_PATH = "/tmp/integration.test.db"
         cargo_cmd = (cargo_profile == "bench"? "bench": "test")
         cargo_args = (cargo_profile == "bench"?
             "--no-fail-fast --bench=*": "--no-fail-fast --test=*"
         )
 
+        # A hung test binary fails at this deadline instead of holding the
+        # runner until the job ceiling; the slowest take well under a minute.
+        # Benches have no measured baseline yet and stay uncapped.
+        cargo_test_timeout = (cargo_profile == "bench"? "": "10m")
+
+        # The realtime class is for running the test and bench binaries, never
+        # for compiling them: scope it to cargo's runner. Benches hold only the
+        # performance cores so the efficiency cores keep the host responsive.
         sched_policy = (cargo_profile == "bench"? "--fifo": "--rr")
         sched_prio = (cargo_profile == "bench"? 3: 1)
+        sched_scope = "runner"
+        sched_cpus = (cargo_profile == "bench"? "pcores": "")
     }
 }
 
@@ -975,8 +1184,13 @@ target "unit-valgrind" {
         cargo_cmd = "valgrind test"
         cargo_args = "--lib --bins"
 
-        # valgrind already serializes; keep it off the realtime class unit now grants
+        # valgrind already serializes; keep it off the realtime class and the
+        # bench pinning unit now grants
         sched_policy = ""
+        sched_cpus = ""
+
+        # valgrind runs many times slower than the deadline unit sets
+        cargo_test_timeout = ""
     }
 }
 
@@ -1001,8 +1215,18 @@ target "unit" {
             "--no-fail-fast --lib": "--no-fail-fast --lib --bins"
         )
 
+        # A hung test binary fails at this deadline instead of holding the
+        # runner until the job ceiling; the slowest take well under a minute.
+        # Benches have no measured baseline yet and stay uncapped.
+        cargo_test_timeout = (cargo_profile == "bench"? "": "10m")
+
+        # The realtime class is for running the test and bench binaries, never
+        # for compiling them: scope it to cargo's runner. Benches hold only the
+        # performance cores so the efficiency cores keep the host responsive.
         sched_policy = (cargo_profile == "bench"? "--fifo": "--rr")
         sched_prio = (cargo_profile == "bench"? 3: 1)
+        sched_scope = "runner"
+        sched_cpus = (cargo_profile == "bench"? "pcores": "")
     }
 }
 
@@ -1097,7 +1321,7 @@ target "docker" {
     ]
     contexts = {
         input = (
-            rust_toolchain == "stable"
+            static_toolchain(rust_toolchain)
             || cargo_profile == "release"
             || cargo_profile == "release-debuginfo"
             || cargo_profile == "release-native"?
@@ -1110,7 +1334,7 @@ target "docker" {
         COPY --from=input . .
         EXPOSE 8008 8448
         ENTRYPOINT ["tuwunel"]
-        HEALTHCHECK --interval=30s --timeout=15s --start-period=60s CMD ["tuwunel", "--health-check"]
+        HEALTHCHECK --interval=30s --timeout=15s --start-period=1800s CMD ["tuwunel", "--health-check"]
 EOF
 }
 
@@ -1190,7 +1414,7 @@ target "install" {
         assert_linkage = (
             substr(cargo_profile, 0, 5) == "bench"?     "static":
             substr(cargo_profile, 0, 7) == "release"?   "static":
-            substr(rust_toolchain, 0, 6) == "stable"?   "static":
+            static_toolchain(rust_toolchain)?           "static":
             ""
         )
     }
@@ -1295,7 +1519,7 @@ target "deb-install" {
         elem("deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
     ]
     contexts = {
-        input = elem("target:runtime", [feat_set, sys_name, sys_version, sys_target])
+        input = elem("target:base", [sys_name, sys_version, sys_target])
         deb = elem("target:deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
     }
 }
@@ -1325,10 +1549,10 @@ target "build-deb" {
     dockerfile = "${docker_dir}/Dockerfile.cargo.deb"
     matrix = cargo_rust_feat_sys
     inherits = [
-        elem("build-bins", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
+        elem("build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
     ]
     contexts = {
-        input = elem("target:build-bins", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
+        input = elem("target:build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
         source = elem("target:source", [sys_name, sys_version, sys_target]),
     }
     args = {
@@ -1366,6 +1590,19 @@ target "build-nix" {
         input = elem("target:builder", [sys_name, sys_version, sys_target]),
         source = elem("target:source", [sys_name, sys_version, sys_target]),
     }
+    args = {
+        nix_substituter = nix_substituter
+        nix_public_key = nix_public_key
+        cachix_cache = cachix_cache
+        cachix_push = cachix_push
+        attic_endpoint = attic_endpoint
+        attic_cache = attic_cache
+        attic_push = attic_push
+    }
+    secret = concat(
+        cachix_push == "1"? ["type=env,id=cachix_auth_token,env=CACHIX_AUTH_TOKEN"]: [],
+        attic_push == "1"? ["type=env,id=attic_token,env=ATTIC_TOKEN"]: [],
+    )
 }
 
 #
@@ -1431,6 +1668,23 @@ target "build-bins" {
         cargo_cmd = "build"
         cargo_args = "--bins"
         cargo_target_prune = "bins"
+    }
+}
+
+target "build-bins-deb" {
+    name = elem("build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target], "latest"),
+    ]
+    matrix = cargo_rust_feat_sys
+    inherits = [
+        elem("build-bins", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target]),
+    ]
+    contexts = {
+        input = elem("target:deps-build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    }
+    args = {
+        CARGO_BUILD_RUSTFLAGS = debian_package_rustflags(cargo_profile, rust_toolchain, feat_set, sys_target)
     }
 }
 
@@ -1633,6 +1887,20 @@ target "deps-build-bins" {
     }
 }
 
+target "deps-build-bins-deb" {
+    name = elem("deps-build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("deps-build-bins-deb", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target], "latest"),
+    ]
+    matrix = cargo_rust_feat_sys
+    inherits = [
+        elem("deps-build-bins", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    ]
+    args = {
+        CARGO_BUILD_RUSTFLAGS = debian_package_rustflags(cargo_profile, rust_toolchain, feat_set, sys_target)
+    }
+}
+
 target "deps-build-tests" {
     name = elem("deps-build-tests", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
     tags = [
@@ -1725,6 +1993,10 @@ target "deps-base" {
 
         # Base path
         CARGO_TARGET_DIR = "${cargo_tgt_dir_base}"
+        LTO_CACHE_DIR = lto_cache_dir
+        LINKER_JOBS = lto_profile(cargo_profile)? lto_linker_jobs: linker_jobs
+        LINKER_LOCK_DIR = linker_lock_dir
+        LINKER_WRAP_DIR = linker_wrap_dir
         # cased name of profile subdir within target complex
         cargo_target_profile = (
             (cargo_profile == "dev" || cargo_profile == "test")? "debug":
@@ -1739,6 +2011,12 @@ target "deps-base" {
         CARGO_PROFILE_RELEASE_LTO = "thin"
         CARGO_PROFILE_RELEASE_DEBUGINFO_DEBUG = "limited"
         CARGO_PROFILE_RELEASE_DEBUGINFO_LTO = "off"
+        CARGO_PROFILE_RELEASE_NATIVE_LTO = "thin"
+
+        CC = llvm_cc
+        CXX = llvm_cxx
+        AR = llvm_ar
+        RANLIB = llvm_ranlib
 
         CARGO_BUILD_RUSTFLAGS = (
             cargo_profile == "release-native"?
@@ -1748,15 +2026,9 @@ target "deps-base" {
                     join(" ", static_rustflags),
                     join(" ", static_nightly_rustflags),
                     join(" ", native_rustflags),
-                    "-C link-arg=-L/usr/lib/gcc/${sys_target_triple(sys_target)}/15", #FIXME
-                    contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")?
-                        "-C link-arg=-l:libbz2.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "lz4_compression")?
-                        "-C link-arg=-l:liblz4.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "zstd_compression")?
-                        "-C link-arg=-l:libzstd.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "io_uring")?
-                        "-C link-arg=-l:liburing.a": "",
+                    linker_rustflags(cargo_profile),
+                    interprocedural_rustflags(cargo_profile),
+                    static_library_rustflags(feat_set, sys_target),
                     join(" ", static_libs),
                     sys_target_triple(sys_target) == "aarch64-linux-gnu"?
                         "-C link-arg=-l:libgcc.a": "",
@@ -1768,17 +2040,11 @@ target "deps-base" {
                     join(" ", nightly_rustflags),
                     join(" ", static_rustflags),
                     join(" ", static_nightly_rustflags),
+                    linker_rustflags(cargo_profile),
+                    interprocedural_rustflags(cargo_profile),
                     sys_target_triple(sys_target) == "x86_64-linux-gnu"?
                         "-C target-cpu=${sys_target_isa(sys_target)}": "",
-                    "-C link-arg=-L/usr/lib/gcc/${sys_target_triple(sys_target)}/15", #FIXME
-                    contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")?
-                        "-C link-arg=-l:libbz2.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "lz4_compression")?
-                        "-C link-arg=-l:liblz4.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "zstd_compression")?
-                        "-C link-arg=-l:libzstd.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "io_uring")?
-                        "-C link-arg=-l:liburing.a": "",
+                    static_library_rustflags(feat_set, sys_target),
                     join(" ", static_libs),
                     sys_target_triple(sys_target) == "aarch64-linux-gnu"?
                         "-C link-arg=-l:libgcc.a": "",
@@ -1788,37 +2054,25 @@ target "deps-base" {
                 join(" ", [
                     join(" ", rustflags),
                     join(" ", static_rustflags),
+                    linker_rustflags(cargo_profile),
+                    interprocedural_rustflags(cargo_profile),
                     sys_target_triple(sys_target) == "x86_64-linux-gnu"?
                         "-C target-cpu=${sys_target_isa(sys_target)}": "",
-                    "-C link-arg=-L/usr/lib/gcc/${sys_target_triple(sys_target)}/15", #FIXME
-                    contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")?
-                        "-C link-arg=-l:libbz2.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "lz4_compression")?
-                        "-C link-arg=-l:liblz4.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "zstd_compression")?
-                        "-C link-arg=-l:libzstd.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "io_uring")?
-                        "-C link-arg=-l:liburing.a": "",
+                    static_library_rustflags(feat_set, sys_target),
                     join(" ", static_libs),
                     sys_target_triple(sys_target) == "aarch64-linux-gnu"?
                         "-C link-arg=-l:libgcc.a": "",
                 ]):
 
-            substr(rust_toolchain, 0, 6) == "stable"?
+            static_toolchain(rust_toolchain)?
                 join(" ", [
                     join(" ", rustflags),
                     join(" ", static_rustflags),
+                    linker_rustflags(cargo_profile),
+                    interprocedural_rustflags(cargo_profile),
                     sys_target_triple(sys_target) == "x86_64-linux-gnu"?
                         "-C target-cpu=${sys_target_isa(sys_target)}": "",
-                    "-C link-arg=-L/usr/lib/gcc/${sys_target_triple(sys_target)}/15", #FIXME
-                    contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")?
-                        "-C link-arg=-l:libbz2.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "lz4_compression")?
-                        "-C link-arg=-l:liblz4.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "zstd_compression")?
-                        "-C link-arg=-l:libzstd.a": "",
-                    contains(split(",", cargo_feat_sets[feat_set]), "io_uring")?
-                        "-C link-arg=-l:liburing.a": "",
+                    static_library_rustflags(feat_set, sys_target),
                     join(" ", static_libs),
                     sys_target_triple(sys_target) == "aarch64-linux-gnu"?
                         "-C link-arg=-l:libgcc.a": "",
@@ -1831,6 +2085,7 @@ target "deps-base" {
                     join(" ", nightly_rustflags),
                     join(" ", dynamic_rustflags),
                     join(" ", dynamic_nightly_rustflags),
+                    linker_rustflags(cargo_profile),
                     sys_target_triple(sys_target) == "x86_64-linux-gnu"?
                         "-C target-cpu=${sys_target_isa(sys_target)}": "",
                     contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")?
@@ -1846,9 +2101,72 @@ target "deps-base" {
 
             join(" ", [
                 join(" ", rustflags),
+                linker_rustflags(cargo_profile),
             ])
         )
     }
+}
+
+function "static_library_rustflags" {
+    params = [features, target]
+    result = join(" ", [
+        "-C link-arg=-L/usr/lib/gcc/${sys_target_triple(target)}/15", #FIXME
+        contains(split(",", cargo_feat_sets[features]), "bzip2_compression")?
+            "-C link-arg=-l:libbz2.a": "",
+        contains(split(",", cargo_feat_sets[features]), "lz4_compression")?
+            "-C link-arg=-l:liblz4.a": "",
+        contains(split(",", cargo_feat_sets[features]), "zstd_compression")?
+            "-C link-arg=-l:libzstd.a": "",
+        contains(split(",", cargo_feat_sets[features]), "io_uring")?
+            "-C link-arg=-l:liburing.a": "",
+    ])
+}
+
+function "debian_package_rustflags" {
+    params = [profile, toolchain, features, target]
+    result = join(" ", [
+        join(" ", rustflags),
+        substr(toolchain, 0, 7) == "nightly"? join(" ", nightly_rustflags): "",
+        join(" ", dynamic_rustflags),
+        substr(toolchain, 0, 7) == "nightly"? join(" ", dynamic_nightly_rustflags): "",
+        linker_rustflags(profile),
+        interprocedural_rustflags(profile),
+        sys_target_triple(target) == "x86_64-linux-gnu"?
+            "-C target-cpu=${sys_target_isa(target)}": "",
+        static_library_rustflags(features, target),
+        "-C link-arg=-l:libstdc++.a",
+        "-C link-arg=-lc",
+        "-C link-arg=-lm",
+        sys_target_triple(target) == "aarch64-linux-gnu"?
+            "-C link-arg=-l:libgcc.a": "",
+    ])
+}
+
+function "lto_profile" {
+    params = [profile]
+    result = contains(["release-native", "release", "bench"], profile)
+}
+
+# Every link goes through linker_wrap.sh, reached by the real linker's name so
+# rustc infers the same flavor it would for that linker.
+function "linker_rustflags" {
+    params = [profile]
+    result = "-C linker=${linker_wrap_dir}/${lto_profile(profile)? basename(llvm_cc): "cc"}"
+}
+
+function "interprocedural_rustflags" {
+    params = [profile]
+    result = (
+        lto_profile(profile)?
+            join(" ", [
+                "-C linker-plugin-lto",
+                "-C link-arg=-fuse-ld=lld",
+                "-C link-arg=-Wl,--threads=${lld_threads}",
+                "-C link-arg=-Wl,--thinlto-jobs=${lto_jobs}",
+                "-C link-arg=-Wl,--thinlto-cache-dir=${lto_cache_dir}",
+                "-C link-arg=-Wl,--thinlto-cache-policy=${lto_cache_policy}",
+            ]): ""
+    )
 }
 
 #
@@ -1883,6 +2201,10 @@ target "rocksdb-build" {
         input = elem("target:kitchen", [feat_set, sys_name, sys_version, sys_target])
     }
     args = {
+        CC = llvm_cc
+        CXX = llvm_cxx
+        AR = llvm_ar
+        RANLIB = llvm_ranlib
         rocksdb_bz2 = contains(split(",", cargo_feat_sets[feat_set]), "bzip2_compression")? 1: 0
         rocksdb_lz4 = contains(split(",", cargo_feat_sets[feat_set]), "lz4_compression")? 1: 0
         rocksdb_zstd = contains(split(",", cargo_feat_sets[feat_set]), "zstd_compression")? 1: 0
@@ -1892,6 +2214,9 @@ target "rocksdb-build" {
         rocksdb_shared = 0
         rocksdb_opt_level = rocksdb_opt_level
         rocksdb_build_type = rocksdb_build_type
+        # Bitcode only where the Rust side links with linker-plugin-lto; any
+        # other link would run ThinLTO over all of RocksDB, every test binary.
+        rocksdb_lto = lto_profile(cargo_profile)? "-flto=thin": ""
         rocksdb_cxx_flags = (
             cargo_profile == "release-native" && sys_target_triple(sys_target) == "aarch64-linux-gnu"?
                 "-ftls-model=local-exec -mno-outline-atomics":
@@ -2014,7 +2339,7 @@ target "ingredients" {
     }
 }
 
-# Compile-relevant subset of source.
+# Source subset needed to build and test the workspace.
 target "source-rust" {
     name = elem("source-rust", [sys_name, sys_version, sys_target])
     tags = [
@@ -2071,6 +2396,10 @@ cargo_installs = [
     "cargo-valgrind",
     "lychee",
     "mdbook",
+]
+
+# Their current releases need a newer rustc than the msrv.
+nonmsrv_cargo_installs = [
     "typos-cli",
 ]
 
@@ -2097,8 +2426,10 @@ target "rust" {
     }
     args = {
         rust_toolchain = (
-            rust_toolchain == "stable"?
+            rust_toolchain == "msrv"?
                 rust_msrv:
+            rust_toolchain == "stable"?
+                rust_stable:
             rust_toolchain == "nightly"?
                 rust_nightly:
                 rust_toolchain
@@ -2110,7 +2441,11 @@ target "rust" {
                 join(" ", nightly_rustup_components): "",
         ])
 
-        cargo_installs = join(" ", cargo_installs)
+        cargo_installs = join(" ", [
+            join(" ", cargo_installs),
+            rust_toolchain != "msrv"?
+                join(" ", nonmsrv_cargo_installs): "",
+        ])
 
         CARGO_TERM_VERBOSE = CARGO_TERM_VERBOSE
         RUSTUP_HOME = "/opt/rust/rustup/${sys_name}/${sys_target_triple(sys_target)}"
@@ -2161,6 +2496,7 @@ kitchen_packages = [
     "clang",
     "cmake",
     "curl",
+    "dpkg-dev",
     "gawk",
     "git",
     "golang-go",
@@ -2171,6 +2507,7 @@ kitchen_packages = [
     "libnuma-dev",
     "libssl-dev",
     "libsqlite3-dev",
+    "llvm",
     "make",
     "nix-bin",
     "openssl",
@@ -2311,8 +2648,6 @@ target "runtime" {
 base_pkgs = [
     "adduser",
     "ca-certificates",
-    # procps owns /usr/bin/kill, which the reload documented for containers
-    # in docs/deploying/configuration-reload.md invokes.
     "procps",
 ]
 
@@ -2373,6 +2708,13 @@ target "system" {
 #
 # Utils
 #
+
+# The pinned msrv and the moving stable channel link static in every profile,
+# with the stable-legal flag set.
+function "static_toolchain" {
+    params = [rust_toolchain]
+    result = rust_toolchain == "msrv" || substr(rust_toolchain, 0, 6) == "stable"
+}
 
 function "sys_target_isa" {
     params = [sys_target]

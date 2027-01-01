@@ -1,21 +1,23 @@
 use std::{
 	borrow::Borrow,
-	collections::{BTreeSet, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
 	iter::once,
 	mem::take,
+	pin::pin,
 	sync::Arc,
 };
 
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{
+	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::join, stream::try_unfold,
+};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, OwnedUserId, RoomId,
-	RoomOrAliasId, RoomVersionId, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedServerName, OwnedUserId,
+	RoomId, RoomOrAliasId, RoomVersionId, UserId,
 	api::{error::ErrorKind, federation},
 	canonical_json::to_canonical_value,
 	events::{
-		StateEventType,
+		StateEventType, TimelineEventType,
 		room::{
-			create::RoomCreateEventContent,
 			join_rules::RoomJoinRulesEventContent,
 			member::{MembershipState, RoomMemberEventContent},
 		},
@@ -25,25 +27,72 @@ use ruma::{
 };
 use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
 use tuwunel_core::{
-	Err, Result, async_noinline, at, debug, debug_error, debug_info, debug_warn, err, error,
+	Err, Error, Result, at, boxed, debug, debug_error, debug_info, debug_warn, err, error,
 	implement, info,
-	matrix::{event::gen_event_id_canonical_json, room_version},
-	pdu::{Pdu, PduBuilder, check_rules},
+	result::NotFound,
 	trace,
-	utils::{self, BoolExt, IterStream, ReadyExt, math::Expected, shuffle},
+	utils::{
+		BoolExt, IterStream, ReadyExt,
+		future::ExtExt,
+		json::serialized_len,
+		math::Expected,
+		millis_since_unix_epoch, shuffle,
+		stream::{TryReadyExt, TryWidebandExt, WidebandExt},
+	},
 	warn,
 };
+use tuwunel_matrix::{
+	event::gen_event_id_canonical_json,
+	pdu::{Pdu, PduBuilder, check_fields, into_outgoing_federation},
+	room::state::resolution::{self as state_res, AuthCheckOutcome, events::RoomCreateEvent},
+	room_version,
+};
 
-use super::Service;
+use super::{Service, VerifiedPdu, template_event};
 use crate::{
 	Services,
 	federation::{Candidates, WhenAllBackedOff},
+	profile::check_member_content,
 	rooms::{
-		state::RoomMutexGuard,
+		short::ShortStateHash,
+		state::{Events, IdMapState, RoomMutexGuard},
 		state_compressor::{CompressedState, HashSetCompressStateEvent},
-		state_res,
+		timeline::{JoinState, RawPduId},
 	},
 };
+
+/// Keys a client may not set on `/join`, because the server owns them.
+///
+/// The `/join` route and `merge_member_content` both drop them, so the merged
+/// member event never carries one from a client.
+const RESERVED_JOIN_KEYS: [&str; 3] =
+	["reason", "third_party_signed", "join_authorised_via_users_server"];
+
+/// Pairs a verified send_join event with whether the response's `state` list
+/// carried it.
+type Candidate = (VerifiedPdu, bool);
+
+/// Pairs an admitted send_join event and its parsed form with whether the
+/// `state` list carried it.
+type Admitted = (OwnedEventId, Pdu, bool);
+
+/// Holds the two event lists of one send_join response for ingestion.
+struct SendJoinEvents<'a> {
+	auth_chain: &'a [Box<RawJsonValue>],
+	state: &'a [Box<RawJsonValue>],
+}
+
+/// Tracks the events of one send_join response not yet admitted and the IDs
+/// admitted so far.
+///
+/// A candidate waits under the first of its dependencies not yet admitted and
+/// is woken to be checked again once that one is.
+struct Admission<Incoming> {
+	incoming: Incoming,
+	waiting: HashMap<OwnedEventId, Vec<Candidate>>,
+	woken: Vec<Candidate>,
+	accepted: HashSet<OwnedEventId>,
+}
 
 #[derive(Debug)]
 pub struct Join<'a> {
@@ -57,7 +106,8 @@ pub struct Join<'a> {
 }
 
 #[implement(Service)]
-#[async_noinline]
+// cross-crate codegen firewall
+#[boxed]
 #[tracing::instrument(
 	name = "join",
 	level = "debug",
@@ -79,15 +129,17 @@ pub async fn join<'a>(
 	let servers =
 		get_servers_for_room(&self.services, sender_user, room_id, orig_room_id, servers).await?;
 
+	let vetted = self
+		.services
+		.antispam
+		.may_join(sender_user, room_id)
+		.await?;
+
 	let (federation_lock, state_lock) = self.lock_join(room_id, &servers).await;
 
-	let user_is_guest = !is_appservice
-		&& self
-			.services
-			.users
-			.is_deactivated(sender_user)
-			.await
-			.unwrap_or(false);
+	self.check_room_ban(sender_user, room_id).await?;
+
+	let user_is_guest = !is_appservice && self.services.users.is_guest(sender_user).await;
 
 	if user_is_guest
 		&& !self
@@ -105,23 +157,27 @@ pub async fn join<'a>(
 		.is_joined(sender_user, room_id)
 		.await
 	{
-		debug_warn!("{sender_user} is already joined in {room_id}");
+		debug_warn!(%sender_user, %room_id, "User is already joined.");
 		return Ok(());
 	}
 
+	self.services
+		.antispam
+		.confirm_join(vetted, sender_user, room_id)
+		.await?;
+
 	// Resolved state can lag a federated re-invite; trust the invite index.
-	if let Ok(membership) = self
-		.services
-		.state_accessor
-		.get_member(room_id, sender_user)
-		.await && membership.membership == MembershipState::Ban
-		&& !self
+	if self
+		.banned_from_resident_room(sender_user, room_id)
+		.await
+		&& self
 			.services
 			.state_cache
 			.is_invited(sender_user, room_id)
 			.await
+			.is_false()
 	{
-		debug_warn!("{sender_user} is banned from {room_id} but attempted to join");
+		debug_warn!(%sender_user, %room_id, "Banned user attempted to join.");
 		return Err!(Request(Forbidden("You are banned from the room.")));
 	}
 
@@ -136,18 +192,82 @@ pub async fn join<'a>(
 				state_lock,
 				extra_content,
 			)
-			.boxed()
+			.boxed() // cold arm: remote join
 			.await?,
 		| federation_lock => {
 			drop(federation_lock);
 			self.join_local(sender_user, room_id, reason, &servers, state_lock, extra_content)
-				.boxed()
+				.debug_boxed() // size firewall
 				.await?;
 		},
 	}
 
-	self.copy_predecessor_push_rules(sender_user, room_id)
+	Ok(())
+}
+
+/// Refuses `/join` extras that a join would refuse once it is under way.
+///
+/// The route retries a failed join on other servers, and a refused body fails
+/// the same way on every attempt, so it is refused here before one is made. A
+/// join by a member changes nothing, so a member's extras pass.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn check_extra_content(
+	&self,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	extra_content: Option<&CanonicalJsonObject>,
+) -> Result {
+	if extra_content.is_none()
+		|| self
+			.services
+			.state_cache
+			.is_joined(sender_user, room_id)
+			.await
+	{
+		return Ok(());
+	}
+
+	let content = RoomMemberEventContent::new(MembershipState::Join);
+
+	self.merged_join_content(sender_user, content, extra_content)
+		.await
+		.map(drop)
+}
+
+#[implement(Service)]
+async fn merged_join_content(
+	&self,
+	sender_user: &UserId,
+	content: RoomMemberEventContent,
+	extra_content: Option<&CanonicalJsonObject>,
+) -> Result<CanonicalJsonValue> {
+	let content = self
+		.services
+		.profile
+		.fill_content(sender_user, content)
 		.await;
+
+	let max_bytes = self
+		.services
+		.config
+		.profile
+		.member_event_max_bytes;
+
+	merge_member_content(max_bytes, content, extra_content)
+}
+
+#[implement(Service)]
+async fn check_room_ban(&self, sender_user: &UserId, room_id: &RoomId) -> Result {
+	if self.services.metadata.is_banned(room_id).await
+		&& !self
+			.services
+			.admin
+			.user_is_admin(sender_user)
+			.await
+	{
+		return Err!(Request(Forbidden("This room is banned on this homeserver.")));
+	}
 
 	Ok(())
 }
@@ -181,10 +301,23 @@ async fn lock_join(
 	(Some(federation_lock), state_lock)
 }
 
+/// Whether this server builds the join itself rather than asking a remote one.
+///
+/// A resident server builds it. With no remote server to ask, a server that
+/// left builds it on the last state it held, which needs a forward extremity
+/// to reference; a room unknown here has none, so the remote branch refuses it.
+/// An unreadable frontier takes the local branch, which re-reads it and refuses
+/// to build on an empty one.
 #[implement(Service)]
 async fn is_local_join(&self, room_id: &RoomId, servers: &[OwnedServerName]) -> bool {
-	servers.is_empty()
-		|| (servers.len() == 1 && self.services.globals.server_is_ours(&servers[0]))
+	(self.no_remote_server(servers)
+		&& self
+			.services
+			.state
+			.has_forward_extremities(room_id)
+			.inspect_err(|error| warn!(%room_id, %error, "Unreadable forward extremities."))
+			.unwrap_or_else(|_| true)
+			.await)
 		|| self
 			.services
 			.state_cache
@@ -209,28 +342,6 @@ async fn lock_join_remote(&self, room_id: &RoomId) -> (RoomMutexGuard, RoomMutex
 }
 
 #[implement(Service)]
-async fn copy_predecessor_push_rules(&self, user_id: &UserId, room_id: &RoomId) {
-	let Ok(create): Result<RoomCreateEventContent> = self
-		.services
-		.state_accessor
-		.room_state_get_content(room_id, &StateEventType::RoomCreate, "")
-		.await
-	else {
-		return;
-	};
-
-	let Some(predecessor) = create.predecessor else {
-		return;
-	};
-
-	self.services
-		.account_data
-		.copy_room_push_rule(user_id, &predecessor.room_id, room_id)
-		.await
-		.ok();
-}
-
-#[implement(Service)]
 #[expect(clippy::too_many_arguments)]
 #[tracing::instrument(
 	name = "remote",
@@ -248,6 +359,10 @@ async fn join_remote(
 	state_lock: RoomMutexGuard,
 	extra_content: Option<CanonicalJsonObject>,
 ) -> Result {
+	if self.no_remote_server(servers) {
+		return Err(self.serverless_refusal(room_id).await);
+	}
+
 	info!("Joining {room_id} over federation.");
 
 	let (make_join_response, remote_server) = self
@@ -299,7 +414,7 @@ async fn join_remote(
 		.services
 		.short
 		.get_or_create_shortroomid(room_id)
-		.await;
+		.await?;
 
 	info!(
 		%room_id,
@@ -307,7 +422,7 @@ async fn join_remote(
 		"Initialized room. Parsing join event..."
 	);
 	let (parsed_join_pdu, join_event) =
-		Pdu::from_object_federation(room_id, &event_id, join_event, &room_version_rules)?;
+		parse_join(room_id, &event_id, join_event, &room_version_id, &room_version_rules)?;
 
 	info!(
 		events = response
@@ -326,51 +441,31 @@ async fn join_remote(
 		)
 		.await;
 
-	let state = self
-		.ingest_send_join_state(room_id, &room_version_id, &room_version_rules, &response.state)
-		.await;
+	let events = SendJoinEvents {
+		auth_chain: &response.auth_chain,
+		state: &response.state,
+	};
 
-	self.ingest_send_join_auth_chain(
-		room_id,
-		&room_version_id,
-		&room_version_rules,
-		&response.auth_chain,
-	)
-	.await;
+	let state = self
+		.ingest_send_join_events(room_id, &room_version_id, &room_version_rules, events)
+		.await?;
 
 	debug!("Running send_join auth check...");
 	state_res::auth_check(
 		&room_version_rules,
 		&parsed_join_pdu,
-		&async |event_id| self.services.timeline.get_pdu(&event_id).await,
-		&async |event_type, state_key| {
-			let shortstatekey = self
-				.services
-				.short
-				.get_shortstatekey(&event_type, state_key.as_str())
-				.await?;
-
-			let event_id = state.get(&shortstatekey).ok_or_else(|| {
-				err!(Request(NotFound("Missing fetch_state {shortstatekey:?}")))
-			})?;
-
-			self.services.timeline.get_pdu(event_id).await
-		},
+		&*self.services.timeline,
+		IdMapState { services: &self.services, ids: &state },
 	)
-	.inspect_err(|e| error!("send_join auth check failed: {e:?}"))
-	.boxed()
+	.and_then(async |outcome| outcome.into_result())
+	.inspect_err(|e| error!(?e, "send_join auth check failed"))
+	.boxed() // cold arm: remote-join auth check
 	.await?;
 
-	self.apply_send_join_state(room_id, &state, &state_lock)
-		.await?;
-
-	// We append to state before appending the pdu, so we don't have a moment in
-	// time with the pdu without it's state. This is okay because append_pdu can't
-	// fail.
-	let statehash_after_join = self
+	let _event = self
 		.services
-		.state
-		.append_to_state(&parsed_join_pdu)
+		.timeline
+		.claim_event(&event_id)
 		.await?;
 
 	info!(
@@ -378,28 +473,39 @@ async fn join_remote(
 		"Appending new room join event..."
 	);
 
-	self.services
-		.timeline
-		.append_pdu(
-			&parsed_join_pdu,
-			join_event,
-			once(parsed_join_pdu.event_id.borrow()),
-			&state_lock,
-		)
+	self.append_remote_join(&parsed_join_pdu, join_event, state, &state_lock)
 		.await?;
 
-	// We set the room state after inserting the pdu, so that we never have a moment
-	// in time where events in the current room state do not exist
-	self.services
-		.state
-		.set_room_state(room_id, statehash_after_join, &state_lock);
-
-	info!(
-		statehash = %statehash_after_join,
-		"Set final room state for new room."
-	);
+	info!("Set final room state for new room.");
 
 	Ok(())
+}
+
+/// The error for a join with no remote server to ask and no frontier here.
+///
+/// A room this server holds no state for is not found. A room whose state is
+/// stored but whose frontier is empty is damaged here rather than unknown, and
+/// a failed read of its state is returned as it is.
+#[implement(Service)]
+async fn serverless_refusal(&self, room_id: &RoomId) -> Error {
+	match self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await
+	{
+		| Err(error) if !error.is_missing() => error,
+		| Err(_) => err!(Request(NotFound(
+			"Room is unknown to this server and no servers were provided to join it over \
+			 federation."
+		))),
+		| Ok(_) => {
+			let message = "no forward extremities to join on; join through a server in the room";
+			let room_id = room_id.to_owned();
+
+			err!(InconsistentRoomState(message, room_id))
+		},
+	}
 }
 
 #[implement(Service)]
@@ -411,15 +517,9 @@ fn require_supported_remote_room_version(
 		return Err!(BadServerResponse("Remote room version is not supported by tuwunel"));
 	};
 
-	if !self
-		.services
+	self.services
 		.config
-		.supported_room_version(&room_version_id)
-	{
-		return Err!(BadServerResponse(
-			"Remote room version {room_version_id} is not supported by tuwunel"
-		));
-	}
+		.require_supported_room_version(&room_version_id)?;
 
 	Ok(room_version_id)
 }
@@ -535,18 +635,33 @@ fn omitted_state_servers(
 		.flatten()
 		.filter_map(|server| OwnedServerName::parse(server.as_str()).ok());
 
+	let limit = self
+		.services
+		.config
+		.rooms
+		.joins
+		.max_make_join_per_attempt;
+
 	let mut seen = BTreeSet::new();
 	once(remote_server.clone())
 		.chain(extracted)
 		.chain(servers.iter().cloned())
 		.filter(|server| !self.services.globals.server_is_ours(server))
 		.filter(move |server| seen.insert(server.clone()))
-		.take(
-			self.services
-				.config
-				.max_make_join_attempts_per_join_attempt,
-		)
+		.take(limit)
 		.collect()
+}
+
+fn parse_join(
+	room_id: &RoomId,
+	event_id: &EventId,
+	event: CanonicalJsonObject,
+	version: &RoomVersionId,
+	rules: &RoomVersionRules,
+) -> Result<(Pdu, CanonicalJsonObject)> {
+	let wire = into_outgoing_federation(event, version);
+
+	Pdu::from_object_federation(room_id, event_id, wire, rules)
 }
 
 fn merge_restricted_signature(
@@ -610,137 +725,368 @@ fn merge_restricted_signature(
 	Ok(())
 }
 
+/// Admits each verified event once its auth dependencies from this response
+/// have passed, returning the state the response's `state` list names.
+///
+/// A stored event is not evidence that this response contains an authorized
+/// chain, and the lists need not be in dependency order. An event naming a
+/// different create event than the room's, or a local user's join sent by
+/// someone else, is dropped before admission, as are the events depending on
+/// it. Two admitted state events for one state key fail the response.
 #[implement(Service)]
-async fn ingest_send_join_state(
+#[tracing::instrument(level = "debug", skip_all, fields(%room_id))]
+async fn ingest_send_join_events(
 	&self,
 	room_id: &RoomId,
 	room_version_id: &RoomVersionId,
 	room_version_rules: &RoomVersionRules,
-	state_pdus: &[Box<RawJsonValue>],
-) -> HashMap<u64, OwnedEventId> {
-	info!(events = state_pdus.len(), "Going through send_join response room_state...");
-	let cork = self.services.db.cork_and_flush();
-	let state = state_pdus
-		.iter()
-		.stream()
-		.then(|pdu| {
+	SendJoinEvents { auth_chain, state }: SendJoinEvents<'_>,
+) -> Result<HashMap<u64, OwnedEventId>> {
+	info!(
+		state = state.len(),
+		auth_chain = auth_chain.len(),
+		"Going through send_join response events..."
+	);
+
+	let implicit_create = room_version_rules
+		.authorization
+		.room_create_event_id_as_room_id
+		.then(|| room_id.as_event_id())
+		.transpose()?;
+
+	let known_create = self
+		.services
+		.event_handler
+		.known_create_id(room_id)
+		.await?;
+
+	let auth_events = self
+		.verified_pdus(room_id, room_version_id, room_version_rules, auth_chain, "auth_chain")
+		.map(|pdu| (pdu, false));
+
+	let state_events = self
+		.verified_pdus(room_id, room_version_id, room_version_rules, state, "state")
+		.map(|pdu| (pdu, true));
+
+	let incoming = auth_events
+		.chain(state_events)
+		.ready_filter(|((event_id, pdu, ..), _)| {
 			self.services
-				.server_keys
-				.validate_and_add_event_id_no_fetch(pdu, room_version_id)
-		})
-		.inspect_err(|e| debug_error!("Invalid send_join state event: {e:?}"))
-		.ready_filter_map(Result::ok)
-		.ready_filter_map(|(event_id, value)| {
-			Pdu::from_object_federation(room_id, &event_id, value, room_version_rules)
-				.inspect_err(|e| {
-					debug_warn!("Invalid PDU {event_id:?} in send_join response: {e:?}");
-				})
-				.map(move |(pdu, value)| (event_id, pdu, value))
-				.ok()
-		})
-		.fold(HashMap::new(), async |mut state, (event_id, pdu, value)| {
-			self.services
-				.timeline
-				.add_pdu_outlier(&event_id, &value);
+				.event_handler
+				.check_event_provenance(pdu, room_version_rules, known_create.as_deref())
+				.inspect_err(|error| debug_warn!(?event_id, %error, "Refused send_join event."))
+				.is_ok()
+		});
 
-			if let Some(state_key) = &pdu.state_key {
-				let shortstatekey = self
-					.services
-					.short
-					.get_or_create_shortstatekey(&pdu.kind.to_string().into(), state_key)
-					.await;
+	let admission = Admission {
+		incoming: pin!(incoming),
+		waiting: HashMap::new(),
+		woken: Vec::new(),
+		accepted: HashSet::new(),
+	};
 
-				state.insert(shortstatekey, pdu.event_id.clone());
-			}
+	let _cork = self.services.db.cork_and_flush();
 
-			state
-		})
-		.await;
+	try_unfold(admission, async |mut admission| {
+		let Some(candidate) = admission.next().await else {
+			return Ok(None);
+		};
 
-	drop(cork);
-	state
+		let admitted = match admission.admissible(candidate, implicit_create.as_ref()) {
+			| None => None,
+			| Some(candidate) =>
+				self.admit(candidate, room_version_id, room_version_rules)
+					.await?,
+		};
+
+		if let Some((event_id, ..)) = &admitted {
+			admission.accept(event_id);
+		}
+
+		Ok(Some((admitted, admission)))
+	})
+	.ready_try_filter_map(|admitted| {
+		let Some((event_id, Pdu { kind, state_key: Some(state_key), .. }, true)) = admitted
+		else {
+			return Ok(None);
+		};
+
+		Ok(Some((kind, state_key, event_id)))
+	})
+	.wide_and_then(async |(kind, state_key, event_id)| {
+		let shortstatekey = self
+			.services
+			.short
+			.get_or_create_shortstatekey(&kind.to_cow_str().as_ref().into(), &state_key)
+			.await?;
+
+		Ok((shortstatekey, event_id))
+	})
+	.ready_try_fold(HashMap::new(), insert_state)
+	.boxed() // query-depth firewall
+	.await
 }
 
+/// Takes a woken candidate first, then the next event of the response.
+///
+/// Draining the woken candidates before reading on keeps the events held in
+/// memory to those already read.
+#[implement(Admission, generics = "<Incoming>", params = "<Incoming>")]
+async fn next(&mut self) -> Option<Candidate>
+where
+	Incoming: Stream<Item = Candidate> + Unpin,
+{
+	match self.woken.pop() {
+		| Some(candidate) => Some(candidate),
+		| None => self.incoming.next().await,
+	}
+}
+
+/// Returns a candidate whose dependencies were all admitted, parking any other
+/// under the first one missing.
+#[implement(Admission, generics = "<Incoming>", params = "<Incoming>")]
+fn admissible(
+	&mut self,
+	candidate: Candidate,
+	implicit_create: Option<&OwnedEventId>,
+) -> Option<Candidate> {
+	let ((_, pdu, ..), _) = &candidate;
+	let Some(missing) = self.missing(pdu, implicit_create) else {
+		return Some(candidate);
+	};
+
+	self.waiting
+		.entry(missing)
+		.or_default()
+		.push(candidate);
+
+	None
+}
+
+/// Returns the first dependency of an event not yet admitted.
+///
+/// A create event depends on nothing. In room versions that derive the room ID
+/// from the create event, every other event also depends on it.
+#[implement(Admission, generics = "<Incoming>", params = "<Incoming>")]
+fn missing(&self, pdu: &Pdu, implicit_create: Option<&OwnedEventId>) -> Option<OwnedEventId> {
+	if pdu.kind == TimelineEventType::RoomCreate {
+		return None;
+	}
+
+	pdu.auth_events
+		.iter()
+		.chain(implicit_create)
+		.find(|id| !self.accepted.contains(*id))
+		.cloned()
+}
+
+/// Checks a candidate whose dependencies were all admitted, storing it as an
+/// outlier when the rules allow it.
+///
+/// A denied event is dropped. A create event that is denied or names another
+/// room version fails the response, as does an auth event that cannot be read;
+/// every auth event was admitted and stored first, so a missing one is a
+/// storage failure.
 #[implement(Service)]
-async fn ingest_send_join_auth_chain(
+#[tracing::instrument(level = "trace", skip_all)]
+async fn admit(
 	&self,
-	room_id: &RoomId,
+	((event_id, pdu, value, verified), in_state): Candidate,
 	room_version_id: &RoomVersionId,
 	room_version_rules: &RoomVersionRules,
-	auth_chain: &[Box<RawJsonValue>],
-) {
-	info!(events = auth_chain.len(), "Going through send_join response auth_chain...");
-	let cork = self.services.db.cork_and_flush();
-	auth_chain
-		.iter()
-		.stream()
-		.then(|pdu| {
-			self.services
-				.server_keys
-				.validate_and_add_event_id_no_fetch(pdu, room_version_id)
-		})
-		.inspect_err(|e| debug_error!("Invalid send_join auth_chain event: {e:?}"))
-		.ready_filter_map(Result::ok)
-		.ready_for_each(|(event_id, mut value)| {
-			if !room_version_rules
-				.event_format
-				.require_room_create_room_id
-				&& value["type"] == "m.room.create"
-			{
-				let room_id = CanonicalJsonValue::String(room_id.as_str().into());
-				value.insert("room_id".into(), room_id);
-			}
+) -> Result<Option<Admitted>> {
+	let allowed = match self
+		.services
+		.event_handler
+		.auth_check_by_auth_events(&pdu, room_version_rules)
+		.await
+		.map_err(|error| match error {
+			| error if !error.is_missing() => error,
+			| _ => err!(Database("An admitted auth event of {event_id} is missing.")),
+		})? {
+		| AuthCheckOutcome::Allow => true,
+		| AuthCheckOutcome::Deny(error) => {
+			debug_warn!(?event_id, %error, "Rejected send_join event.");
+			false
+		},
+	};
 
-			self.services
-				.timeline
-				.add_pdu_outlier(&event_id, &value);
-		})
+	if pdu.kind == TimelineEventType::RoomCreate
+		&& !(allowed
+			&& RoomCreateEvent::new(&pdu)
+				.room_version()
+				.is_ok_and(|version| version == *room_version_id))
+	{
+		return Err!(BadServerResponse("Invalid create event for the send_join room version."));
+	}
+
+	if !allowed {
+		return Ok(None);
+	}
+
+	self.services
+		.timeline
+		.add_verified_outlier(&event_id, &value, &verified)
 		.await;
 
-	drop(cork);
+	Ok(Some((event_id, pdu, in_state)))
 }
 
+#[implement(Admission, generics = "<Incoming>", params = "<Incoming>")]
+fn accept(&mut self, event_id: &EventId) {
+	let (event_id, children) = self
+		.waiting
+		.remove_entry(event_id)
+		.unwrap_or_else(|| (event_id.to_owned(), Vec::new()));
+
+	self.woken.extend(children);
+	self.accepted.insert(event_id);
+}
+
+/// Adds an admitted state event to the snapshot, failing when a different
+/// event already holds its state key.
+///
+/// The same event again is no conflict: an honest response can list one event
+/// in both lists.
+fn insert_state(
+	mut state: HashMap<u64, OwnedEventId>,
+	(shortstatekey, event_id): (u64, OwnedEventId),
+) -> Result<HashMap<u64, OwnedEventId>> {
+	match state.entry(shortstatekey) {
+		| Entry::Occupied(entry) if *entry.get() == event_id => {},
+		| Entry::Vacant(entry) => {
+			entry.insert(event_id);
+		},
+		| Entry::Occupied(entry) => {
+			let held = entry.get();
+
+			return Err!(BadServerResponse(
+				"send_join state names both {held} and {event_id} for one state key."
+			));
+		},
+	}
+
+	Ok(state)
+}
+
+/// Verifies the events of one send_join response list, dropping each that fails.
+///
+/// The events come back in their response order, each in the form this server
+/// stores it. The list's name labels the log of a failing event.
 #[implement(Service)]
-async fn apply_send_join_state(
-	&self,
-	room_id: &RoomId,
-	state: &HashMap<u64, OwnedEventId>,
-	state_lock: &RoomMutexGuard,
-) -> Result {
+fn verified_pdus<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+	room_version_id: &'a RoomVersionId,
+	room_version_rules: &'a RoomVersionRules,
+	pdus: &'a [Box<RawJsonValue>],
+	list: &'static str,
+) -> impl Stream<Item = VerifiedPdu> + Send + 'a {
+	pdus.iter()
+		.stream()
+		.wide_then(|pdu| self.verified_pdu(room_id, room_version_id, room_version_rules, pdu))
+		.inspect_err(move |error| debug_error!(?error, list, "Invalid send_join event."))
+		.ready_filter_map(Result::ok)
+}
+
+/// Commits a remote join with the room state its send_join response gave.
+///
+/// The response's state is saved ahead as the pre-join snapshot, being
+/// addressed by its digest, its delta laid out on the room's snapshot read
+/// under the lock. Its membership replay, the join's own state laid out on it
+/// and the room's state pointer then commit in the join's write, so a failed
+/// append or a crash installs none of the response's state without the join.
+///
+/// # Errors
+///
+/// A failed read of the room's state pointer or of the response's events, a
+/// failed save of the pre-join snapshot, a failed preparation of a replayed
+/// member or of the join's state, or the append's own error. The saved
+/// snapshot and a remote member's stub may remain.
+#[implement(Service)]
+// size firewall: a cold path, kept out of the futures awaiting it, tests' included
+#[boxed]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn append_remote_join<'a>(
+	&'a self,
+	pdu: &'a Pdu,
+	pdu_json: CanonicalJsonObject,
+	state: HashMap<u64, OwnedEventId>,
+	state_lock: &'a RoomMutexGuard,
+) -> Result<RawPduId> {
 	info!(events = state.len(), "Compressing state from send_join...");
 	let compressed: CompressedState = self
 		.services
 		.state_compressor
 		.compress_state_events(state.iter().map(|(ssk, eid)| (ssk, eid.borrow())))
-		.collect()
-		.await;
+		.try_collect()
+		.await?;
+
+	// The response's event IDs, as large as the room's state, before the write.
+	drop(state);
+
+	// The first transition's parent, and the pre-join snapshot's diff base.
+	let committed = self
+		.services
+		.state
+		.get_room_shortstatehash(&pdu.room_id)
+		.map(NotFound::present)
+		.await?;
 
 	debug!("Saving compressed state...");
-	let HashSetCompressStateEvent {
-		shortstatehash: statehash_before_join,
-		added,
-		removed,
-	} = self
+	let HashSetCompressStateEvent { shortstatehash: before, added, .. } = self
 		.services
 		.state_compressor
-		.save_state(room_id, Arc::new(compressed))
+		.save_state_on(Arc::new(compressed), committed)
 		.await?;
 
-	debug!(
-		state_hash = ?statehash_before_join,
-		"Forcing state for new room..."
-	);
-	self.services
-		.state
-		.force_state(room_id, statehash_before_join, added, removed, state_lock)
+	let events = self.services.state.replay_events(&added).await?;
+
+	// On a first join the whole response's state, released before the write.
+	drop(added);
+
+	let join = self
+		.prepare_join_state(pdu, committed, before, &events)
 		.await?;
 
+	debug!(state_hash = ?before, "Appending the join over the response's state...");
 	self.services
-		.state_cache
-		.update_joined_count(room_id)
-		.await;
+		.timeline
+		.append_join_pdu(pdu, pdu_json, once(pdu.event_id.borrow()), join, state_lock)
+		.await
+}
 
-	Ok(())
+/// Prepares a remote join's two transitions on the pre-join snapshot `before`.
+///
+/// The replay leaves out the joiner, whose join applies once, at its own count;
+/// push's view of the replayed members still counts the joiner's cell. Every
+/// read precedes the join's first count.
+///
+/// # Errors
+///
+/// The first failed read a replayed transition depends on, a remote member's
+/// stub not created, or a failure to lay out the join's state.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn prepare_join_state<'a>(
+	&self,
+	pdu: &'a Pdu,
+	committed: Option<ShortStateHash>,
+	before: ShortStateHash,
+	events: &'a Events,
+) -> Result<JoinState<'a>> {
+	let state = &self.services.state;
+
+	// A join's state key is its sender.
+	let joiner = Some(&*pdu.sender);
+	let replay = state
+		.prepare_replay(&pdu.room_id, events, joiner)
+		.await?;
+
+	let joins = state.replay_joins(&replay, events, joiner).await;
+	let local = state.prepare_local_state_on(pdu, before).await?;
+
+	Ok(JoinState { committed, before, local, replay, joins })
 }
 
 #[implement(Service)]
@@ -780,14 +1126,10 @@ async fn join_local(
 		| _ => Vec::new(),
 	};
 
-	let is_joined_restricted_rooms = restriction_rooms
-		.iter()
-		.stream()
-		.any(|restriction_room_id| {
-			self.services
-				.state_cache
-				.is_joined(sender_user, restriction_room_id)
-		})
+	let is_joined_restricted_rooms = self
+		.services
+		.state_cache
+		.is_joined_any(sender_user, restriction_rooms.iter().map(AsRef::as_ref))
 		.await;
 
 	let join_authorized_via_users_server = is_joined_restricted_rooms
@@ -804,25 +1146,22 @@ async fn join_local(
 					)
 				})
 				.map(ToOwned::to_owned)
-				.boxed()
+				.boxed() // Unpin for next
 				.next()
 				.await
 		})
 		.map(Option::flatten)
 		.await;
 
-	let mut content = RoomMemberEventContent {
+	let content = RoomMemberEventContent {
 		reason: reason.clone(),
 		join_authorized_via_users_server,
 		..RoomMemberEventContent::new(MembershipState::Join)
 	};
 
-	self.services
-		.profile
-		.fill_profile_data(sender_user, &mut content)
-		.await;
-
-	let content = merge_member_content(content, extra_content.as_ref())?;
+	let content = self
+		.merged_join_content(sender_user, content, extra_content.as_ref())
+		.await?;
 
 	let pdu_builder = PduBuilder {
 		event_type: StateEventType::RoomMember.into(),
@@ -841,10 +1180,7 @@ async fn join_local(
 		return Ok(());
 	};
 
-	if restriction_rooms.is_empty()
-		&& (servers.is_empty()
-			|| servers.len() == 1 && self.services.globals.server_is_ours(&servers[0]))
-	{
+	if restriction_rooms.is_empty() && self.no_remote_server(servers) {
 		return Err(error);
 	}
 
@@ -856,6 +1192,10 @@ async fn join_local(
 	// Drop before the federation fallback: handle_incoming_pdu re-acquires
 	// the same per-room state mutex while ingesting prev_events; deadlock.
 	drop(state_lock);
+	let (federation_lock, state_lock) = self.lock_join_remote(room_id).await;
+
+	self.check_room_ban(sender_user, room_id).await?;
+	drop(state_lock);
 
 	let Ok((make_join_response, remote_server)) = self
 		.make_join_request(sender_user, room_id, servers)
@@ -866,7 +1206,7 @@ async fn join_local(
 
 	let room_version_id = self.require_supported_remote_room_version(&make_join_response)?;
 	let room_version_rules = room_version::rules(&room_version_id)?;
-	let (join_event, event_id, _) = self
+	let (join_event, event_id, authoriser) = self
 		.create_join_event(
 			room_id,
 			sender_user,
@@ -877,6 +1217,10 @@ async fn join_local(
 			extra_content,
 		)
 		.await?;
+
+	if !self.fallback_authoriser_allowed(authoriser) {
+		return Err(error);
+	}
 
 	let send_join_response = self
 		.execute_send_join(&remote_server, room_id, &event_id, join_event, &room_version_id)
@@ -905,7 +1249,20 @@ async fn join_local(
 			err!(Request(InvalidParam("Signed join was not accepted as a timeline event.")))
 		})?;
 
+	drop(federation_lock);
+
 	Ok(())
+}
+
+/// A fallback can obtain remote authority, but cannot grant local authority.
+///
+/// A remote template naming one of this server's users would stand in for
+/// local authority that the failed local attempt never established, so the
+/// caller keeps that attempt's error instead. The authoriser is taken by value
+/// so the caller holds no copy across the send_join round trip.
+#[implement(Service)]
+fn fallback_authoriser_allowed(&self, authoriser: Option<OwnedUserId>) -> bool {
+	authoriser.is_none_or(|user| !self.services.globals.user_is_local(&user))
 }
 
 #[implement(Service)]
@@ -921,15 +1278,12 @@ async fn create_join_event(
 	reason: Option<String>,
 	extra_content: Option<CanonicalJsonObject>,
 ) -> Result<(CanonicalJsonObject, OwnedEventId, Option<OwnedUserId>)> {
-	let mut event: CanonicalJsonObject =
-		serde_json::from_str(join_event_stub.get()).map_err(|e| {
-			err!(BadServerResponse("Invalid make_join event json received from server: {e:?}"))
-		})?;
+	let template = template_event("make_join", join_event_stub)?;
 
 	let join_authorized_via_users_server = room_version_rules
 		.authorization
 		.restricted_join_rule
-		.then(|| event.get("content"))
+		.then(|| template.get("content"))
 		.flatten()
 		.and_then(|s| {
 			s.as_object()?
@@ -937,73 +1291,92 @@ async fn create_join_event(
 		})
 		.and_then(|s| OwnedUserId::try_from(s.as_str().unwrap_or_default()).ok());
 
-	let mut content = RoomMemberEventContent {
+	let content = RoomMemberEventContent {
 		reason,
 		join_authorized_via_users_server: join_authorized_via_users_server.clone(),
 		..RoomMemberEventContent::new(MembershipState::Join)
 	};
 
-	self.services
-		.profile
-		.fill_profile_data(sender_user, &mut content)
-		.await;
+	let content = self
+		.merged_join_content(sender_user, content, extra_content.as_ref())
+		.await?;
 
-	let content = merge_member_content(content, extra_content.as_ref())?;
+	let origin_server_ts = millis_since_unix_epoch().try_into()?;
+	let event = self.member_event(template, content, origin_server_ts, room_id, sender_user);
+	let (event, event_id) = self.signed_event(event, room_version_id)?;
 
-	event.insert("content".into(), content);
-
-	event.insert(
-		"origin".into(),
-		CanonicalJsonValue::String(
-			self.services
-				.globals
-				.server_name()
-				.as_str()
-				.to_owned(),
-		),
-	);
-
-	event.insert(
-		"origin_server_ts".into(),
-		CanonicalJsonValue::Integer(utils::millis_since_unix_epoch().try_into()?),
-	);
-
-	event.insert("room_id".into(), CanonicalJsonValue::String(room_id.as_str().into()));
-
-	event.insert("sender".into(), CanonicalJsonValue::String(sender_user.as_str().into()));
-
-	event.insert("state_key".into(), CanonicalJsonValue::String(sender_user.as_str().into()));
-
-	event.insert("type".into(), CanonicalJsonValue::String("m.room.member".into()));
-
-	let event_id = self
-		.services
-		.server_keys
-		.gen_id_hash_and_sign_event(&mut event, room_version_id)?;
-
-	check_rules(&event, &room_version_rules.event_format)?;
+	check_fields(&event, &room_version_rules.event_format)?;
 
 	Ok((event, event_id, join_authorized_via_users_server))
 }
 
-// Server-computed membership fields win; client custom keys only fill the gaps.
+// The server's fields win the merge, and client keys only fill the gaps.
 fn merge_member_content(
+	max_bytes: usize,
 	content: RoomMemberEventContent,
 	extra_content: Option<&CanonicalJsonObject>,
 ) -> Result<CanonicalJsonValue> {
-	let mut content = to_canonical_value(content)?;
+	// The server's name and avatar win the merge, so only client values are bounded.
+	let bound_name = content.displayname.is_none();
+	let bound_avatar = content.avatar_url.is_none();
+	let server = to_canonical_value(content)?;
 
-	if let (CanonicalJsonValue::Object(content), Some(extra_content)) =
-		(&mut content, extra_content)
-	{
-		for (key, value) in extra_content {
-			content
-				.entry(key.clone())
-				.or_insert_with(|| value.clone());
-		}
-	}
+	let Some(extra_content) = extra_content else {
+		return Ok(server);
+	};
 
-	Ok(content)
+	let CanonicalJsonValue::Object(server) = server else {
+		return Ok(server);
+	};
+
+	// Server-owned keys are dropped here too, so no caller can set them.
+	let extra: BTreeMap<&str, &CanonicalJsonValue> = extra_content
+		.iter()
+		.filter(|(key, _)| !is_reserved_join_key(key))
+		.map(|(key, value)| (key.as_str(), value))
+		.collect();
+
+	let displayname = bound_string(&extra, "displayname", bound_name)?;
+	let avatar_url = bound_string(&extra, "avatar_url", bound_avatar)?;
+
+	check_member_content(max_bytes, serialized_len(&extra)?, displayname, avatar_url)?;
+
+	let merged = extra
+		.into_iter()
+		.fold(server, |mut merged, (key, value)| {
+			if !merged.contains_key(key) {
+				merged.insert(key.into(), value.clone());
+			}
+
+			merged
+		});
+
+	Ok(CanonicalJsonValue::Object(merged))
+}
+
+/// Whether a client's `/join` key is one the server owns.
+///
+/// A client value under such a key is dropped, never merged into the member
+/// event the server builds.
+#[must_use]
+pub fn is_reserved_join_key(key: &str) -> bool { RESERVED_JOIN_KEYS.contains(&key) }
+
+// A remote join sends the merged content as it is, so a non-string cannot pass here.
+fn bound_string<'a>(
+	extra: &BTreeMap<&str, &'a CanonicalJsonValue>,
+	key: &str,
+	bound: bool,
+) -> Result<Option<&'a str>> {
+	extra
+		.get(key)
+		.copied()
+		.filter(|value| bound && !matches!(value, CanonicalJsonValue::Null))
+		.map(|value| {
+			value
+				.as_str()
+				.ok_or_else(|| err!(Request(BadJson("{key} must be a string."))))
+		})
+		.transpose()
 }
 
 #[implement(Service)]
@@ -1068,16 +1441,15 @@ async fn make_join_request(
 					 room version {room_id}: {e}"
 				);
 
-				make_join_response_and_server =
-					Err!(BadServerResponse("Room version is not supported by tuwunel"));
-
-				return make_join_response_and_server;
+				return make_join_response.map(|r| (r, remote_server.clone()));
 			}
 
 			let max_attempts = self
 				.services
 				.config
-				.max_make_join_attempts_per_join_attempt;
+				.rooms
+				.joins
+				.max_make_join_per_attempt;
 
 			if make_join_counter >= max_attempts {
 				warn!(?remote_server, "last make_join failure reason: {e}");
@@ -1111,25 +1483,17 @@ pub(super) async fn get_servers_for_room(
 	via: &[OwnedServerName],
 ) -> Result<Vec<OwnedServerName>> {
 	// add invited vias
-	let mut additional_servers = services
+	let additional_servers = services
 		.state_cache
 		.servers_invite_via(room_id)
-		.map(ToOwned::to_owned)
-		.collect::<Vec<_>>()
-		.await;
+		.collect::<Vec<_>>();
 
-	// add invite senders' servers
-	additional_servers.extend(
-		services
-			.state_cache
-			.invite_state(user_id, room_id)
-			.await
-			.unwrap_or_default()
-			.iter()
-			.filter_map(|event| event.get_field("sender").ok().flatten())
-			.filter_map(|sender: &str| UserId::parse(sender).ok())
-			.map(|user| user.server_name().to_owned()),
-	);
+	let invite_state = services
+		.state_cache
+		.invite_state(user_id, room_id)
+		.map(Result::unwrap_or_default);
+
+	let (additional_servers, invite_state) = join(additional_servers, invite_state).await;
 
 	let mut servers = Vec::from(via);
 	shuffle(&mut servers);
@@ -1152,7 +1516,20 @@ pub(super) async fn get_servers_for_room(
 		}
 	}
 
-	shuffle(&mut additional_servers);
+	let extend_and_shuffle = |mut servers: Vec<OwnedServerName>| {
+		servers.extend(
+			invite_state
+				.iter()
+				.filter_map(|event| event.get_field("sender").ok().flatten())
+				.filter_map(|sender: &str| UserId::parse(sender).ok())
+				.map(|user| user.server_name().to_owned()),
+		);
+
+		shuffle(&mut servers);
+		servers
+	};
+
+	let additional_servers = extend_and_shuffle(additional_servers);
 
 	servers.extend_from_slice(&additional_servers);
 
@@ -1173,7 +1550,9 @@ pub(super) async fn get_servers_for_room(
 			if services
 				.server
 				.config
-				.deprioritize_joins_through_servers
+				.rooms
+				.joins
+				.deprioritize_servers
 				.is_match(servers[i].host())
 			{
 				let server = servers.remove(i);
@@ -1185,3 +1564,6 @@ pub(super) async fn get_servers_for_room(
 	debug_info!(?servers);
 	Ok(servers)
 }
+
+#[cfg(test)]
+mod tests;

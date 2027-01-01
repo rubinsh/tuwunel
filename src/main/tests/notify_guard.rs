@@ -28,7 +28,6 @@ use tokio::{
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{
 	Err, Result, err,
-	matrix::{Pdu, PduCount, PduId, RawPduId},
 	ruma::{
 		DeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 		api::client::push::{
@@ -40,7 +39,11 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_database::Json;
-use tuwunel_service::{Services, users::Register};
+use tuwunel_matrix::pdu::{Pdu, PduCount, PduId, RawPduId};
+use tuwunel_service::{
+	Services,
+	users::{Register, device::NewDevice},
+};
 
 const PC_TOKEN: &str = "notify-guard-test-pc-access-token";
 const PHONE_TOKEN: &str = "notify-guard-test-phone-access-token";
@@ -553,7 +556,7 @@ async fn deferred_flush_is_guarded(fx: &Fixture<'_>) -> Result {
 		.queue_suppressed_push(&fx.user, &pushkey, &fx.room, held);
 	fx.services
 		.sending
-		.flush_suppressed_for_user(fx.user.clone(), "guard test")
+		.flush_suppressed_for_user(&fx.user, "guard test")
 		.await;
 	expect_no_alert(&mut gw, "a flushed push in a muted room")?;
 
@@ -565,7 +568,7 @@ async fn deferred_flush_is_guarded(fx: &Fixture<'_>) -> Result {
 		.queue_suppressed_push(&fx.user, &pushkey, &fx.room, held);
 	fx.services
 		.sending
-		.flush_suppressed_for_user(fx.user.clone(), "guard test")
+		.flush_suppressed_for_user(&fx.user, "guard test")
 		.await;
 
 	expect_delivered(&mut gw, "$flush-open:x")
@@ -931,7 +934,11 @@ async fn register(
 	for (device, token) in devices {
 		services
 			.users
-			.create_device(&user_id, Some(device), (Some(token), None), None, None, None)
+			.create_device(&user_id, NewDevice {
+				device_id: Some(device),
+				access_token: Some(token),
+				..Default::default()
+			})
 			.await?;
 	}
 

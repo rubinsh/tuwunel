@@ -32,14 +32,14 @@ please refer to the section on [environment variables](#configuring-via-environm
 | Field | Description |
 |---|---|
 | `brand` | Brand name of the provider: `Apple`, `Facebook`, `GitHub`, `GitLab`, `Google`, `Keycloak`, `MAS`, `Twitter`, or any custom string. Case-insensitive. Known brands get built-in defaults and workarounds. |
-| `client_id` | The OAuth application ID issued by the provider. This becomes the provider's unique ID within Tuwunel and **must never change** — Tuwunel associates stored identities to it. |
+| `client_id` | The OAuth application ID issued by the provider. This becomes the provider's unique ID within Tuwunel and **must never change**: Tuwunel associates stored identities to it. |
 
 ### Authentication
 
 | Field | Default | Description |
 |---|---|---|
-| `client_secret` | — | OAuth client secret issued by the provider. |
-| `client_secret_file` | — | Path to a file containing the client secret. Takes priority over `client_secret`. Example: `/etc/tuwunel/.github_secret` |
+| `client_secret` | none | OAuth client secret issued by the provider. |
+| `client_secret_file` | none | Path to a file containing the client secret. Ignored when `client_secret` is also set. Example: `/etc/tuwunel/.github_secret` |
 
 ### Discovery
 
@@ -47,33 +47,183 @@ please refer to the section on [environment variables](#configuring-via-environm
 |---|---|---|
 | `issuer_url` | brand default | Provider's OIDC issuer URL. Pre-supplied for well-known public providers. Required for self-hosted providers. Must match exactly what the provider expects and **must never change**. |
 | `base_path` | brand default | Extra path after `issuer_url` leading to the `.well-known` directory. GitHub uses `login/oauth/`, for example. Pre-populated for known brands. |
-| `discovery_url` | — | Fully overrides the `.well-known/openid-configuration` location. For developers or non-standard providers. |
-| `discovery` | `true` | Whether to perform OIDC discovery at all. |
+| `discovery_url` | none | Fully overrides the `.well-known/openid-configuration` location. For developers or non-standard providers. |
+| `discovery` | `true` | Whether to perform OIDC discovery at all. When `false`, each endpoint comes from its URL override, or else from its default, which for most endpoints is a path under `issuer_url`. |
 
 ### Callback
 
-| Field | Description |
-|---|---|
-| `callback_url` | The callback URL registered with the provider when you created the OAuth application. Must be exactly: `https://<your-matrix-server>/_matrix/client/unstable/login/sso/callback/<client_id>` |
+The callback URL is where the provider returns the browser after sign-in.
+
+> [!WARNING]
+> If `callback_url` is unset and `well_known.client` is set, Tuwunel derives
+> the new URL from `well_known.client`, and nothing warns at startup. Before
+> upgrading, register the new URL with the provider (most providers accept
+> several), or set `callback_url` to the old URL. Otherwise sign-in through
+> that provider fails on the provider's page.
+
+> [!IMPORTANT]
+> Changes to `callback_url` require a Tuwunel restart. Reloading the
+> configuration does not apply them.
+
+1. Your reverse proxy must forward `/_tuwunel/` to Tuwunel.
+2. Register `https://<your-matrix-server>/_tuwunel/sso/callback/<client_id>`
+   as the callback URL in the provider's OAuth application settings. Replace
+   `<your-matrix-server>` with your Matrix server's public hostname and
+   `<client_id>` with this provider's configured `client_id`.
+3. Set `callback_url` in the provider's `[[global.identity_provider]]` table
+   to exactly the same URL, then restart Tuwunel.
+
+The legacy path `/_matrix/client/unstable/login/sso/callback/<client_id>`
+keeps working until `3.0` in either of these cases:
+
+- `callback_url` names the legacy path.
+- Neither `callback_url` nor `well_known.client` is set. The provider returns
+  users to the URL registered with it.
+
+Tuwunel logs a warning at startup in both cases. Follow the steps above to
+switch to the new URL.
 
 ### Login behavior
 
 | Field | Default | Description |
 |---|---|---|
-| `default` | `false` | Mark this provider as the default for `/_matrix/client/v3/login/sso/redirect` (the endpoint without a provider ID). Required when multiple providers are configured and some clients (e.g. FluffyChat) need a single redirect target. If exactly one provider is configured it is implicitly the default. **(Experimental)** Multiple providers can share `default = true` — all must authorize successfully in sequence. |
+| `default` | `false` | Mark this provider as the default for `/_matrix/client/v3/login/sso/redirect` (the endpoint without a provider ID). Required when multiple providers are configured and some clients (e.g. FluffyChat) need a single redirect target. If exactly one provider is configured it is implicitly the default. |
 | `name` | `brand` | Display name shown on the login page. Useful when multiple providers share the same brand. |
 | `icon` | brand default | MXC URI for the provider's icon. Known brands have built-in icons. |
 | `scope` | `openid email profile`; MAS: `openid` | List of OAuth scopes to request. An empty array uses the default shown here. Users can further restrict scopes during authorization. |
 | `forward_action_prompt` | `false` | Forward the `action` query parameter from the SSO redirect endpoints to this provider as an OpenID Connect `prompt`. When enabled, `action=register` makes the upstream authorization request carry `prompt=create` so the provider shows its registration screen; `action=login` is left unforwarded. Only enable it for providers that support the OIDC `prompt=create` ("Initiating User Registration") extension. See [Registration hints](#registration-hints-for-oauth-aware-clients). |
 
+**(Experimental)** Multiple providers can share `default = true`. All must
+authorize successfully in sequence.
+
+#### Provider selection for re-authentication
+
+When a user must sign in again through single sign-on (SSO), Tuwunel uses the
+provider recorded for their device. If the device has no recorded provider
+and the account is an SSO account on a server with exactly one provider,
+Tuwunel uses that provider.
+
+If neither case applies, Tuwunel checks which providers are linked to the
+account. A sign-in creates a link once the provider authenticates the user
+and Tuwunel stores the identity the provider returns. A sign-in still waiting
+at the provider does not create a link.
+
+Tuwunel first looks for links that match a configured provider's `client_id`.
+Some older links identify the provider by `brand`. Tuwunel considers those
+links only if it finds no `client_id` match, and a brand matches only if
+exactly one configured provider uses it.
+
+If the default provider is among the matches, Tuwunel uses it. Otherwise,
+it uses the first matching provider in [provider order](#multiple-providers).
+
 ### User ID mapping
 
 | Field | Default | Description |
 |---|---|---|
-| `userid_claims` | all | Claims used to compute the Matrix localpart for new registrations. When empty, Tuwunel avoids generated IDs where possible. The special value `"unique"` forces generated IDs exclusively. The claim `"sub"` takes precedence over all others when listed. |
-| `trusted` | `false` | Inverts user matching: instead of registering a new account when claims conflict with existing users, Tuwunel finds the first matching user and grants access to it. **Only set this for providers you self-host and fully control. Never use with public providers (GitHub, GitLab, Google, etc.); it enables account takeover.** For migrated databases, prefer durable bulk adoption or individual association to temporarily enabling this option. |
-| `unique_id_fallbacks` | `true` | When no claim maps cleanly to an available username, generate a unique random localpart as a fallback. Set to `false` on private servers where random usernames are undesirable — a misconfiguration will produce an error instead. |
+| `userid_claims` | all | Claims Tuwunel may use to compute the Matrix localpart. It tries them in a [fixed order](#how-tuwunel-derives-matrix-user-ids-from-claims), whatever their order in this list. When empty, Tuwunel avoids generated IDs where possible. The special value `"unique"` forces generated IDs exclusively. The claim `"sub"` takes precedence over all others when listed. |
+| `trusted` | `false` | Lets a claim name an existing account: where Tuwunel otherwise skips a claim naming an existing user, a trusted provider grants access to that account. Claims are still tried in their fixed order, so an earlier claim naming an available username registers a new account instead. It never matches a username that `registration.forbidden_usernames` matches or that an appservice reserves as its sender user or within its exclusive user namespace. **Only set this for providers you self-host and fully control. Never use with public providers (GitHub, GitLab, Google, etc.); it enables account takeover.** For migrated databases, prefer durable bulk adoption or individual association to temporarily enabling this option. A trusted provider's `email` claim is also bound to a new account when it sends no `email_verified` claim, and it names an existing account only when the provider does not report the address unverified. |
+| `unique_id_fallbacks` | `true` | When no claim is accepted, create the account at a localpart derived from the provider identity, the same one on every sign-in. Set to `false` on private servers where such usernames are undesirable; a misconfiguration then produces an error instead. |
 | `registration` | `true` | Whether this provider can create new Matrix accounts. Set to `false` to restrict the provider to existing users only. |
+
+A new account takes its display name from the `name` claim and its avatar from
+`avatar_url` or `picture`, and later sign-ins refresh both (see
+[Profile refresh](#profile-refresh)). The `email` claim becomes the account's
+email address when the provider sends a true `email_verified` claim (a boolean,
+or the string `"true"` in any letter case), or when the provider is `trusted`
+and sends no `email_verified` claim or a `null` one. Any other `email_verified`
+value counts as unverified. An address another account already holds stays
+with that account.
+
+### Profile refresh
+
+To choose how sign-in updates an existing account's display name and avatar,
+set each field separately in the provider's `[[global.identity_provider]]`
+table in your configuration file.
+
+| Field | Default | Claim (value the provider sends) |
+|---|---|---|
+| `update_displayname` | `"if_matching"` | `name` |
+| `update_avatar` | `"if_matching"` | `avatar_url` or `picture` |
+
+Both fields accept the same values.
+
+| Value | What happens at sign-in |
+|---|---|
+| `"if_matching"` | Tuwunel updates the field if it still holds the last value the account and provider agreed on. A user or admin edit stays in place, even if the user removed the avatar. Updates resume when the field matches the provider again. |
+| `"always"` | Tuwunel replaces even a user or admin edit with the provider's value. |
+| `"never"` | Tuwunel leaves the field alone after registration. |
+
+A refresh never clears a field. If the provider omits `name` or sends a blank
+name, the display name stays as it is. If Tuwunel can't fetch a picture, the
+avatar stays as it is.
+
+As at registration, Tuwunel shortens names longer than `256` characters.
+It adds a space and `registration.displayname_suffix` only if both fit within
+that limit.
+
+Tuwunel compares pictures by their bytes. An unchanged picture causes no
+avatar write or room member event. If the bytes change on every download,
+set `update_avatar = "never"` or each sign-in imports a new avatar.
+
+To stop users from changing their name or avatar in a client, turn off
+`profile.enable_set_displayname` or `profile.enable_set_avatar_url`,
+respectively. Sign-in still refreshes those fields. Under `"if_matching"`,
+turning off client edits leaves existing differences in place.
+
+#### Where Tuwunel fetches pictures from
+
+If a picture fails to load, check its URL. A picture shares the provider's
+origin if its scheme, host and port match those of the provider's issuer,
+token, userinfo, revocation or introspection endpoint.
+
+Tuwunel fetches pictures on those origins without checking
+`network.http.ip_range_denylist`. It follows redirects on the same origin.
+If a redirect leaves that origin, the destination must pass the denylist
+check. The same check applies to pictures hosted elsewhere, so Tuwunel
+refuses pictures on another private host if the denylist blocks its address.
+
+The entire download, including redirects, must finish within `10` seconds.
+The response body must be nonempty and no larger than `http.max_request_size`.
+Tuwunel checks the `Content-Type` header for `image/` followed by a subtype,
+regardless of case. It doesn't check whether the bytes form a valid image.
+
+#### Limits of the refresh
+
+Only a new sign-in refreshes the profile. Using a refresh token to keep a
+session open leaves the old values in place. To change them immediately,
+use the Synapse admin API (`PUT /_synapse/admin/v2/users/{user_id}`).
+
+A suspended account can still sign in, but sign-in leaves its name and avatar
+as they are, whatever `update_displayname` and `update_avatar` say. The first
+sign-in after the suspension is lifted follows those settings again.
+
+If you set `registration.displayname_suffix`, a name you send through that
+API should include the suffix when it fits. Omitting it changes the name
+Tuwunel compares. Under `"if_matching"`, updates stop until the names match
+again. Under `"always"`, Tuwunel restores the suffix at the next sign-in
+if the provider sends a name with room for it.
+
+Tuwunel keeps a separate record of the last matching name and avatar for
+each identity linked to the account. An identity pairs the issuer with the
+subject (`sub`, the provider's identifier for the user). Tuwunel uses
+`issuer_url` as the issuer, except for GitHub, where it always uses
+`https://github.com/`. Two `[[global.identity_provider]]` tables that use
+the same issuer share a record for the same subject.
+
+Under `"if_matching"`, a second identity that supplies a different name
+leaves the first identity's name in place. If both use `"always"`, the
+most recent sign-in wins.
+
+If an admin, a trusted claim or adoption from a migrated database links
+an existing account to a provider, `"if_matching"` preserves the account's
+name and avatar. Each field starts following the provider when it first
+matches the provider's value.
+
+There's one exception. If the last sign-in through that provider predates
+these records, Tuwunel uses the claims from that sign-in as its starting
+point. An account without an avatar takes the provider's picture. This
+also applies to linked or adopted accounts that signed in that way.
+Tuwunel can't distinguish them from accounts the provider registered.
 
 ### URL overrides
 
@@ -94,6 +244,7 @@ them for non-standard or undiscoverable providers.
 |---|---|---|
 | `grant_session_duration` | `300` | Seconds the authorization session stays valid before expiring (default: 5 minutes). |
 | `check_cookie` | `true` | Verify the redirect cookie during the callback for CSRF protection. Disable only if a reverse proxy strips cookies. |
+| `check_id_token` | `true` | Check the subject, issue time, issuer, audience, authorized party, expiry and nonce of the ID token the provider returns at sign-in. Disable only for a provider whose ID token does not conform. |
 
 
 ## Configuring via environment variables
@@ -108,13 +259,13 @@ The variable name is built from three parts joined by `__` (double underscore):
 TUWUNEL_IDENTITY_PROVIDER__<index>__<FIELD>
 ```
 
-- **`TUWUNEL_IDENTITY_PROVIDER`** — fixed prefix that maps to the
+- `TUWUNEL_IDENTITY_PROVIDER` is the fixed prefix that maps to the
   `[[global.identity_provider]]` table array.
-- **`<index>`** — an arbitrary string (typically `0`, `1`, `2`, …) that groups
+- `<index>` is an arbitrary string (such as `0`, `1`, `2`) that groups
   variables belonging to the same provider. All variables sharing the same
   index are treated as a single `[[global.identity_provider]]` entry. Indexes
   are sorted lexicographically, so numeric indexes give a predictable order.
-- **`<FIELD>`** — the field name from the tables below, uppercased.
+- `<FIELD>` is the field name from the tables above, uppercased.
 
 Multiple providers are expressed by using different indexes:
 
@@ -123,21 +274,21 @@ Multiple providers are expressed by using different indexes:
 TUWUNEL_IDENTITY_PROVIDER__0__BRAND="github"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_ID="Ov23liYourGitHubClientId"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_SECRET="your_github_secret"
-TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/Ov23liYourGitHubClientId"
+TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/Ov23liYourGitHubClientId"
 
 # Second provider — Google (marked as default)
 TUWUNEL_IDENTITY_PROVIDER__1__BRAND="google"
 TUWUNEL_IDENTITY_PROVIDER__1__CLIENT_ID="123456789-abc.apps.googleusercontent.com"
 TUWUNEL_IDENTITY_PROVIDER__1__CLIENT_SECRET="GOCSPX-your_secret"
-TUWUNEL_IDENTITY_PROVIDER__1__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/123456789-abc.apps.googleusercontent.com"
+TUWUNEL_IDENTITY_PROVIDER__1__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/123456789-abc.apps.googleusercontent.com"
 TUWUNEL_IDENTITY_PROVIDER__1__DEFAULT="true"
 ```
 
-Every field listed in the tables below has a matching environment variable. For
+Every field listed in the tables above has a matching environment variable. For
 example, `trusted = true` in TOML becomes
 `TUWUNEL_IDENTITY_PROVIDER__0__TRUSTED="true"`.
 
-## Example configurartions
+## Example configurations
 
 ### GitHub
 
@@ -146,7 +297,7 @@ example, `trusted = true` in TOML becomes
 brand = "GitHub"
 client_id = "Ov23liYourGitHubClientId"
 client_secret = "your_github_client_secret"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/Ov23liYourGitHubClientId"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/Ov23liYourGitHubClientId"
 ```
 
 GitHub's `issuer_url` and `base_path` are pre-configured. `client_id` doubles
@@ -159,7 +310,7 @@ as the provider ID in the callback URL.
 brand = "Google"
 client_id = "123456789-abc.apps.googleusercontent.com"
 client_secret = "GOCSPX-your_secret"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/123456789-abc.apps.googleusercontent.com"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/123456789-abc.apps.googleusercontent.com"
 ```
 
 ### Self-hosted Keycloak
@@ -170,13 +321,15 @@ brand = "Keycloak"
 client_id = "tuwunel"
 client_secret = "your_keycloak_secret"
 issuer_url = "https://sso.example.com/realms/myrealm"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/tuwunel"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/tuwunel"
 trusted = true
 ```
 
 With `trusted = true`, users whose Keycloak username matches an existing Matrix
-localpart are granted access to that account. Only use `trusted` when you
-control the identity provider.
+localpart are granted access to that account. This does not apply when the
+`registration.forbidden_usernames` setting matches that localpart or an
+appservice reserves it. Only use `trusted` when you control the identity
+provider.
 
 ### Matrix Authentication Service (MAS)
 
@@ -186,7 +339,7 @@ brand = "MAS"
 client_id = "01J44Q10GR4AMTFZEEF936DTCM"
 client_secret = "<client_secret>"
 issuer_url = "https://auth.example.com"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 ```
 
 MAS attaches as an upstream provider; Tuwunel remains its own next-generation
@@ -210,7 +363,9 @@ Marking the provider as trusted then inverts Tuwunel's normal logic: instead
 of registering a new account when it finds no existing match, it looks for an
 existing Matrix account whose localpart equals the `sub` value and grants
 access to it. The result is that logging in through the provider seamlessly
-picks up the user's existing account:
+picks up the user's existing account. A localpart an appservice reserves is
+never matched this way, though an identity already linked to such an account
+still signs in to it:
 
 ```toml
 [[global.identity_provider]]
@@ -235,16 +390,17 @@ such as GitHub and Google must never be trusted.
 
 #### Admin-approved association for untrusted providers
 
-When the provider is not trusted — a public service such as GitHub or Google
-where `trusted = true` would be unsafe — you can still link an existing
+When the provider is not trusted, such as a public service like GitHub or
+Google where `trusted = true` would be unsafe, you can still link an existing
 Matrix account to a specific provider identity by having an admin pre-approve
 the connection before the user's next login.
 
 The admin command registers a set of claims to watch for from that provider.
 When the user next authenticates, Tuwunel checks the claims returned by the
-provider against any pending approvals. If every claim in the approval matches
-what the provider returns, the accounts are linked and the approval is
-consumed.
+provider against any pending approvals. An approval matches when every claim
+in it equals what the provider returns. If exactly one approval matches and
+the sign-in can use it, the accounts are linked and the approval is consumed,
+unless that provider identity is already linked to an account.
 
 ```
 !admin query oauth associate <provider_id> @alice:example.com \
@@ -253,17 +409,60 @@ consumed.
 
 Specify whichever claims uniquely identify the user on that provider. `sub`
 is the most reliable because every OIDC provider guarantees it is stable and
-unique per user.
+unique per user. An approval can name `sub`, `preferred_username`, `username`,
+`nickname`, `name`, `given_name`, `family_name`, `email`, `avatar_url` and
+`picture`. The command refuses any other claim, such as `email_verified` or
+`login`, which no sign-in can match, before `--force` deletes any session.
 
-**Pending approvals are held in memory, not the database.** The affected user
-must complete their login before the server is restarted, or the command must
-be run again.
+An approval that names an `email` claim works only when the provider vouches
+for the address, by the same rule that decides whether a [new account takes
+the address](#user-id-mapping). Without that, the sign-in is refused and the
+approval stays. The value must equal what the provider sends, letter case
+included. If your provider does not vouch for addresses, approve on `sub`
+instead.
 
-`query oauth adopt <provider>` creates durable subject associations in bulk
-for a database migrated from a Conduit-family fork. The configured provider
-must use the same issuer and subject space as the source database. If the
-source ever changed providers, do not use the bulk command; associate each
-user individually.
+Running the command again for the same user and provider replaces the earlier
+approval.
+
+A user can change some claims at the provider, such as `preferred_username`,
+`username`, `nickname` and `name`. Do not use them as an approval's only
+claims, because anyone who sets the same value at that provider can present
+them.
+
+An approval links one sign-in only. Once it is used, a later sign-in with the
+same claims is treated like any other unlinked identity.
+
+Tuwunel picks the account for a sign-in from the first of these that applies:
+
+1. When providers authorize in sequence (several `default = true` providers,
+   or `single_sso = true`), each provider after the first takes the account
+   chosen before it. Its identity is then linked to that account, even if it
+   was linked to another one. The sequence moves forward from the provider it
+   started at, in [provider order](#multiple-providers).
+2. An identity that is already linked keeps its account.
+3. A pending approval that matches the sign-in.
+4. Otherwise, the provider's claims, as described in
+   [How Tuwunel derives Matrix user IDs from claims](#how-tuwunel-derives-matrix-user-ids-from-claims).
+
+Pending approvals stay in place in the first two cases. They also stay when a
+sign-in matches approvals for more than one account, or matches a single
+approval that names an `email` claim the provider does not vouch for. Tuwunel
+refuses both of those sign-ins with `M_FORBIDDEN`.
+
+To withdraw a wrong approval, run
+`!admin query oauth delete @user:example.com --force` for that account. This
+also deletes all of that user's OAuth sessions and withdraws their pending
+approvals at every provider.
+
+**Pending approvals are held in memory, not the database.** An approval lapses
+24 hours after the command is run, and a restart clears every approval. The
+affected user must complete their login within that window, or the command
+must be run again.
+
+After a supported database migration, stored provider mappings can be adopted
+in bulk from the source database. This one-time procedure has additional safety
+requirements and must be completed before migrated users sign in. See
+[Migrating Databases](migrating.md).
 
 ### How Tuwunel derives Matrix user IDs from claims
 
@@ -284,24 +483,47 @@ it is typically an opaque identifier rather than a human-readable name. It is
 only consulted when explicitly listed in `userid_claims`, where it always
 takes precedence over every other claim regardless of list order.
 
-If none of these five claims appear in the userinfo response, or if every
-derived candidate is already taken by another account, Tuwunel falls back to
-a randomly generated localpart. This fallback is controlled by
-`unique_id_fallbacks`, which defaults to `true`. On private servers where
-silent random assignment is unacceptable, set it to `false` — Tuwunel will
-return an error instead.
+A candidate is skipped, under a trusted provider too, when it is neither a
+valid localpart nor a user ID on this server, when
+`registration.forbidden_usernames` matches its localpart, or when an
+appservice reserves it: the appservice's own sender user, or any user in its
+exclusive user namespace. Otherwise a candidate naming no account is accepted
+for a new account, and one naming an existing account is accepted only by a
+trusted provider, which grants that account. The `email` candidate names an
+existing account only when that provider does not report the address
+unverified (`email_verified` false); otherwise it is skipped. It uses only the
+part before the `@`, so an address at any domain names the same localpart:
+unless the provider restricts which addresses its users can hold, set
+`userid_claims` to a list that leaves out `email` (an empty list allows every
+claim).
+
+A provider of brand `appleoidc` reads its claims from the ID token, which
+carries no names, so Tuwunel copies the address's localpart into
+`preferred_username` and `username`, and those two name an existing account
+only as `email` would. To keep the address out of such a provider's account
+names, set a list that leaves out all three, such as `["sub"]`.
+
+When no claim is accepted, Tuwunel falls back to a localpart derived from the
+provider identity, the same one on every sign-in. That last candidate is
+checked like the others: when it is skipped too, or names an account this
+identity cannot claim, the sign-in fails with `M_USER_IN_USE`.
+`unique_id_fallbacks`, which defaults to `true`, controls whether a new account
+may be created at that localpart. On private servers where silent
+identity-derived usernames are unacceptable, set it to `false`, and Tuwunel
+returns an error instead of creating one.
 
 **Make sure user profiles on your identity provider contain at least one of
 the five claims above.** If a profile has none of them, Tuwunel has nothing
-to work with and will resort to the random fallback. The safest choice is to
-ensure `preferred_username` is populated on every account, as it is the
-first claim Tuwunel checks and tends to hold a recognisable, human-readable
-name that also makes a reasonable Matrix localpart.
+to work with and will resort to the identity-derived fallback. The safest
+choice is to ensure `preferred_username` is populated on every account, as it
+is the first claim Tuwunel checks and tends to hold a recognisable,
+human-readable name that also makes a reasonable Matrix localpart.
 
-The `userid_claims` field lets you restrict which claims Tuwunel considers
-and in what order. For example, to use only `preferred_username` and fall
-back to the local part of the email address, and never silently generate a
-random ID:
+The `userid_claims` field lets you restrict which claims Tuwunel considers.
+It still tries them in the order above, whatever their order in the list. For
+example, to use only `preferred_username` and fall
+back to the local part of the email address, and never silently create an
+account at an identity-derived ID:
 
 ```toml
 userid_claims = ["preferred_username", "email"]
@@ -310,7 +532,7 @@ unique_id_fallbacks = false
 
 Listing `"sub"` anywhere in `userid_claims` elevates it to the highest
 priority, overriding all other entries. The special value `"unique"` used
-alone instructs Tuwunel to always generate a unique random localpart and
+alone instructs Tuwunel to always use the identity-derived localpart and
 never attempt to derive one from claims at all.
 
 ### Registration hints for OAuth-aware clients
@@ -362,8 +584,14 @@ client_id = "google_client_id"
 # ...
 ```
 
-If no provider is explicitly `default` and exactly one is configured, it
-becomes the implicit default.
+If no provider is marked `default`, the first provider handles that redirect.
+
+Providers are ordered by key, compared as text rather than as numbers. In the
+configuration file, an entry's key is its position among the
+`[[global.identity_provider]]` entries, counted from `0`. With
+[environment variables](#configuring-via-environment-variables), it is the
+`<index>`. So with eleven or more entries, the eleventh (`10`) comes before
+the third (`2`).
 
 ## Global SSO options
 
@@ -371,7 +599,7 @@ These top-level options control how SSO providers are presented to clients.
 
 | Option | Default | Description |
 |---|---|---|
-| `single_sso` | `false` | **(Experimental)** Replace the provider list with a single "Sign in with single sign-on" button at `/_matrix/client/v3/login/sso/redirect`. All providers are attempted in sequence and all must succeed. |
+| `single_sso` | `false` | **(Experimental)** Replace the provider list with a single "Sign in with single sign-on" button at `/_matrix/client/v3/login/sso/redirect`. Providers are attempted in sequence, starting at the default provider and moving forward in [provider order](#multiple-providers), and all must succeed. Providers that come before the default in that order are not attempted. |
 | `sso_custom_providers_page` | `false` | Replace the provider list with a single button and expect a reverse proxy to intercept `/_matrix/client/v3/login/sso/redirect` and serve a custom provider-selection page. Each entry on that page should link to `/_matrix/client/v3/login/sso/redirect/<client_id>`. |
 | `oidc_aware_preferred` | `false` | Advertise OIDC as the preferred login method (MSC3824). Clients that support next-gen auth will present it as the only option. |
 
@@ -386,10 +614,10 @@ These admin room commands help manage OAuth state:
 | `!admin query oauth list-sessions [--user @user:example.com]` | List `session_id`, optionally filtered by user. |
 | `!admin query oauth show-provider <provider_id>` | Show the active configuration for a provider. |
 | `!admin query oauth show-user @user:example.com` | Show OAuth sessions for a user. |
-| `!admin query oauth associate <provider_id> @user:example.com --claim key=value` | Associate an existing Matrix account with future OAuth claims from a provider. Useful for onboarding existing users to SSO. |
-| `!admin query oauth adopt <provider_id>` | Adopt provider subjects from a migrated database. |
+| `!admin query oauth associate <provider_id> @user:example.com --claim key=value` | Associate an existing Matrix account with future OAuth claims from a provider. Useful for onboarding existing users to SSO. A key is one of `sub`, `preferred_username`, `username`, `nickname`, `name`, `given_name`, `family_name`, `email`, `avatar_url` or `picture` ([details](#admin-approved-association-for-untrusted-providers)). |
+| `!admin query oauth adopt <provider_id>` | Adopt stored provider mappings in bulk after a supported database migration. See [Migrating Databases](migrating.md). |
 | `!admin query oauth revoke <session_id\|@user:example.com>` | Revoke tokens for a session or all sessions of a user. |
-| `!admin query oauth delete <session_id\|@user:example.com>` | Remove OAuth state entirely (destructive). |
+| `!admin query oauth delete <session_id\|@user:example.com>` | Remove OAuth state entirely (destructive). Given a user, it also withdraws their pending approvals. Requires the `force` option. |
 
 ## Protocol flow reference
 
@@ -399,6 +627,20 @@ These admin room commands help manage OAuth state:
    `/_matrix/client/v3/login/sso/redirect/<client_id>`.
 3. Tuwunel redirects the user to the provider's authorization endpoint.
 4. The provider authenticates the user and redirects back to
-   `/_matrix/client/unstable/login/sso/callback/<client_id>`.
+   `/_tuwunel/sso/callback/<client_id>`.
 5. Tuwunel exchanges the code for tokens, fetches user claims, maps them to a
-   Matrix user ID, and issues a login token back to the client.
+   Matrix user ID, and issues a login token back to the client. Tuwunel's own
+   sign-in pages, and destinations matching
+   [`oidc_registration_allowed_redirect_hosts` or `authentication.oidc.approved_redirect_hosts`](oidc-server.md#dynamic-registration-controls),
+   continue directly. Every other destination, including other addresses on the
+   server's own origin, asks the user to confirm it first.
+
+> [!WARNING]
+> Never serve content that untrusted users can script from the homeserver's own
+> origin. The confirmation page cannot protect a sign-in from script running
+> there.
+
+The public SSO redirect endpoint ignores `loginToken`. Provider chains carry
+the authenticated account internally and require the browser grant cookie at
+every chained step, even when ordinary single-provider cookie checks are
+disabled for that provider.

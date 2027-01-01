@@ -1,4 +1,5 @@
 mod appservice;
+#[cfg(feature = "jwt_login")]
 pub(crate) mod jwt;
 mod ldap;
 mod logout;
@@ -8,23 +9,37 @@ mod sso;
 mod token;
 
 use axum::extract::State;
-use ruma::api::client::session::{
-	get_login_types::{
-		self,
-		v3::{
-			ApplicationServiceLoginType, IdentityProvider, JwtLoginType, LoginType,
-			PasswordLoginType, SsoLoginType, TokenLoginType,
+use ruma::{
+	UserId,
+	api::client::session::{
+		get_login_types::{
+			self,
+			v3::{
+				ApplicationServiceLoginType, IdentityProvider, JwtLoginType, LoginType,
+				PasswordLoginType, SsoLoginType, TokenLoginType,
+			},
+		},
+		login::{
+			self,
+			v3::{DiscoveryInfo, HomeserverInfo, LoginInfo},
 		},
 	},
-	login::{
-		self,
-		v3::{DiscoveryInfo, HomeserverInfo, LoginInfo},
-	},
 };
-use tuwunel_core::{Err, Result, info, utils::stream::ReadyExt};
-use tuwunel_service::users::device::generate_refresh_token;
+use tuwunel_core::{Err, Result, err, info, utils::stream::ReadyExt};
+use tuwunel_service::{
+	Services,
+	antispam::Login,
+	users::{LoginToken, NewDevice, device::generate_refresh_token},
+};
 
-use self::{ldap::ldap_login, password::password_login};
+#[cfg(feature = "jwt_login")]
+use self::jwt::handle_login as jwt_handle_login;
+use self::{
+	appservice::handle_login as appservice_handle_login,
+	ldap::ldap_login,
+	password::{handle_login as password_handle_login, password_login},
+	token::handle_login as token_handle_login,
+};
 pub(crate) use self::{
 	logout::{logout_all_route, logout_route},
 	refresh::refresh_token_route,
@@ -35,7 +50,7 @@ pub(crate) use self::{
 	token::login_token_route,
 };
 use super::TOKEN_LENGTH;
-use crate::{ClientIp, Ruma};
+use crate::{ClientIp, Ruma, RumaInline, UserAgent};
 
 /// # `GET /_matrix/client/v3/login`
 ///
@@ -45,23 +60,26 @@ use crate::{ClientIp, Ruma};
 pub(crate) async fn get_login_types_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	_body: Ruma<get_login_types::v3::Request>,
+	_body: RumaInline<get_login_types::v3::Request>,
 ) -> Result<get_login_types::v3::Response> {
-	let get_login_token = services.config.login_via_existing_session;
+	let get_login_token = services
+		.config
+		.authentication
+		.login
+		.via_existing_session;
 
-	let list_idps = !services.config.sso_custom_providers_page && !services.config.single_sso;
+	let list_idps = services.config.lists_identity_providers();
 
 	let identity_providers: Option<Vec<_>> = list_idps.then(|| {
 		services
 			.config
 			.identity_provider
 			.values()
-			.cloned()
 			.map(|config| IdentityProvider {
 				id: config.id().to_owned(),
-				brand: Some(config.brand.clone().into()),
-				icon: config.icon,
-				name: config.name.unwrap_or(config.brand),
+				brand: Some(config.brand.as_str().into()),
+				icon: config.icon.clone(),
+				name: config.display_name().to_owned(),
 			})
 			.collect()
 	});
@@ -76,21 +94,26 @@ pub(crate) async fn get_login_types_route(
 
 	let password = services
 		.config
-		.login_with_password
+		.authentication
+		.login
+		.with_password
 		.then(|| LoginType::Password(PasswordLoginType::default()));
 
 	let sso = show_sso.then(|| {
+		let oauth_aware_preferred = services
+			.config
+			.authentication
+			.login
+			.oidc_aware_preferred;
+
 		LoginType::Sso(SsoLoginType {
 			identity_providers: identity_providers.unwrap_or_default(),
-			oauth_aware_preferred: services.config.oidc_aware_preferred,
+			oauth_aware_preferred,
 		})
 	});
 
-	let jwt = services
-		.config
-		.jwt
-		.enable
-		.then(|| LoginType::Jwt(JwtLoginType::default()));
+	let has_jwt = cfg!(feature = "jwt_login") && services.config.jwt.enable;
+	let jwt = has_jwt.then(|| LoginType::Jwt(JwtLoginType::default()));
 
 	let flows = [appservice, token, password, sso, jwt]
 		.into_iter()
@@ -106,7 +129,7 @@ pub(crate) async fn get_login_types_route(
 /// requests.
 ///
 /// - The user needs to authenticate using their password (or if enabled using a
-///   json web token)
+///   JSON Web Token)
 /// - If `device_id` is known: issues an additional access token for that device
 /// - If `device_id` is unknown: creates a new device
 /// - Returns access token that is associated with the user and device
@@ -114,46 +137,75 @@ pub(crate) async fn get_login_types_route(
 /// Note: You can use [`GET
 /// /_matrix/client/r0/login`](fn.get_supported_versions_route.html) to see
 /// supported login types.
-#[tracing::instrument(name = "login", skip_all, fields(%client, ?body.login_info))]
+#[tracing::instrument(
+	name = "login",
+	level = "debug",
+	skip_all,
+	fields(client = %client_ip),
+)]
 pub(crate) async fn login_route(
 	State(services): State<crate::State>,
-	ClientIp(client): ClientIp,
+	ClientIp(client_ip): ClientIp,
+	user_agent: UserAgent,
 	body: Ruma<login::v3::Request>,
 ) -> Result<login::v3::Response> {
-	// Validate login method
-	let user_id = match &body.login_info {
-		| LoginInfo::Password(info) if services.config.login_with_password =>
-			password::handle_login(&services, &body, info).await?,
-		| LoginInfo::Token(info) => token::handle_login(&services, &body, info).await?,
+	let LoginToken { user_id, idp_id } = match &body.login_info {
+		| LoginInfo::Token(info) => token_handle_login(&services, &body, info).await?,
+		#[cfg(feature = "jwt_login")]
 		| LoginInfo::Jwt(info) if services.config.jwt.enable =>
-			jwt::handle_login(&services, &body, info).await?,
+			jwt_handle_login(&services, &body, info)
+				.await?
+				.into(),
 		| LoginInfo::ApplicationService(info) =>
-			appservice::handle_login(&services, &body, info)?,
+			appservice_handle_login(&services, &body, info)?.into(),
+		| LoginInfo::Password(info) if services.config.authentication.login.with_password => {
+			let client = body
+				.rate_limit_ip
+				.map_err(|message| err!("{message}"))?;
+
+			password_handle_login(&services, &body, info, client)
+				.await?
+				.into()
+		},
 		| _ => {
-			return Err!(Request(Unknown(debug_warn!(
-				?body.login_info,
-				?body.json_body,
-				"Invalid or unsupported login type",
-			))));
+			return Err!(Request(Unknown(debug_warn!("Invalid or unsupported login type"))));
 		},
 	};
 
-	services.users.locked_check(&user_id).await?;
+	require_account_usable(&services, &user_id, &body.login_info).await?;
 
-	// Generate a new token for the device
+	let login = Login {
+		user_id: &user_id,
+		device_id: body.device_id.as_deref(),
+		initial_display_name: body.initial_device_display_name.as_deref(),
+		user_agent: user_agent.as_str(),
+		ip: client_ip,
+		auth_provider_id: idp_id.as_deref(),
+	};
+
+	let usable = require_account_usable(&services, &user_id, &body.login_info);
+
+	services
+		.antispam
+		.check_login_for_spam(login, usable)
+		.await?;
+
+	// Only another JWT extends an expiring session, so the issuer decides how long it lasts.
+	let expiring =
+		matches!(body.login_info, LoginInfo::Jwt(_)) && services.config.jwt.expire_access_token;
+
+	let refreshable = body.body.refresh_token && !expiring;
 	let (access_token, expires_in) = services
 		.users
-		.generate_access_token(body.body.refresh_token);
+		.generate_access_token(expiring || refreshable);
 
-	// Generate a new refresh_token if requested by client
-	let refresh_token = expires_in.is_some().then(generate_refresh_token);
+	let refresh_token = refreshable.then(generate_refresh_token);
 
-	// Determine if device_id was provided and exists in the db for this user
 	let device_id = if let Some(device_id) = &body.device_id
 		&& services
 			.users
 			.all_device_ids(&user_id)
-			.ready_any(|v| v == device_id)
+			.ready_any(|existing_device_id| existing_device_id == device_id)
 			.await
 	{
 		services
@@ -169,16 +221,18 @@ pub(crate) async fn login_route(
 
 		device_id.clone()
 	} else {
+		let new_device = NewDevice {
+			device_id: body.device_id.as_deref(),
+			access_token: Some(&access_token),
+			expires_in,
+			refresh_token: refresh_token.as_deref(),
+			initial_device_display_name: body.initial_device_display_name.as_deref(),
+			client_ip: Some(client_ip),
+		};
+
 		services
 			.users
-			.create_device(
-				&user_id,
-				body.device_id.as_deref(),
-				(Some(&access_token), expires_in),
-				refresh_token.as_deref(),
-				body.initial_device_display_name.as_deref(),
-				Some(client),
-			)
+			.create_device(&user_id, new_device)
 			.await?
 	};
 
@@ -186,7 +240,7 @@ pub(crate) async fn login_route(
 
 	let home_server = services.server.name.clone().into();
 
-	// send client well-known if specified so the client knows to reconfigure itself
+	// Send client well-known information when configured, so the client can reconfigure itself.
 	let well_known: Option<DiscoveryInfo> = services
 		.config
 		.well_known
@@ -206,4 +260,21 @@ pub(crate) async fn login_route(
 		expires_in,
 		refresh_token,
 	})
+}
+
+/// Refuses a login to a deactivated or locked account.
+///
+/// Appservice users are often passwordless, which reads as deactivated, so an
+/// appservice login checks only the lock.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn require_account_usable(
+	services: &Services,
+	user_id: &UserId,
+	info: &LoginInfo,
+) -> Result {
+	if !matches!(info, LoginInfo::ApplicationService(_)) {
+		services.users.deactivated_check(user_id).await?;
+	}
+
+	services.users.locked_check(user_id).await
 }

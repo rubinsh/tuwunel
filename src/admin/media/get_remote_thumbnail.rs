@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ruma::{Mxc, OwnedMxcUri, OwnedServerName};
 use tuwunel_core::Result;
-use tuwunel_service::media::Dim;
+use tuwunel_service::media::{Animate, Dim};
 
 use crate::admin_command;
 
@@ -21,8 +21,9 @@ pub(super) async fn get_remote_thumbnail(
 	let mut result = self
 		.services
 		.media
-		.fetch_remote_thumbnail(&mxc, server.as_deref(), timeout, &dim)
-		.await?;
+		.fetch_remote_thumbnail(&mxc, server.as_deref(), timeout, &dim, Animate::Allowed)
+		.await?
+		.media;
 
 	let len = result.content.len();
 	result.content.clear();

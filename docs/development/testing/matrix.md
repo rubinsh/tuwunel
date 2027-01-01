@@ -1,9 +1,10 @@
 # Build Matrix
 
 Tuwunel's CI tests a large combinatorial space of build configurations. The
-matrix has six independent dimensions. Not all combinations are valid or useful,
-so the bake configuration and workflow files apply exclusions to keep the total
-job count tractable.
+matrix has six independent dimensions, plus a linking mode that follows from the
+profile and the toolchain. Not all combinations are valid or useful, so the bake
+configuration and workflow files apply exclusions to keep the total job count
+tractable.
 
 
 ## Cargo Profiles
@@ -29,25 +30,29 @@ that nothing in the default code path accidentally depends on an optional featur
 
 #### `default`
 
-The feature set shipped to users in standard packages:
+The feature set of every published package. The release binaries and
+containers are also published as `logging` builds. It contains:
 
-`brotli_compression`, `element_hacks`, `gzip_compression`, `io_uring`,
-`jemalloc`, `jemalloc_conf`, `media_thumbnail`, `release_max_log_level`,
-`systemd`, `url_preview`, `zstd_compression`
+`brotli_compression`, `bzip2_compression`, `console`, `cpu_affinity`, `direct_tls`,
+`element_hacks`, `email`, `gcs_storage`, `gzip_compression`, `io_uring`,
+`jemalloc`, `jemalloc_conf`, `jwt_login`, `ldap`, `livekit`, `lz4_compression`,
+`markdown`, `mas`, `media_thumbnail`, `oidc`, `release_max_log_level`, `s3_storage`,
+`sentry_telemetry`, `synapse_admin`, `systemd`, `url_preview`, `zstd_compression`
 
 #### `logging`
 
-All of `default` (without `release_max_log_level`) plus features useful for
-development and diagnostics:
-
-`blurhashing`, `bzip2_compression`, `console`, `direct_tls`, `jemalloc_prof`,
-`jemalloc_stats`, `ldap`, `lz4_compression`, `perf_measurements`,
-`sentry_telemetry`, `tokio_console`, `tuwunel_mods`
+All of `default` without `release_max_log_level`, so release builds keep the
+debug and trace log levels.
 
 #### `all`
 
-Everything, including `release_max_log_level`. The most exhaustive compilation
-target; used for clippy, doc tests, and integration tests.
+Every Cargo feature: all of `default`, including `release_max_log_level`, plus
+`jemalloc_prof`, `jemalloc_stats`, `perf_measurements`, `tokio_console` and
+`tuwunel_mods`. This is the most exhaustive compilation target. CI uses it for
+clippy, doc tests and integration tests.
+
+The release binaries, containers and Debian and RPM packages include none of
+those five extra features. To use one, build Tuwunel yourself.
 
 > [!NOTE]
 > The feature `direct_tls` is always added to every build regardless of the
@@ -56,15 +61,19 @@ target; used for clippy, doc tests, and integration tests.
 
 ## Rust Toolchains
 
-| Toolchain key | Resolved to | Used for |
+| Toolchain | Version | Used for |
 |---|---|---|
-| `nightly` | The current nightly (or a specific nightly in CI) | Default for all builds; required for some flags and `rustfmt` options |
-| `stable` | The MSRV from `rust-toolchain.toml` | Release packages, Nix smoke test |
+| `nightly` | Current nightly unless CI pins a version | Default for `docker/bake.sh`. Some compiler flags and `rustfmt` options require nightly. |
+| `stable` | Current stable release unless CI pins a version | Release binaries, containers, Debian, RPM and Nix packages. CI also runs Clippy, unit, integration and smoke tests on stable. |
+| `msrv` | Minimum supported Rust version from `rust-toolchain.toml` | Clippy, unit and integration tests, and release smoke testing on `x86_64-v1-linux-gnu`. |
 
-The `bake.sh` script reads `rust-toolchain.toml` to resolve `stable` to the
-project's minimum supported Rust version, ensuring released binaries are always
-built against a pinned toolchain rather than whatever stable happens to be
-current. Nix additionally verifies this with a SHA256 check in `flake.nix`.
+The builder installs the current stable release when it builds the toolchain
+layer. Use `[ci clean-rust]` to refresh it. To pin a version in CI, set the
+`RUST_STABLE` or `RUST_NIGHTLY` repository variable. For `msrv`, `bake.sh`
+reads the version from `rust-toolchain.toml`.
+
+Nix takes its stable compiler from the locked `fenix` input. Update that input
+to advance the Nix toolchain.
 
 
 ## Rust Targets (Cross-compilation)
@@ -126,37 +135,51 @@ is tested:
 
 ## Linking Mode
 
-Static versus dynamic linking is selected automatically based on the profile and
-toolchain:
+For binary builds, including the RPM package, read the table from top to
+bottom. The first matching row determines how the build links its libraries.
 
-| Condition | Linking |
-|---|---|
-| `release` or `bench` profile with `stable` toolchain | Static (`-C relocation-model=static`, `+crt-static`) |
-| All other combinations | Dynamic (PIC, shared libc) |
+| Cargo profile | Rust toolchain | Linking |
+|---|---|---|
+| `release-native` | Requires `nightly` for its compiler flags | Static, tuned to the build host's CPU |
+| `release`, `release-debuginfo` or `bench` | Any | Static (`-C relocation-model=static`, `+crt-static`) |
+| Other, including `test` | `msrv` or `stable` | Static |
+| Other, including `test` | `nightly` | Dynamic (PIC, shared `libc`) |
+| Other | Any remaining toolchain | `rustc` defaults |
 
-Static linking produces fully portable binaries that run on any Linux system
-without matching library versions. Dynamic linking is used during development and
-testing because it produces faster incremental builds.
+A statically linked binary carries its libraries with it. The host still needs
+a compatible CPU. Dynamic linking speeds up incremental builds, for example
+when you use `nightly` with the `test` profile.
+
+The Debian package uses its own flags for every profile and toolchain. It uses
+position-independent code (PIC) and links glibc's `libc` and `libm`
+dynamically. It links `libstdc++` and any enabled compression and `io_uring`
+libraries statically.
 
 
 ## Matrix Combinations in Practice
 
-The CI does not test every possible combination — the cross-product of all
-dimensions would be in the thousands. Instead, each workflow job selects a slice
-of the matrix appropriate to its task:
+The table shows representative configurations. Each workflow starts with the
+selected matrix and excludes combinations. For example, Clippy skips the
+`bench` profile, and the smoke job skips `stable` and `msrv` for `test` builds.
 
 | Job | Profiles | Feature sets | Toolchains | CPU targets |
 |---|---|---|---|---|
-| `clippy` | test, release, bench | none, default, all | nightly, stable | v1 |
-| `unit` | test | all | nightly | v1 |
-| `bench` | bench | all | nightly | v3 |
-| `memcheck` | bench | all | nightly | v3 |
-| `smoke` | test, release | default, all | nightly | v1, v3 |
-| `rust-sdk-integ` | test, release | all | nightly | v1 |
-| `complement` | test, release | all | nightly | v1 |
-| `binary` (package) | release | default | stable | v1, v2, v3, v4, aarch64-v8 |
-| `container` (package) | release | default | stable | v3 |
-| `distro` (package) | release | default | stable | v1 |
+| `clippy` | `test`, `release`, `release-native` | `none`, `default`, `logging`, `all` | `nightly`, `msrv`, `stable` | `v1`, `aarch64-v8` |
+| `unit` | `test` | `all` | `nightly`, `msrv`, `stable` | `v1` |
+| `bench` | `bench` | `all` | `nightly` | `v3` |
+| `memcheck` | `bench` | `all` | `nightly` | `v3` |
+| `smoke` | `test`, `release`, `release-debuginfo`, `release-native` | `none`, `default`, `logging`, `all` | `nightly`, `msrv`, `stable` | `v1`, `v2`, `v3`, `aarch64-v8` |
+| `rust-sdk-integ` | `test`, `bench` | `all` | `nightly` | `v1`, `v3` |
+| `complement` | `test`, `bench` | `logging` | `nightly` | `v1`, `v3` |
+| `binary` (package) | `release`, `release-debuginfo` | `default`, `logging` | `stable` | `v1`, `v2`, `v3`, `aarch64-v8` |
+| `container` (package) | `release`, `release-debuginfo` | `default`, `logging` | `stable` | `v1`, `v2`, `v3`, `aarch64-v8` |
+| `distro` (package) | `release` | `default` | `stable` | `v1`, `v2`, `v3`, `aarch64-v8` |
 
-The `test.yml` workflow embeds about 51 explicit exclusions to remove
-combinations that are redundant, impossible, or not worth the resource cost.
+Some jobs run only on some branches. `smoke` runs only on `main` and `test`.
+The package jobs run on `main`, `test` and version tags, and `binary` also
+runs for pull requests. `aarch64-v8` builds need an ARM64 runner, which only
+`main`, `test` and version tags get.
+
+The package rows also leave some combinations out. Only `v1` and `aarch64-v8`
+get `logging` builds. Only `v1` gets a `release-debuginfo` build, as a
+binary and a Docker image but not an OCI image. The Nix package is built for `v1` only.

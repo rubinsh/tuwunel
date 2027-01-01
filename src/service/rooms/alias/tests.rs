@@ -1,0 +1,621 @@
+use std::{io::ErrorKind as IoErrorKind, mem::discriminant, sync::Arc};
+
+use futures::{StreamExt, TryStreamExt};
+use http::{Response, StatusCode};
+use ruma::{
+	OwnedEventId, OwnedRoomAliasId, RoomAliasId, RoomId, UserId,
+	api::{
+		EndpointError,
+		error::{Error as RumaError, ErrorKind},
+	},
+	events::{StateEventType, room::member::MembershipState},
+	owned_server_name, room_alias_id, room_id, server_name, user_id,
+};
+use serde_json::{Value as JsonValue, json};
+use tuwunel_core::{
+	Error, Result,
+	config::Figment,
+	err,
+	smallvec::SmallVec,
+	utils::{IterStream, random_string, result::NotFound, stream::WidebandExt},
+};
+
+use super::{Service, gateway_error};
+use crate::{
+	Services,
+	resolver::{cache::CachedDest, fed::FedDest},
+	test_utils::{
+		fixture, membership_update, pdu_json, save_room_state, store_outlier, with_state_key,
+	},
+};
+
+type Aliases = SmallVec<[OwnedRoomAliasId; 2]>;
+
+const FORBIDDEN_BODY: &str = r#"{"errcode": "M_FORBIDDEN", "error": "Not allowed."}"#;
+const UNKNOWN_BODY: &str = r#"{"errcode": "M_UNKNOWN", "error": "Internal error."}"#;
+const INCOMPATIBLE_BODY: &str = r#"{"errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "Unsupported version", "room_version": "11"}"#;
+
+/// A moderator removes the room's aliases only while joined.
+///
+/// Their power entry outlasts their membership, a moderator who never joined is
+/// refused as well, and the alias owner removes the alias without ever joining.
+#[tokio::test]
+async fn room_authority_requires_membership_but_alias_ownership_does_not() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = room_id!("!room:localhost");
+	let alias = room_alias_id!("#local:localhost");
+	let owner = user_id!("@owner:localhost");
+	let creator = user_id!("@creator:localhost");
+	let moderator = user_id!("@moderator:localhost");
+	let absent = user_id!("@absent:localhost");
+	let power_levels = json!({
+		"users": { creator.as_str(): 100, moderator.as_str(): 50, absent.as_str(): 50 },
+		"events": { "m.room.canonical_alias": 50 },
+	});
+
+	let events = [
+		(StateEventType::RoomCreate, json!({ "room_version": "11" })),
+		(StateEventType::RoomPowerLevels, power_levels),
+	];
+
+	seed_room(services, room, creator, events).await?;
+
+	services.alias.set_alias_by(alias, room, owner)?;
+
+	let can_remove = async |user: &UserId| {
+		services
+			.alias
+			.user_can_remove_alias(alias, user)
+			.await
+	};
+
+	transition(services, room, moderator, MembershipState::Join).await?;
+	assert!(can_remove(moderator).await?, "a joined moderator could not remove the alias");
+
+	transition(services, room, moderator, MembershipState::Leave).await?;
+	assert!(!can_remove(moderator).await?, "a moderator who left removed the alias");
+
+	let power_levels = services
+		.state_accessor
+		.get_power_levels(room)
+		.await?;
+
+	assert!(
+		power_levels.user_can_send_state(moderator, StateEventType::RoomCanonicalAlias),
+		"the moderator who left lost their power entry",
+	);
+
+	assert!(!can_remove(absent).await?, "a moderator who never joined removed the alias");
+	assert!(can_remove(owner).await?, "the alias owner could not remove the alias");
+
+	Ok(())
+}
+
+/// A joined member removes an alias only at the room's canonical alias level.
+///
+/// The room raises that level to 75, so a joined moderator at 50, enough for the
+/// default level, is refused. A stranger who never joined is refused as well.
+#[tokio::test]
+async fn joined_members_need_the_canonical_alias_level() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = room_id!("!room:localhost");
+	let alias = room_alias_id!("#local:localhost");
+	let owner = user_id!("@owner:localhost");
+	let creator = user_id!("@creator:localhost");
+	let member = user_id!("@member:localhost");
+	let moderator = user_id!("@moderator:localhost");
+	let senior = user_id!("@senior:localhost");
+	let stranger = user_id!("@stranger:localhost");
+	let power_levels = json!({
+		"users": { creator.as_str(): 100, moderator.as_str(): 50, senior.as_str(): 75 },
+		"events": { "m.room.canonical_alias": 75 },
+	});
+
+	let events = [
+		(StateEventType::RoomCreate, json!({ "room_version": "11" })),
+		(StateEventType::RoomPowerLevels, power_levels),
+	];
+
+	seed_room(services, room, creator, events).await?;
+
+	services.alias.set_alias_by(alias, room, owner)?;
+
+	for user in [member, moderator, senior] {
+		transition(services, room, user, MembershipState::Join).await?;
+	}
+
+	let can_remove = async |user: &UserId| {
+		services
+			.alias
+			.user_can_remove_alias(alias, user)
+			.await
+	};
+
+	assert!(!can_remove(member).await?, "a joined member with no power removed the alias");
+	assert!(
+		!can_remove(moderator).await?,
+		"a joined member below the level removed the alias"
+	);
+	assert!(
+		can_remove(senior).await?,
+		"a joined member at the level could not remove the alias"
+	);
+	assert!(!can_remove(stranger).await?, "a stranger removed the alias");
+
+	Ok(())
+}
+
+/// The alias owner removes the alias whatever their membership.
+///
+/// Ownership does not rest on membership, so neither a leave nor a ban takes
+/// the owner's removal away.
+#[tokio::test]
+async fn alias_owner_removes_after_leaving_and_after_a_ban() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = room_id!("!room:localhost");
+	let alias = room_alias_id!("#local:localhost");
+	let owner = user_id!("@owner:localhost");
+	let creator = user_id!("@creator:localhost");
+
+	let events = [(StateEventType::RoomCreate, json!({ "room_version": "11" }))];
+
+	seed_room(services, room, creator, events).await?;
+
+	services.alias.set_alias_by(alias, room, owner)?;
+
+	for membership in [MembershipState::Join, MembershipState::Leave, MembershipState::Ban] {
+		transition(services, room, owner, membership.clone()).await?;
+
+		let allowed = services
+			.alias
+			.user_can_remove_alias(alias, owner)
+			.await?;
+
+		assert!(allowed, "the owner could not remove the alias after a {membership:?}");
+	}
+
+	Ok(())
+}
+
+/// A room creator removes the room's aliases only while joined.
+///
+/// Version 11 grants the create event's sender power by default, and version 12
+/// makes every listed creator's power permanent, so its case acts as an
+/// additional creator; in both, leaving ends the creator's use of that power.
+#[tokio::test]
+async fn creator_power_over_aliases_requires_membership() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let owner = user_id!("@owner:localhost");
+	let creator = user_id!("@creator:localhost");
+	let cocreator = user_id!("@cocreator:localhost");
+	let v12 = json!({ "room_version": "12", "additional_creators": [cocreator] });
+	let rooms = [("11", creator, json!({ "room_version": "11" })), ("12", cocreator, v12)];
+
+	for (version, actor, create) in rooms {
+		let room = RoomId::parse(format!("!v{version}:localhost"))?;
+		let alias = RoomAliasId::parse(format!("#v{version}:localhost"))?;
+		let events = [(StateEventType::RoomCreate, create)];
+
+		seed_room(services, &room, creator, events).await?;
+
+		services
+			.alias
+			.set_alias_by(&alias, &room, owner)?;
+
+		let can_remove = async || {
+			services
+				.alias
+				.user_can_remove_alias(&alias, actor)
+				.await
+		};
+
+		transition(services, &room, actor, MembershipState::Join).await?;
+		assert!(can_remove().await?, "a joined v{version} creator could not remove the alias");
+
+		transition(services, &room, actor, MembershipState::Leave).await?;
+		assert!(!can_remove().await?, "a v{version} creator who left removed the alias");
+	}
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn selective_deletion_preserves_other_aliases() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let service = &fixture.services.alias;
+	let room = room_id!("!room:localhost");
+	let other = room_id!("!other:localhost");
+	let removed = room_alias_id!("#removed:localhost");
+	let survivor = room_alias_id!("#survivor:localhost");
+	let unrelated = room_alias_id!("#unrelated:localhost");
+	let alice = user_id!("@alice:localhost");
+	let bob = user_id!("@bob:localhost");
+
+	service.set_alias_by(removed, room, alice)?;
+	service.set_alias_by(survivor, room, bob)?;
+	service.set_alias_by(unrelated, other, alice)?;
+	listing(service, room, &[removed, survivor]).await;
+	listing(service, other, &[unrelated]).await;
+	present(service, removed, room, alice).await?;
+	present(service, survivor, room, bob).await?;
+	present(service, unrelated, other, alice).await?;
+	assert_eq!(service.remove_alias(removed).await?, room);
+	listing(service, room, &[survivor]).await;
+	listing(service, other, &[unrelated]).await;
+	absent(service, removed).await?;
+	present(service, survivor, room, bob).await?;
+	present(service, unrelated, other, alice).await?;
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn last_alias_and_missing_deletions_preserve_other_rooms() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let service = &fixture.services.alias;
+	let room = room_id!("!room:localhost");
+	let other = room_id!("!other:localhost");
+	let last = room_alias_id!("#last:localhost");
+	let unrelated = room_alias_id!("#unrelated:localhost");
+	let never = room_alias_id!("#never:localhost");
+	let creator = user_id!("@creator:localhost");
+
+	service.set_alias_by(last, room, creator)?;
+	service.set_alias_by(unrelated, other, creator)?;
+	listing(service, room, &[last]).await;
+	listing(service, other, &[unrelated]).await;
+	present(service, last, room, creator).await?;
+	present(service, unrelated, other, creator).await?;
+	assert_eq!(service.remove_alias(last).await?, room);
+	listing(service, room, &[]).await;
+	absent(service, last).await?;
+
+	for missing in [last, never] {
+		let error = service
+			.remove_alias(missing)
+			.await
+			.expect_err("missing alias must reject deletion");
+
+		assert_eq!(error.kind(), ErrorKind::NotFound);
+		listing(service, room, &[]).await;
+		listing(service, other, &[unrelated]).await;
+		absent(service, missing).await?;
+		present(service, unrelated, other, creator).await?;
+	}
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn deleted_alias_can_be_recreated_in_another_room() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let service = &fixture.services.alias;
+	let room = room_id!("!room:localhost");
+	let other = room_id!("!other:localhost");
+	let moved = room_alias_id!("#moved:localhost");
+	let unrelated = room_alias_id!("#unrelated:localhost");
+	let alice = user_id!("@alice:localhost");
+	let bob = user_id!("@bob:localhost");
+
+	service.set_alias_by(moved, room, alice)?;
+	service.set_alias_by(unrelated, other, alice)?;
+	listing(service, room, &[moved]).await;
+	listing(service, other, &[unrelated]).await;
+	present(service, moved, room, alice).await?;
+	present(service, unrelated, other, alice).await?;
+	assert_eq!(service.remove_alias(moved).await?, room);
+	listing(service, room, &[]).await;
+	absent(service, moved).await?;
+	service.set_alias_by(moved, other, bob)?;
+	listing(service, room, &[]).await;
+	listing(service, other, &[moved, unrelated]).await;
+	present(service, moved, other, bob).await?;
+	present(service, unrelated, other, alice).await?;
+	assert_eq!(service.remove_alias(moved).await?, other);
+	listing(service, room, &[]).await;
+	listing(service, other, &[unrelated]).await;
+	absent(service, moved).await?;
+	present(service, unrelated, other, alice).await?;
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn deletion_removes_every_matching_legacy_row() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let service = &fixture.services.alias;
+	let room = room_id!("!room:localhost");
+	let duplicated = room_alias_id!("#duplicated:localhost");
+	let survivor = room_alias_id!("#survivor:localhost");
+	let creator = user_id!("@creator:localhost");
+
+	service.set_alias_by(duplicated, room, creator)?;
+	// Reassignment reproduces legacy duplicate reverse rows.
+	service.set_alias_by(duplicated, room, creator)?;
+	service.set_alias_by(survivor, room, creator)?;
+	listing(service, room, &[duplicated, duplicated, survivor]).await;
+	present(service, duplicated, room, creator).await?;
+	present(service, survivor, room, creator).await?;
+	assert_eq!(service.remove_alias(duplicated).await?, room);
+	listing(service, room, &[survivor]).await;
+	absent(service, duplicated).await?;
+	present(service, survivor, room, creator).await?;
+
+	Ok(())
+}
+
+#[test]
+fn gateway_error_keeps_answers_and_refusals() {
+	let refused = err!(Request(Forbidden("Federation is disabled.")));
+	let shutdown = Error::Io(IoErrorKind::Interrupted.into());
+
+	let remote_refusal = remote_answer(StatusCode::FORBIDDEN, FORBIDDEN_BODY);
+	let remote_failure = remote_answer(StatusCode::INTERNAL_SERVER_ERROR, UNKNOWN_BODY);
+	let proxy_not_found = remote_answer(StatusCode::NOT_FOUND, "<html>Not Found</html>");
+
+	passes_through(refused, StatusCode::FORBIDDEN);
+	passes_through(shutdown, StatusCode::SERVICE_UNAVAILABLE);
+	passes_through(remote_refusal, StatusCode::FORBIDDEN);
+	passes_through(remote_failure, StatusCode::INTERNAL_SERVER_ERROR);
+	passes_through(proxy_not_found, StatusCode::NOT_FOUND);
+}
+
+/// A remote's 404 with a JSON body answers as our own not found.
+///
+/// The remote's errcode and text are dropped when the errcode is missing, is
+/// `M_NOT_FOUND`, or is one we do not relay.
+#[test]
+fn gateway_error_answers_a_remote_404_as_not_found() {
+	let bodies = [
+		r#"{"errcode": "M_NOT_FOUND", "error": "Room alias not found."}"#,
+		UNKNOWN_BODY,
+		r#"{"errcode": "M_UNRECOGNIZED", "error": "Unrecognized request"}"#,
+		r#"{"error": "No such alias"}"#,
+	];
+
+	for body in bodies {
+		let error = gateway_error(
+			server_name!("remote.example"),
+			remote_answer(StatusCode::NOT_FOUND, body),
+		);
+
+		assert!(matches!(error, Error::Request(ErrorKind::NotFound, ..)), "{error:?}");
+		assert_eq!(error.status_code(), StatusCode::NOT_FOUND, "{error:?}");
+		assert_eq!(error.client_body().message, "M_NOT_FOUND: Room with alias not found.");
+	}
+}
+
+/// A remote's 404 under an errcode we relay keeps that errcode.
+///
+/// Such a 404 is a refusal or a room-version error, not the alias's absence,
+/// so it passes through as before instead of reading as not found.
+#[test]
+fn gateway_error_keeps_a_relayed_404() {
+	let refused = remote_answer(StatusCode::NOT_FOUND, FORBIDDEN_BODY);
+	let incompatible = remote_answer(StatusCode::NOT_FOUND, INCOMPATIBLE_BODY);
+	let refused = gateway_error(server_name!("remote.example"), refused);
+	let incompatible = gateway_error(server_name!("remote.example"), incompatible);
+
+	assert!(matches!(refused.client_body().kind, ErrorKind::Forbidden), "{refused:?}");
+	assert!(
+		matches!(incompatible.client_body().kind, ErrorKind::IncompatibleRoomVersion(_)),
+		"{incompatible:?}"
+	);
+
+	for error in [refused, incompatible] {
+		assert!(matches!(error, Error::Federation(..)), "{error:?}");
+		assert_eq!(error.status_code(), StatusCode::NOT_FOUND, "{error:?}");
+	}
+}
+
+#[test]
+fn gateway_error_reports_a_resolver_failure() { reports_a_gateway(err!("DNS error")); }
+
+#[test]
+fn gateway_error_reports_an_unusable_answer() {
+	reports_a_gateway(err!(BadServerResponse(
+		"Server returned bad 200 response: missing field `room_id`"
+	)));
+
+	reports_a_gateway(err!(BadServerResponse("Response body exceeds the 1 byte limit")));
+}
+
+/// A server the IP range denylist covers is refused as forbidden.
+///
+/// Both a denied name and a name whose cached route is denied are refused
+/// before any request is sent.
+#[tokio::test]
+async fn denied_alias_server_is_refused() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let logical = server_name!("logical.example");
+	let address = "10.0.0.1:8448"
+		.parse()
+		.expect("test socket parses");
+
+	let route = CachedDest {
+		dest: FedDest::Literal(address),
+		host: logical.as_str().into(),
+		expire: CachedDest::default_expire(),
+		srv: false,
+	};
+
+	services
+		.resolver
+		.cache
+		.set_destination(logical, &route);
+
+	let denied = [room_alias_id!("#room:10.0.0.1"), room_alias_id!("#room:logical.example")];
+
+	for alias in denied {
+		let server = alias.server_name();
+		let error = services
+			.alias
+			.resolve_alias(alias)
+			.await
+			.expect_err("a denied server is refused");
+
+		let refusal = format!(
+			"M_FORBIDDEN: This server's configuration does not permit contacting {server}."
+		);
+
+		assert!(matches!(error, Error::Request(ErrorKind::Forbidden, ..)), "{error:?}");
+		assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{error:?}");
+		assert_eq!(error.client_body().message, refusal);
+	}
+
+	Ok(())
+}
+
+/// Saves a room's state from its state events.
+///
+/// Each event takes an empty state key and `sender` as its sender.
+async fn seed_room<Events>(
+	services: &Services,
+	room: &RoomId,
+	sender: &UserId,
+	events: Events,
+) -> Result
+where
+	Events: IntoIterator<Item = (StateEventType, JsonValue)> + Send,
+	Events::IntoIter: Send,
+{
+	let state = events
+		.stream()
+		.wide_then(async |(kind, content)| -> Result<_> {
+			let id: OwnedEventId = format!("${}", random_string(16)).try_into()?;
+			let event = pdu_json(&id, room, sender, &kind, &content);
+
+			store_outlier(services, &kind, "", &id, with_state_key(event, "")).await
+		})
+		.try_collect()
+		.await?;
+
+	save_room_state(services, room, Arc::new(state))
+		.await
+		.map(drop)
+}
+
+/// Records a membership transition in the membership indexes.
+///
+/// The transition takes a fresh count, so it is the room's newest.
+async fn transition(
+	services: &Services,
+	room: &RoomId,
+	user: &UserId,
+	membership: MembershipState,
+) -> Result {
+	let count = services.globals.next_count();
+
+	services
+		.state_cache
+		.update_membership(membership_update(room, user, membership, *count))
+		.await
+}
+
+async fn listing(service: &Service, room: &RoomId, expected: &[&RoomAliasId]) {
+	let aliases = service
+		.local_aliases_for_room(room)
+		.map(ToOwned::to_owned)
+		.collect()
+		.await;
+
+	assert_eq!(sorted(aliases).as_slice(), expected);
+}
+
+fn sorted(mut aliases: Aliases) -> Aliases {
+	aliases.sort_unstable();
+	aliases
+}
+
+async fn present(
+	service: &Service,
+	alias: &RoomAliasId,
+	room: &RoomId,
+	creator: &UserId,
+) -> Result {
+	assert_eq!(service.resolve_local_alias(alias).await?, room);
+	assert_eq!(service.who_created_alias(alias).await?, creator);
+
+	Ok(())
+}
+
+async fn absent(service: &Service, alias: &RoomAliasId) -> Result {
+	assert_eq!(
+		service
+			.resolve_local_alias(alias)
+			.await
+			.optional()?,
+		None
+	);
+
+	assert_eq!(
+		service
+			.who_created_alias(alias)
+			.await
+			.optional()?,
+		None
+	);
+
+	Ok(())
+}
+
+fn passes_through(error: Error, status: StatusCode) {
+	let variant = discriminant(&error);
+	let error = gateway_error(server_name!("remote.example"), error);
+
+	assert_eq!(discriminant(&error), variant, "{error:?}");
+	assert_eq!(error.status_code(), status, "{error:?}");
+}
+
+fn remote_answer(status: StatusCode, body: &str) -> Error {
+	let origin = owned_server_name!("remote.example");
+	let response = Response::builder()
+		.status(status)
+		.body(body.as_bytes())
+		.expect("test response builds");
+
+	Error::Federation(origin, RumaError::from_http_response(response))
+}
+
+fn reports_a_gateway(error: Error) {
+	let error = gateway_error(server_name!("remote.example"), error);
+
+	assert!(matches!(error, Error::Request(ErrorKind::ConnectionFailed, ..)), "{error:?}");
+	assert_eq!(error.status_code(), StatusCode::BAD_GATEWAY, "{error:?}");
+	assert_eq!(
+		error.client_body().message,
+		"M_CONNECTION_FAILED: Failed to fetch alias from remote.example."
+	);
+}

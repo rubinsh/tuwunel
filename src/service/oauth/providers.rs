@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map as JsonObject, Value as JsonValue};
 use tokio::sync::RwLock;
 pub use tuwunel_core::config::IdentityProvider as Provider;
-use tuwunel_core::{Err, Result, debug, debug::INFO_SPAN_LEVEL, err, implement};
+use tuwunel_core::{
+	Err, Result, config::SSO_CALLBACK_PATH, debug, debug::INFO_SPAN_LEVEL, err, implement,
+};
 use url::Url;
 
 use crate::{SelfServices, client::read_response_capped};
@@ -17,6 +19,9 @@ pub struct Providers {
 
 /// Identity Provider ID
 pub type ProviderId = String;
+
+/// A provider's discovery document.
+type Discovery = JsonObject<String, JsonValue>;
 
 #[implement(Providers)]
 pub(super) fn build(args: &crate::Args<'_>) -> Self {
@@ -47,62 +52,77 @@ pub async fn get(&self, id: &str) -> Result<Provider> {
 	Ok(provider)
 }
 
-/// Get the admin-configured Provider which exists prior to any
-/// reconciliation with the well-known discovery (the server's config is
-/// immutable); though it is important to note the server config can be
-/// reloaded. This will Err NotFound for a non-existent idp.
+/// Clone the admin-configured Provider matching `id`.
 ///
-/// When no provider is found with a matching client_id, providers are then
-/// searched by brand. Brand matching will be invalidated when more than one
-/// provider matches the brand.
+/// It predates reconciliation with well-known discovery and follows a config
+/// reload; `find_config` documents how `id` resolves.
 #[implement(Providers)]
-pub fn get_config(&self, id: &str) -> Result<Provider> {
-	let providers = &self.services.config.identity_provider;
+pub fn get_config(&self, id: &str) -> Result<Provider> { self.find_config(id).cloned() }
 
-	if let Some(provider) = providers
+/// Borrow the admin-configured Provider matching `id`.
+///
+/// A provider whose client_id matches wins; otherwise `id` is taken as a brand,
+/// which resolves only when exactly one provider carries it. Anything else is
+/// `NotFound`, and a caller that only reads a field avoids cloning the whole
+/// configuration.
+#[implement(Providers)]
+pub fn find_config(&self, id: &str) -> Result<&Provider> {
+	let providers = &self.services.config.identity_provider;
+	let brand = |config: &&Provider| config.brand.eq_ignore_ascii_case(id);
+
+	providers
 		.values()
 		.find(|config| config.id() == id)
-		.cloned()
-	{
-		return Ok(provider);
-	}
-
-	if let Some(provider) = providers
-		.values()
-		.find(|config| config.brand.eq_ignore_ascii_case(id))
-		.filter(|_| {
+		.or_else(|| {
 			providers
 				.values()
-				.filter(|config| config.brand.eq_ignore_ascii_case(id))
-				.count()
-				.eq(&1)
+				.find(brand)
+				.filter(|_| providers.values().filter(brand).count().eq(&1))
 		})
-		.cloned()
-	{
-		return Ok(provider);
-	}
-
-	Err!(Request(NotFound("Unrecognized Identity Provider")))
+		.ok_or_else(|| err!(Request(NotFound("Unrecognized Identity Provider"))))
 }
 
 /// Get the ID of the provider considered "default" as selected by the admin or
 /// by fallback.
 #[implement(Providers)]
 pub fn get_default_id(&self) -> Option<String> {
-	self.services
-		.config
-		.identity_provider
-		.values()
-		.find(|idp| idp.default)
-		.or_else(|| {
-			self.services
-				.config
-				.identity_provider
-				.values()
-				.next()
-		})
+	self.find_default_config()
 		.map(Provider::id)
 		.map(ToOwned::to_owned)
+}
+
+/// Borrow the admin-configured Provider preferred among those `admit` accepts.
+///
+/// The provider `find_default_config` selects wins when accepted; otherwise the
+/// first accepted one in configured order stands in.
+#[implement(Providers)]
+pub fn find_preferred_config<Admit>(&self, admit: Admit) -> Option<&Provider>
+where
+	Admit: Fn(&Provider) -> bool,
+{
+	let providers = &self.services.config.identity_provider;
+
+	self.find_default_config()
+		.filter(|provider| admit(provider))
+		.or_else(|| {
+			providers
+				.values()
+				.find(|provider| admit(provider))
+		})
+}
+
+/// Borrow the admin-configured Provider considered "default".
+///
+/// The provider marked `default` wins; otherwise the first configured one
+/// stands in, and `None` means no provider is configured.
+#[implement(Providers)]
+pub fn find_default_config(&self) -> Option<&Provider> {
+	let providers = &self.services.config.identity_provider;
+
+	providers
+		.values()
+		.find(|idp| idp.default)
+		.or_else(|| providers.values().next())
 }
 
 /// Get the discovered provider from the runtime cache. ID may be client_id or
@@ -159,18 +179,10 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 		provider.scope = ["openid".to_owned()].into();
 	}
 
-	let response = self
-		.discover(&provider)
-		.await
-		.and_then(|response| {
-			response.as_object().cloned().ok_or_else(|| {
-				err!(Request(NotJson("Expecting JSON object for discovery response")))
-			})
-		})
-		.and_then(|response| check_issuer(response, &provider))?;
+	let discovery = self.discovered(&provider).await?;
 
 	if provider.authorization_url.is_none() {
-		response
+		discovery
 			.get("authorization_endpoint")
 			.and_then(JsonValue::as_str)
 			.map(Url::parse)
@@ -180,7 +192,7 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	}
 
 	if provider.revocation_url.is_none() {
-		response
+		discovery
 			.get("revocation_endpoint")
 			.and_then(JsonValue::as_str)
 			.map(Url::parse)
@@ -190,7 +202,7 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	}
 
 	if provider.introspection_url.is_none() {
-		response
+		discovery
 			.get("introspection_endpoint")
 			.and_then(JsonValue::as_str)
 			.map(Url::parse)
@@ -200,7 +212,7 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	}
 
 	if provider.userinfo_url.is_none() {
-		response
+		discovery
 			.get("userinfo_endpoint")
 			.and_then(JsonValue::as_str)
 			.map(Url::parse)
@@ -213,7 +225,7 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	}
 
 	if provider.token_url.is_none() {
-		response
+		discovery
 			.get("token_endpoint")
 			.and_then(JsonValue::as_str)
 			.map(Url::parse)
@@ -233,8 +245,7 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	if provider.callback_url.is_none()
 		&& let Some(server_url) = self.services.config.well_known.client.as_ref()
 	{
-		let callback_path =
-			format!("_matrix/client/unstable/login/sso/callback/{}", provider.client_id);
+		let callback_path = format!("{SSO_CALLBACK_PATH}/{}", provider.client_id);
 
 		provider.callback_url = Some(server_url.join(&callback_path)?);
 	}
@@ -242,12 +253,37 @@ async fn configure(&self, mut provider: Provider) -> Result<Provider> {
 	Ok(provider)
 }
 
+/// The discovery document a provider's endpoints are read from.
+///
+/// With discovery turned off this is empty, so every endpoint comes from its
+/// configured override or its default path under the issuer.
+#[implement(Providers)]
+async fn discovered(&self, provider: &Provider) -> Result<Discovery> {
+	if !provider.discovery {
+		return Ok(Discovery::new());
+	}
+
+	self.discover(provider)
+		.await
+		.and_then(|response| match response {
+			| JsonValue::Object(discovery) => Ok(discovery),
+			| _ => Err!(Request(NotJson("Expecting JSON object for discovery response"))),
+		})
+		.and_then(|discovery| check_issuer(discovery, provider))
+}
+
 /// Send a network request to a provider at the computed location of the
 /// `.well-known/openid-configuration`, returning the configuration.
 #[implement(Providers)]
 #[tracing::instrument(level = "debug", ret(level = "trace"), skip(self))]
 pub async fn discover(&self, provider: &Provider) -> Result<JsonValue> {
-	let limit = self.services.config.max_response_size;
+	let limit = self
+		.services
+		.config
+		.network
+		.http
+		.max_response_size;
+
 	let response = self
 		.services
 		.client
@@ -288,20 +324,12 @@ fn discovery_url(provider: &Provider) -> Result<Url> {
 
 /// Validate that the locally configured `issuer_url` matches the issuer claimed
 /// in any response. todo: cryptographic validation is not yet implemented here.
-fn check_issuer(
-	response: JsonObject<String, JsonValue>,
-	provider: &Provider,
-) -> Result<JsonObject<String, JsonValue>> {
-	let expected = provider
-		.issuer_url
-		.as_ref()
-		.map(Url::as_str)
-		.map(|url| url.trim_end_matches('/'));
-
-	let responded = response
+fn check_issuer(discovery: Discovery, provider: &Provider) -> Result<Discovery> {
+	let expected = configured_issuer(provider);
+	let responded = discovery
 		.get("issuer")
 		.and_then(JsonValue::as_str)
-		.map(|url| url.trim_end_matches('/'));
+		.map(trim_issuer);
 
 	if expected != responded {
 		return Err!(Request(Unauthorized(
@@ -309,8 +337,24 @@ fn check_issuer(
 		)));
 	}
 
-	Ok(response)
+	Ok(discovery)
 }
+
+/// The issuer a provider is configured with, its trailing slash trimmed for
+/// comparison.
+pub(super) fn configured_issuer(provider: &Provider) -> Option<&str> {
+	provider
+		.issuer_url
+		.as_ref()
+		.map(Url::as_str)
+		.map(trim_issuer)
+}
+
+/// An issuer with its trailing slash removed.
+///
+/// `Url` adds one to an empty path and a provider may publish its issuer
+/// either way, so both sides of a comparison drop it.
+pub(super) fn trim_issuer(issuer: &str) -> &str { issuer.trim_end_matches('/') }
 
 /// Generate a full URL for a request to the idp based on the idp's derived
 /// configuration.

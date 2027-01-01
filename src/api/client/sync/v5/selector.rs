@@ -1,29 +1,37 @@
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+	cmp::Ordering,
+	collections::{BTreeMap, HashMap},
+	iter::once_with,
+};
 
 use futures::{
 	FutureExt, StreamExt,
 	future::{join, join3},
 };
+use itertools::Either::{Left, Right};
 use ruma::{
 	OwnedRoomId, RoomId, UInt, api::client::sync::sync_events::v5::ListId,
 	events::room::member::MembershipState, uint,
 };
 use tuwunel_core::{
-	Result, apply, debug_error, is_true,
-	matrix::PduCount,
-	trace,
+	Result, apply, debug_error, is_true, trace,
 	utils::{
-		BoolExt, ReadyExt,
+		BoolExt,
 		math::usize_from_ruma,
 		option::OptionExt,
 		stream::{BroadbandExt, IterStream},
 	},
 };
-use tuwunel_service::sync::Connection;
+use tuwunel_matrix::PduCount;
+use tuwunel_service::{
+	sync::{Connection, Lists},
+	users::InviteFilter,
+};
 
 use super::{
-	ListIds, ResponseLists, SyncInfo, Window, WindowRoom,
-	filter::{filter_room, filter_room_meta},
+	super::invite_permitted_room,
+	ListIds, ResponseLists, SyncInfo, Window, WindowRoom, departed,
+	filter::{filter_room, filter_room_meta, is_forgotten},
 };
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -35,15 +43,31 @@ pub(super) async fn selector(
 
 	let SyncInfo { services, sender_user, .. } = sync_info;
 
-	// MSC4380: when m.invite_permission_config blocks invites, omit invited
-	// rooms from the sliding-sync window; an unblock re-exposes them.
-	let invites_blocked = services.users.invites_blocked(sender_user).await;
+	// MSC4155: a stored invite whose sender the recipient ignores or blocks is
+	// kept out of the window, and relaxing the configuration re-exposes it.
+	let invite_filter = services.users.invite_filter(sender_user).await;
 
-	let actives = services
+	let memberships = services
 		.state_cache
 		.user_memberships(sender_user, Some(&[Join, Invite, Knock]))
-		.ready_filter(move |(m, _)| !invites_blocked || !matches!(m, Invite))
-		.map(|(membership, room_id)| (room_id.to_owned(), Some(membership)));
+		.map(|(membership, room_id)| (room_id.to_owned(), membership));
+
+	// A recipient filtering nothing is the common case, and judging an invite
+	// costs a stripped-state load, so only the filtering path buffers futures.
+	let actives = match invite_filter.is_permissive() {
+		| true => memberships
+			.map(|(room_id, membership)| (room_id, Some(membership)))
+			.left_stream(),
+		| false => memberships
+			.broad_filter_map(async |(room_id, membership)| {
+				let permitted = !matches!(membership, Invite)
+					|| invite_permitted_room(services, sender_user, &room_id, &invite_filter)
+						.await;
+
+				permitted.then_some((room_id, Some(membership)))
+			})
+			.right_stream(),
+	};
 
 	// Source retractions from tracked rooms, not a full left-state scan.
 	let retracted = conn
@@ -53,8 +77,9 @@ pub(super) async fn selector(
 		.broad_filter_map(async |room_id| {
 			services
 				.state_cache
-				.is_left(sender_user, room_id)
+				.get_departure_count(room_id, sender_user)
 				.await
+				.is_ok()
 				.then_some((room_id.clone(), Some(Leave)))
 		});
 
@@ -72,10 +97,10 @@ pub(super) async fn selector(
 	}
 
 	trace!(?rooms);
-	let lists = response_lists(rooms.iter());
+	let lists = response_lists(conn.lists.keys(), rooms.iter());
 
 	trace!(?lists);
-	let window = window(sync_info, conn, rooms.iter(), &lists, invites_blocked).await;
+	let window = window(sync_info, conn, rooms.iter(), &invite_filter).await;
 
 	trace!(?window);
 	(window, lists)
@@ -113,9 +138,8 @@ async fn matcher(
 		.map(|lists| (lists.is_empty().is_false(), lists))
 		.await;
 
-	let selected = matched
-		|| conn.subscriptions.contains_key(&room_id)
-		|| matches!(membership, Some(MembershipState::Leave | MembershipState::Ban));
+	let selected =
+		matched || conn.subscriptions.contains_key(&room_id) || departed(membership.as_ref());
 
 	if !selected {
 		return None;
@@ -143,7 +167,7 @@ async fn matcher(
 
 		let result = services
 			.timeline
-			.last_timeline_count(None, &room_id, Some(conn.next_batch.into()))
+			.last_timeline_count(&room_id, Some(conn.next_batch.into()))
 			.await
 			.map(PduCount::into_unsigned);
 
@@ -173,7 +197,7 @@ async fn matcher(
 			| Some(MembershipState::Leave | MembershipState::Ban) => Some(
 				services
 					.state_cache
-					.get_left_count(&room_id, sender_user)
+					.get_departure_count(&room_id, sender_user)
 					.await,
 			),
 			| _ => None,
@@ -200,6 +224,7 @@ async fn matcher(
 	Some(WindowRoom {
 		room_id,
 		membership,
+		forgotten: false, // Subscriptions filter these, and selections exclude departures.
 		lists,
 		event_count,
 		payload_count,
@@ -283,6 +308,37 @@ fn bounded_count(next_batch: u64, count: Option<u64>) -> u64 {
 		.unwrap_or_default()
 }
 
+fn room_sort(a: &WindowRoom, b: &WindowRoom) -> Ordering {
+	b.event_count
+		.cmp(&a.event_count)
+		.then_with(|| a.room_id.cmp(&b.room_id))
+}
+
+fn response_lists<'a, Ids, Rooms>(ids: Ids, rooms: Rooms) -> ResponseLists
+where
+	Ids: Iterator<Item = &'a ListId>,
+	Rooms: Iterator<Item = &'a WindowRoom>,
+{
+	// matrix-rust-sdk polls with `timeout=0` until a list reports its count.
+	let lists: ResponseLists = ids
+		.map(|id| (id.clone(), Default::default()))
+		.collect();
+
+	rooms
+		.filter(|room| !departed(room.membership.as_ref()))
+		.flat_map(|room| room.lists.iter())
+		.fold(lists, |mut lists, id| {
+			let list = lists.entry(id.clone()).or_default();
+
+			list.count = list
+				.count
+				.checked_add(uint!(1))
+				.expect("list count must not overflow JsInt");
+
+			lists
+		})
+}
+
 #[tracing::instrument(
 	level = "debug",
 	skip_all,
@@ -292,36 +348,14 @@ async fn window<'a, Rooms>(
 	sync_info: SyncInfo<'_>,
 	conn: &Connection,
 	rooms: Rooms,
-	lists: &ResponseLists,
-	invites_blocked: bool,
+	invite_filter: &InviteFilter,
 ) -> Window
 where
 	Rooms: Iterator<Item = &'a WindowRoom> + Clone + Send + Sync,
 {
-	static FULL_RANGE: (UInt, UInt) = (UInt::MIN, UInt::MAX);
-
 	let SyncInfo { services, sender_user, .. } = sync_info;
-
-	let selections = lists
-		.keys()
-		.filter_map(|id| conn.lists.get(id).map(|list| (id, list)))
-		.flat_map(|(id, list)| {
-			let full_range = list
-				.ranges
-				.is_empty()
-				.then_some(&FULL_RANGE)
-				.into_iter();
-
-			list.ranges
-				.iter()
-				.chain(full_range)
-				.map(apply!(2, usize_from_ruma))
-				.map(move |range| (id, range))
-		})
-		.flat_map(|(id, (start, end))| {
-			select_list_range(rooms.clone(), id, start, end)
-				.map(|room| (room.room_id.clone(), room.clone()))
-		})
+	let selections = list_selections(&conn.lists, rooms.clone())
+		.cloned()
 		.stream();
 
 	let indexed_subscriptions = (conn.subscriptions.len() > 1).then(|| {
@@ -335,7 +369,7 @@ where
 	let retractions = rooms
 		.clone()
 		.filter(|room| {
-			matches!(room.membership, Some(MembershipState::Leave | MembershipState::Ban))
+			departed(room.membership.as_ref())
 				&& conn
 					.rooms
 					.get(&room.room_id)
@@ -343,8 +377,13 @@ where
 						conn_room.roomsince != 0 && room.payload_count > conn_room.roomsince
 					})
 		})
-		.map(|room| (room.room_id.clone(), detached_room(room.clone())))
-		.stream();
+		.cloned()
+		.map(detached_room)
+		.stream()
+		.broad_then(async |room| WindowRoom {
+			forgotten: is_forgotten(sync_info, &room.room_id).await,
+			..room
+		});
 
 	let subscriptions = conn
 		.subscriptions
@@ -375,10 +414,7 @@ where
 				.await
 			};
 
-			// MSC4380: suppress invited-room subscriptions when invites are blocked.
-			let suppress = invites_blocked && matches!(membership, Some(MembershipState::Invite));
-
-			if !filter || suppress {
+			if !filter {
 				return None;
 			}
 
@@ -386,20 +422,80 @@ where
 				return Some(detached_room(room));
 			}
 
+			// MSC4155: a subscription the window never admitted has no verdict
+			// yet, so an ignored or blocked invite is judged here instead.
+			if matches!(membership, Some(MembershipState::Invite))
+				&& !invite_permitted_room(services, sender_user, room_id, invite_filter).await
+			{
+				return None;
+			}
+
 			matcher(sync_info, conn, room_id.clone(), membership)
 				.await
 				.map(detached_room)
-		})
-		.map(|room| (room.room_id.clone(), room));
+		});
 
 	retractions
 		.chain(subscriptions)
 		.chain(selections)
+		.map(|room| (room.room_id.clone(), room))
 		.collect()
 		.await
 }
 
-fn detached_room(room: WindowRoom) -> WindowRoom { WindowRoom { lists: ListIds::new(), ..room } }
+/// Yields each room the list ranges select, borrowed until the window copies it.
+///
+/// A list with several ranges, or a room matching several lists, can select a
+/// room more than once; then each room keeps only its last selection, the record
+/// the window's own collect would keep, and is copied once. The table holding
+/// them grows with the distinct rooms, never with the selections, and is built
+/// only when the first selection is pulled, after the window's earlier legs.
+fn list_selections<'a>(
+	lists: &Lists,
+	rooms: impl Iterator<Item = &'a WindowRoom> + Clone,
+) -> impl Iterator<Item = &'a WindowRoom> {
+	let once = lists.values().all(|list| list.ranges.len() < 2)
+		&& (lists.len() < 2 || rooms.clone().all(|room| room.lists.len() < 2));
+
+	let selections = range_selections(lists, rooms);
+
+	if once {
+		return Left(selections);
+	}
+
+	let last = once_with(move || {
+		selections.fold(HashMap::new(), |mut last, room| {
+			last.insert(&room.room_id, room);
+			last
+		})
+	});
+
+	Right(last.flat_map(HashMap::into_values))
+}
+
+fn range_selections<'a>(
+	lists: &Lists,
+	rooms: impl Iterator<Item = &'a WindowRoom> + Clone,
+) -> impl Iterator<Item = &'a WindowRoom> {
+	static FULL_RANGE: (UInt, UInt) = (UInt::MIN, UInt::MAX);
+
+	lists
+		.iter()
+		.flat_map(|(id, list)| {
+			let full_range = list
+				.ranges
+				.is_empty()
+				.then_some(&FULL_RANGE)
+				.into_iter();
+
+			list.ranges
+				.iter()
+				.chain(full_range)
+				.map(apply!(2, usize_from_ruma))
+				.map(move |range| (id, range))
+		})
+		.flat_map(move |(id, (start, end))| select_list_range(rooms.clone(), id, start, end))
+}
 
 fn select_list_range<'a, Rooms>(
 	rooms: Rooms,
@@ -412,49 +508,28 @@ where
 {
 	rooms
 		.filter(move |room| room.lists.contains(id))
-		.filter(|room| {
-			!matches!(room.membership, Some(MembershipState::Leave | MembershipState::Ban))
-		})
+		.filter(|room| !departed(room.membership.as_ref()))
 		.skip(start)
 		.take(end.saturating_add(1).saturating_sub(start))
 }
 
-fn response_lists<'a, Rooms>(rooms: Rooms) -> ResponseLists
-where
-	Rooms: Iterator<Item = &'a WindowRoom>,
-{
-	rooms
-		.filter(|room| {
-			!matches!(room.membership, Some(MembershipState::Leave | MembershipState::Ban))
-		})
-		.flat_map(|room| room.lists.iter())
-		.fold(ResponseLists::default(), |mut lists, id| {
-			let list = lists.entry(id.clone()).or_default();
-			list.count = list
-				.count
-				.checked_add(uint!(1))
-				.expect("list count must not overflow JsInt");
-
-			lists
-		})
-}
-
-fn room_sort(a: &WindowRoom, b: &WindowRoom) -> Ordering {
-	b.event_count
-		.cmp(&a.event_count)
-		.then_with(|| a.room_id.cmp(&b.room_id))
-}
+fn detached_room(room: WindowRoom) -> WindowRoom { WindowRoom { lists: ListIds::new(), ..room } }
 
 #[cfg(test)]
 mod tests {
+	use std::iter::once;
+
+	use itertools::Itertools;
 	use ruma::{
-		OwnedRoomId, api::client::sync::sync_events::v5::ListId,
-		events::room::member::MembershipState, room_id,
+		OwnedRoomId,
+		api::client::sync::sync_events::v5::{ListId, request::List},
+		events::room::member::MembershipState,
+		room_id, uint,
 	};
 
 	use super::{
-		ActivityCounts, ListIds, WindowRoom, activity_counts, detached_room, room_sort,
-		select_list_range,
+		ActivityCounts, ListIds, Lists, Window, WindowRoom, activity_counts, detached_room,
+		list_selections, range_selections, response_lists, room_sort, select_list_range,
 	};
 
 	const NEXT_BATCH: u64 = 10;
@@ -546,6 +621,104 @@ mod tests {
 	}
 
 	#[test]
+	fn overlapping_ranges_select_each_room_once() {
+		let main = ListId::from("main");
+		let other = ListId::from("other");
+		let both: ListIds = [main.clone(), other.clone()]
+			.into_iter()
+			.collect();
+
+		let rooms = [
+			WindowRoom {
+				lists: both,
+				..room(room_id!("!first:example.com").to_owned(), 2, 2, None)
+			},
+			WindowRoom {
+				lists: [main.clone()].into(),
+				..room(room_id!("!second:example.com").to_owned(), 1, 1, None)
+			},
+		];
+
+		let ranges = [(uint!(0), uint!(1)), (uint!(0), uint!(0))]
+			.into_iter()
+			.collect();
+
+		let lists =
+			[(main, List { ranges, ..Default::default() }), (other, List::default())].into();
+
+		let selected: Vec<_> = list_selections(&lists, rooms.iter())
+			.map(|room| &room.room_id)
+			.sorted()
+			.collect();
+
+		assert_eq!(selected, [&rooms[0].room_id, &rooms[1].room_id]);
+	}
+
+	/// Two records naming one room leave the window as the last one any range
+	/// selected.
+	///
+	/// That holds whether the selections stream through (one range per list, no
+	/// room in two lists) or collapse first (repeated ranges, rooms in several
+	/// lists), and the record replaces the room's subscription-only copy as every
+	/// range's own copy does.
+	#[test]
+	fn a_room_keeps_its_last_selected_record() {
+		let room_id = room_id!("!same:example.com");
+		let [all, invites, recent] = ["all", "invites", "recent"].map(ListId::from);
+		let records = |joined: &[&ListId], invited: &[&ListId]| {
+			[
+				WindowRoom {
+					lists: joined.iter().copied().cloned().collect(),
+					..room(room_id.to_owned(), 5, 5, Some(MembershipState::Join))
+				},
+				WindowRoom {
+					lists: invited.iter().copied().cloned().collect(),
+					..room(room_id.to_owned(), 3, 4, Some(MembershipState::Invite))
+				},
+			]
+		};
+
+		let subscribed = detached_room(room(room_id.to_owned(), 9, 9, None));
+		let ranges = [(uint!(0), uint!(1)), (uint!(0), uint!(0))]
+			.into_iter()
+			.collect();
+
+		let overlapping = List { ranges, ..Default::default() };
+		let full = |id: &ListId| (id.clone(), List::default());
+		let cases: [([WindowRoom; 2], Lists, MembershipState); 5] = [
+			(records(&[&all], &[&all]), [full(&all)].into(), MembershipState::Invite),
+			(
+				records(&[&all], &[&invites]),
+				[full(&all), full(&invites)].into(),
+				MembershipState::Invite,
+			),
+			(
+				records(&[&all], &[&all]),
+				[(all.clone(), overlapping)].into(),
+				MembershipState::Join,
+			),
+			(
+				records(&[&all], &[&all, &invites]),
+				[full(&all), full(&invites)].into(),
+				MembershipState::Invite,
+			),
+			(
+				records(&[&all, &recent], &[&all, &invites]),
+				[full(&all), full(&invites), full(&recent)].into(),
+				MembershipState::Join,
+			),
+		];
+
+		for (rooms, lists, membership) in cases {
+			let copied = assembled(&subscribed, range_selections(&lists, rooms.iter()));
+			let selected = assembled(&subscribed, list_selections(&lists, rooms.iter()));
+
+			assert_eq!(selected, copied);
+			assert_eq!(selected[room_id].membership, Some(membership));
+		}
+	}
+
+	#[test]
 	fn equal_activity_rooms_have_deterministic_order() {
 		let mut rooms = [
 			room(room_id!("!z:example.com").to_owned(), 5, 5, None),
@@ -589,6 +762,32 @@ mod tests {
 		assert_eq!(room.membership, Some(MembershipState::Leave));
 	}
 
+	#[test]
+	fn unmatched_list_reports_zero() {
+		let all = ListId::from("all");
+		let invites = ListId::from("invites");
+		let joined = WindowRoom {
+			lists: [all.clone()].into(),
+			..room(room_id!("!joined:example.com").to_owned(), 1, 1, Some(MembershipState::Join))
+		};
+
+		let lists = response_lists([&all, &invites].into_iter(), [joined].iter());
+
+		assert_eq!(lists.len(), 2);
+		assert_eq!(lists[&all].count, uint!(1));
+		assert_eq!(lists[&invites].count, uint!(0));
+	}
+
+	fn assembled<'a, Selections>(subscribed: &WindowRoom, selections: Selections) -> Window
+	where
+		Selections: Iterator<Item = &'a WindowRoom>,
+	{
+		once(subscribed.clone())
+			.chain(selections.cloned())
+			.map(|room| (room.room_id.clone(), room))
+			.collect()
+	}
+
 	fn room(
 		room_id: OwnedRoomId,
 		event_count: u64,
@@ -598,6 +797,7 @@ mod tests {
 		WindowRoom {
 			room_id,
 			membership,
+			forgotten: false,
 			lists: ListIds::new(),
 			event_count,
 			payload_count,

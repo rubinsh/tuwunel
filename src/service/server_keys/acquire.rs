@@ -1,3 +1,9 @@
+//! Best-effort acquisition of missing federation verify keys.
+//!
+//! Requests are deduplicated by server and key ID, checked against local
+//! storage, and then sent to origins and trusted notaries in configured order.
+//! Missing keys are logged rather than returned to callers as an error.
+
 use std::{
 	borrow::Borrow,
 	collections::{BTreeMap, BTreeSet},
@@ -19,6 +25,10 @@ use super::key_exists;
 
 type Batch = BTreeMap<OwnedServerName, Vec<OwnedServerSigningKeyId>>;
 
+/// Acquires the signing keys referenced by a collection of raw events.
+///
+/// Signature maps are grouped and deduplicated before acquisition. Events with
+/// malformed JSON or unreadable signature fields are silently skipped.
 #[implement(super::Service)]
 pub async fn acquire_events_pubkeys<'a, I>(&self, events: I)
 where
@@ -48,6 +58,11 @@ where
 	self.acquire_pubkeys(batch).await;
 }
 
+/// Best-effort acquires a batch of server signing keys into the local cache.
+///
+/// Local storage is checked first, then origins and trusted notaries are tried
+/// according to configuration. The method returns no status; keys still missing
+/// after all allowed sources are logged.
 #[implement(super::Service)]
 pub async fn acquire_pubkeys<'a, S, K>(&self, batch: S)
 where
@@ -57,17 +72,23 @@ where
 	let notary_only = self
 		.services
 		.config
-		.only_query_trusted_key_servers;
+		.federation
+		.keys
+		.only_query_trusted_servers;
 
 	let notary_first_always = self
 		.services
 		.config
-		.query_trusted_key_servers_first;
+		.federation
+		.keys
+		.query_trusted_servers_first;
 
 	let notary_first_on_join = self
 		.services
 		.config
-		.query_trusted_key_servers_first_on_join;
+		.federation
+		.keys
+		.query_trusted_servers_first_on_join;
 
 	let requested_servers = batch.clone().count();
 	let requested_keys = batch
@@ -211,7 +232,14 @@ where
 	I: Iterator<Item = (OwnedServerName, Vec<OwnedServerSigningKeyId>)> + Send,
 {
 	let mut missing: Batch = batch.collect();
-	for notary in &self.services.config.trusted_servers {
+
+	for notary in &self
+		.services
+		.config
+		.federation
+		.keys
+		.trusted_servers
+	{
 		let missing_keys = keys_count(&missing);
 		let missing_servers = missing.len();
 		debug!(

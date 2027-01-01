@@ -2,61 +2,35 @@
 
 ## Moderation
 
-Tuwunel has moderation through admin room commands. "binary commands" (medium
-priority) and an admin API (low priority) is planned. Some moderation-related
-config options are available in the example config such as "global ACLs" and
-blocking media requests to certain servers. See the example config for the
-moderation config options under the "Moderation / Privacy / Security" section.
-
-Tuwunel has moderation admin commands for:
-
-- managing room aliases (`!admin rooms alias`)
-- managing room directory (`!admin rooms directory`)
-- managing room banning/blocking and user removal (`!admin rooms moderation`)
-- managing user accounts (`!admin users`)
-- fetching `/.well-known/matrix/support` from servers (`!admin federation`)
-- blocking incoming federation for certain rooms (not the same as room banning)
-(`!admin federation`)
-- deleting media (see [the media section](#media))
-
-Any commands with `-list` in them will require a codeblock in the message with
-each object being newline delimited. An example of doing this is:
-
-````
-!admin rooms moderation ban-list-of-rooms
-```
-!roomid1:server.name
-#badroomalias1:server.name
-!roomid2:server.name
-!roomid3:server.name
-#badroomalias2:server.name
-```
-````
+The [Policy and Moderation](moderation.md) chapter covers admin room commands
+and server blocklists. Commands that take a list of rooms, users or media, such
+as `ban-list-of-rooms`, are explained in
+[Admin Commands](moderation/admin-commands.md).
 
 ## Database (RocksDB)
 
-Generally there is very little you need to do. [Compaction][rocksdb-compaction]
-is ran automatically based on various defined thresholds tuned for Tuwunel to
-be high performance with the least I/O amplifcation or overhead. Manually
-running compaction is not recommended, or compaction via a timer, due to
-creating unnecessary I/O amplification. RocksDB is built with io_uring support
-via liburing for improved read performance.
+Tuwunel stores its data in RocksDB, and you need to do very little to look
+after it. [Compaction][rocksdb-compaction], the background work that merges
+and cleans up data files, runs automatically on thresholds tuned for Tuwunel to
+keep I/O overhead low. Do not run compaction by hand or on a timer. It adds
+unnecessary I/O. RocksDB is built with io_uring support via liburing for
+improved read performance.
 
 RocksDB troubleshooting can be found
-[in the RocksDB section of troubleshooting](troubleshooting.md#rocksdb--database-issues).
+[on the RocksDB troubleshooting page](troubleshooting/rocksdb.md).
 
 ### Compression
 
-Some RocksDB settings can be adjusted such as the compression method chosen. See
-the RocksDB section in the [example config](configuration/examples.md).
+You can change some RocksDB settings, such as the compression method. See the
+RocksDB section in the [example config](configuration/examples.md).
 
 btrfs users have reported that database compression does not need to be disabled
-on Tuwunel as the filesystem already does not attempt to compress. This can be
-validated by using `filefrag -v` on a `.SST` file in your database, and ensure
-the `physical_offset` matches (no filesystem compression). It is very important
-to ensure no additional filesystem compression takes place as this can render
-unbuffered Direct IO inoperable, significantly slowing down read and write
-performance. See <https://btrfs.readthedocs.io/en/latest/Compression.html#compatibility>
+on Tuwunel, because the filesystem does not compress these files. To check, run
+`filefrag -v` on a `.SST` file in your database and confirm the
+`physical_offset` values match (no filesystem compression). Filesystem
+compression on the database is very important to avoid. It can render unbuffered
+Direct IO inoperable and significantly slow down reads and writes. See
+<https://btrfs.readthedocs.io/en/latest/Compression.html#compatibility>
 
 > [!IMPORTANT]
 > Compression is done using the COW mechanism so it’s incompatible with
@@ -89,7 +63,8 @@ reports the small one; only `df` or `btrfs filesystem usage` shows the disk
 filling. `compsize` reports both for a directory. Defragmenting does not give
 the space back, so the files have to be rewritten or removed: setting the
 option stops any further growth, and an offline copy of `database_path` (see
-[Offline backups](#offline-backups)) reclaims what has already accumulated.
+[Offline backups](backups.md#offline-backups)) reclaims what has already
+accumulated.
 
 ### ZFS
 
@@ -132,104 +107,101 @@ crash may discard the WAL tail; Tuwunel recovers cleanly from this via
 
 ### Files in database
 
-Do not touch any of the files in the database directory. This must be said due
-to users being mislead by the `.log` files in the RocksDB directory, thinking
-they're server logs or database logs, however they are critical RocksDB files
-related to WAL tracking.
+Do not touch any of the files in the database directory. The `.log` files in
+it look like server logs or database logs, but they are RocksDB files that track
+the write-ahead log (WAL). Deleting them can damage your database.
 
-The only safe files that can be deleted are the `LOG` files (all caps). These
-are the real RocksDB telemetry/log files, however Tuwunel has already
-configured to only store up to 3 RocksDB `LOG` files due to generally being
-useless for average users unless troubleshooting something low-level. If you
-would like to store nearly none at all, see the `rocksdb_max_log_files`
-config option.
+The only files you can safely delete are the `LOG` files (all caps). These are
+the RocksDB telemetry files. Tuwunel already keeps only up to 3 of them, because
+they are rarely useful unless you are troubleshooting something low-level. To
+keep nearly none, see the `rocksdb_max_log_files` config option.
 
-### Online backups
+### Integrity checks
 
-Currently only RocksDB supports online backups. If you'd like to backup your
-database online without any downtime, see the `!admin server` command for the
-backup commands and the `database_backup_path` config options in the example
-config.
+Use the `!admin integrity` commands in the admin room to check your database
+for problems. The checks do not change the database.
 
-Please note that the format of the database backup is not the exact same as the
-database itself. This is unfortunately a design choice by Facebook, as we are
-using the database backup engine API from RocksDB; the data is all still there,
-and Tuwunel restores it for you (see below).
+1. Run `!admin integrity list` to see every check and what it verifies.
+2. Run `!admin integrity check` to run every check available on the open
+   database. To run only certain checks, add their names after the command.
+   Add `--limit N` to show up to `N` findings from each check (`8` by default).
 
-A backup can be checked at any time with `!admin server verify-backup [id]`,
-which confirms all of the backup's files are still present with their expected
-sizes. File checksums are additionally verified while a backup is restored.
+A check reports `clean` when it finds no problems. Otherwise, it reports
+the number of findings and a sample, or `failed` with the error.
 
-#### Restoring online backup
+Checks marked `(read-only open)` compare data across database columns.
+Writes during a check could look like defects, so these checks run only
+when the database is opened read-only. On a writable database,
+`!admin integrity check` skips them and lists them at the end. If you
+request one by name, it reports that it needs a read-only open.
 
-To restore a backup, shut down Tuwunel, then start it once with the
-`--restore-backup` command line argument:
+#### Checking with the server stopped
 
-```bash
-tuwunel --restore-backup
-```
+To run the `(read-only open)` checks, stop the server and open its database
+read-only for the check.
 
-This restores the most recent backup found in `database_backup_path` into
-`database_path`, verifying the checksum of every file along the way, then
-continues starting up normally on the restored database. To restore a specific
-backup instead, pass its ID as listed by `!admin server list-backups`:
+> [!WARNING]
+> Stop the server before opening its database read-only. RocksDB documents a
+> read-only open beside a running server as undefined behavior, and Tuwunel
+> does not refuse one.
 
-```bash
-tuwunel --restore-backup=3
-```
+Before you run the commands below, check your Tuwunel configuration file and
+any `TUWUNEL_` environment variables. An explicit setting takes precedence over
+`--read-only`, and two settings matter here:
 
-The restore replaces the database files in `database_path`. The `media/`
-directory inside it is not part of an online backup and is left in place by
-RocksDB's restore; since media has no backup to restore from, copying it
-aside beforehand is cheap insurance. Only `--restore-backup` selects a backup;
-the setting is refused from a configuration file, from the environment, and
-from `-O`, so a forgotten one cannot roll the database back again on a later
-restart. A configuration reload does not carry the setting forward either, and
-an in-place `!admin server restart` drops it, which would otherwise repeat the
-restore in the process it starts.
+- `read_only = false` under `[global.rocksdb]` keeps the database writable. The
+  read-only open checks are then reported as skipped.
+- `database_migrations = true` keeps startup migrations on, and they cannot run
+  on a read-only database.
 
-With systemd, run the restore as the service user while the service is
-stopped, then start the service again:
+For the offline run, remove such a setting, or override it by adding
+`-O rocksdb.read_only=true` or `-O database_migrations=false` to the command.
+
+For a systemd installation, run the following commands on the server host.
+The example uses the `tuwunel` service and user, and the configuration file
+`/etc/tuwunel/tuwunel.toml`. Adjust these to match your installation.
 
 ```bash
 systemctl stop tuwunel
-sudo -u tuwunel tuwunel --config /etc/tuwunel/tuwunel.toml --restore-backup \
-	--maintenance --execute "server shutdown"
+sudo -u tuwunel tuwunel --config /etc/tuwunel/tuwunel.toml --read-only \
+	--execute "integrity check" --execute "server shutdown"
 systemctl start tuwunel
 ```
 
-`--maintenance` keeps the restore run from serving clients, and `--execute
-"server shutdown"` exits it cleanly once startup, and therefore the restore,
-has completed. Both can be omitted to simply continue running on the restored
-database. With Docker or Podman, the image's entrypoint is the `tuwunel`
-binary, so append `--restore-backup` to a one-off `docker run` with your usual
-volumes and environment, then recreate your normal container.
+The temporary process prints the findings, then
+`--execute "server shutdown"` shuts it down. The last command starts the
+normal service again. The `--read-only` option opens the database read-only
+and skips startup migrations, which write to the database. The settings above
+can override both.
 
-##### Restoring by hand
+If startup reports that the required local state memo invalidation has not
+run, start once normally, with a writable database and `database_migrations`
+enabled, before trying again.
 
-If the server binary cannot be run for some reason, a backup can also be
-reassembled manually:
+#### Scheduling a repair
 
-- create a new directory for merging together the data
-- in the online backup created, copy all `.sst` files in
-`$DATABASE_BACKUP_PATH/shared_checksum` to your new directory
-- trim all the strings so instead of `######_sxxxxxxxxx.sst`, it reads
-`######.sst`. A way of doing this with sed and bash is `for file in *.sst; do mv
-"$file" "$(echo "$file" | sed 's/_s.*/.sst/')"; done`
-- copy all the files in `$DATABASE_BACKUP_PATH/1` (or the latest backup number
-if you have multiple) to your new directory
-- set your `database_path` config option to your new directory, or replace your
-old one with the new one you crafted
-- start up Tuwunel again and it should open as normal
+To schedule a repair, run
+`!admin integrity repair NAME --yes-i-know-what-im-doing` in the admin room.
+Replace `NAME` with one of the supported check names below.
 
-### Offline backups
+- `pdu-room-ids`
+- `private-reads` (removes private read markers stored at a backfilled
+  position; a marker whose value is too short to read stays for inspection)
+- `highlight-keys`
+- `relation-index`
+- `thread-summaries` (also rebuilds the thread activity index)
+- `thread-activity`
 
-If you'd like to do an offline backup, shutdown Tuwunel and copy your
-`database_path` directory elsewhere. This can be restored with no modifications
-needed.
+The repair runs on the next start with `database_migrations` enabled,
+before the server begins serving. The command refuses to schedule a repair
+without the confirmation flag, on a database it cannot write, or for a
+check whose repair step is not safe to run twice. It gives the reason
+when it refuses.
 
-Backing up media is also just copying the `media/` directory from your database
-directory.
+### Backups
+
+Database backup, checkpoint, and restore procedures are documented on the
+[Backups](backups.md) page.
 
 ## Media
 

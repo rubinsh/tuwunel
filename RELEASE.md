@@ -1,139 +1,102 @@
-# Tuwunel 1.9.0
+# Tuwunel 2.1.1
 
-August 18, 2026
+December 15, 2026
+
+> [!NOTE]
+> Before upgrading, note the following:
+>
+> - **Native LiveKit no longer lets callers from other servers send audio and video by default (MSC4595).** They can still see and hear the call, but nobody sees or hears them **until you list their server** in `remote_publish_servers` under `[global.livekit]`. Use `['.*']` to keep the 2.1.0 behavior. Your own users are unaffected. lk-jwt-service has its own setting, `LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS`, and made the same change in 0.11.0. [Native Mode](https://matrix-construct.github.io/tuwunel/calls/matrix_rtc/native.html) has examples.
 
 ### New Features & Enhancements
 
-- **URL previews are richer and more reliable**, shipped by @x86pup. The fetch budget rises from 256,000 to 786,432 bytes, each request gets its own `User-Agent`, and oEmbed recovers pages that otherwise yield nothing. YouTube links now show their title, channel and thumbnail instead of a bare hostname. Previews remain disabled until at least one `url_preview_*_allowlist` option is non-empty. See `docs/media/url-previews.md`.
+- **Web Push (MSC4174)** brings notifications to your browser straight from Tuwunel, with no push gateway. Suggested by @p1gp1g in (#223). Sable-next in a browser registers with Tuwunel directly, confirms the test push itself and sends `append: true`, so several accounts can share one browser. Back up the database's VAPID key: if it is lost or replaced, every client must subscribe again. A Web Push registration carried over in a migrated database stays idle until its client registers again and confirms the test push; HTTP gateway registrations keep their gateway until the client switches. Nothing to configure (3b7831aa05, 2eccee6199).
 
-- **TLS now uses aws-lc-rs and the platform trust store**, courtesy of @dasha-uwu. `ring` leaves the build, while SMTP, LDAPS, S3 media, client and federation pools share one crypto provider. `allow_invalid_tls_certificates` now covers LDAP TLS too. Operators running the published standalone binary in a chroot, distroless image or hand-rolled `FROM scratch` image must install a CA bundle or set `SSL_CERT_FILE` before upgrading. Unlike 1.8.3, version 1.9.0 will not start without one. The container image and both packages already include a bundle.
+- **Synapse-antispam hooks** let Meowlnir and Draupnir stop unwanted invites and joins before they happen. Add a `[global.antispam.<ID>]` table with `base_url` and `authorization`; the IDs `meowlnir` and `draupnir` pick those bots' defaults, and Meowlnir also needs `management_room` unless `base_url` is its full callback path. By default an incoming invite must pass Meowlnir and then Draupnir, only Draupnir checks invites your own users send, and local admins are exempt. Checks on messages, room creation, listing and login are opt-in through `enabled_callbacks`, and `check_all_joins` (default `false`) vets every join. A bot that does not answer within `timeout` (10 seconds) blocks the invites it checks but lets ordinary joins through. 2.1.0 warned about `global.antispam` and ignored it, so an old entry for a retired bot now takes effect and can stop invites; remove it before upgrading. See [Antispam Bot Callbacks](https://matrix-construct.github.io/tuwunel/moderation/antispam.html) (912482bab3, 4d27105100).
 
-- **Push rules can now match related events (MSC3664)**, graciously contributed by @x86pup and raised by @random-mcrafter in (#544). The default `.im.nheko.msc3664.reply` rule is added to every account on upgrade regardless of configuration, so nheko users get reply notifications immediately through client-side evaluation. Server-side evaluation for notification counts and pusher delivery requires `msc3664_related_event_match`, which defaults to `false`. The default covers replies; `.m.rule.reaction` still suppresses reactions, but custom rules can now match `m.annotation`.
+- **Changing your name or photo at your sign-in provider now updates your Matrix profile the next time you sign in.** Thank you @moj02090 for asking in (#755) and for two rounds of testing against Authentik. It applies to existing providers: `update_displayname` and `update_avatar` on each `[[global.identity_provider]]` default to `"if_matching"`, which refreshes a field only while it still matches what the provider last supplied, so a name or photo set in Matrix stays. Set both to `"never"` to keep the old import-at-registration behavior. The first sign-in after upgrading can fill an empty photo (c622c35f96, bc421d98b6).
 
-- **Tuwunel can now rewrite your configuration file.** The new command-line regeneration mode and `!admin server regenerate-config` render the example document from the live schema with your values, canonical option names, and unknown keys preserved under `# DEPRECATED`, `# UNKNOWN` or `# UNDOCUMENTED`. Regenerate and diff to review the result. Nothing is applied or reloaded, and the default output is a new file beside the original. A separate mode emits a clean example. See `docs/configuration/regeneration.md`.
+- **You can now check which Tuwunel build produced a download or container image.** From 2.1.1 the release workflows attach signed Sigstore attestations to each file listed in `SHA256SUMS`, each platform image and the multi-platform tags on GHCR and Docker Hub. The signed tag and checksums already existed in 2.1.0. Releases now stay in draft while assets are prepared, so a mirror should wait for the published release. Raised by @LordKalEl in (#691); [Verifying Releases](https://matrix-construct.github.io/tuwunel/deploying/verifying.html) has the commands (c562534f26, ba796cf11b).
 
-- Migrating a conduwuit-lineage database now preserves account state, with appreciation to @x86pup. On the next boot, passwordless accounts no longer appear deactivated, deactivated accounts remain inactive with their old passwords disabled, and email addresses keep their owners.
+- People returning to your own web client can now skip clicking Continue on every sign-in, a change graciously contributed by @erikvanzijst in (#749). List its host in `approved_redirect_hosts` under `[global.authentication.oidc]` (default `[]`), for example `["matrix.example.com"]` for Element Web served there. Other clients can still register and still get the prompt; before, waiving it meant locking unlisted clients out with `registration_allowed_redirect_hosts`. Legacy SSO reads the list too, so list only hosts you fully control (2db0dc545c).
 
-- `!admin query oauth adopt <provider_id>` converts a migrated conduwuit-lineage database's OIDC subject map into durable identity associations in one pass. Without it, each migrated user's next login creates a fresh account with a generated localpart.
+- Operators can limit other servers' device and key queries to users they share a room with (MSC4263), with appreciation to @justin13888 for asking in (#742). Set `limit_inbound_federation_key_queries_to_shared_rooms = true` under `[global.encryption]` (default `false`) and a server sharing no room or invitation with a user gets the same empty answer as for an unknown account. Clients fetching keys before inviting someone to an encrypted chat can come back empty (d0fc95bdcc).
 
-- Thanks to @x86pup, **FreeBSD and OpenBSD arm64 build without custom `CXXFLAGS`**, while NetBSD arm64 selects hardware CRC32C at runtime. New guides cover FreeBSD, NetBSD, OpenBSD, RISC-V 64 and 32-bit ARM, each with a verified build and its remaining limits: OpenBSD needs Rust from `-current`, ARMv6 lacks a working C++ runtime here, and none of the five is covered by CI or ships an artifact.
+- FreeBSD operators can run Tuwunel in a jail from a ready-made OCI image with Podman; the guide now links [daemonless](https://daemonless.io/images/tuwunel/)'s FreeBSD-native build. Opened by @joh-ku in (#743), who also added the link in (#744). The image is maintained apart from Tuwunel releases.
 
-- Nine cache-capacity options that previously read "This item is undocumented" now explain that their values are entry counts, not byte sizes, graciously contributed by @byteflavour in (#541).
+- A bridge can replace a person's whole profile, name, picture and other fields, in one request (MSC4437). `PUT /_matrix/client/v3/profile/{userId}` is open to the user and to an appservice inside its namespace, not to guests; the unstable `com.beeper.msc4437` path works too. Fields left out are deleted, `{}` clears an editable profile, and one invalid field rejects everything, so send every field to keep. A joined room gets one membership update when name and picture change together (85ca793501).
 
-- Startup now warns when write-ahead log preallocation is enabled on btrfs or ZFS, where it reserves much more disk than the logs use. Raised by @byteflavour in (#535). `rocksdb_allow_fallocate` still defaults to `true`; the server warns without changing the engine setting.
+- Release binaries are smaller: compiling shared service code once cut about 17 MB from the code section of one build, and most API handlers share routing code (67b57fc43d).
 
-- Thanks to @x86pup, each account's push ruleset is capped at 10,000 rules, with each serialized rule capped at 1024 bytes. The limits apply only when the ruleset grows; deletes and disables remain unconditional.
-
-- `force_migration` is now hidden from generated configuration. If it is still set at boot, Tuwunel warns and waits fifteen seconds. Tip of the hat to @x86pup.
-
-- With appreciation to @x86pup, the `.deb` and `.rpm` install checks now resolve their dependencies, and the `.deb` check confirms that the programs invoked by the unit exist.
-
-- Credit to @dasha-uwu for reworking registration-token handling and correcting two admin API responses: deleting a config-file token now returns 403 instead of 500, and updating one returns 403 instead of 404.
-
-- RocksDB advances to 11.8.1 and jemalloc to 5.3.1-2. Eleven low-traffic cache columns now share a pool, while five hot columns retain dedicated pools sized by four new options. Failed write-ahead log flushes and syncs are now logged.
-
-- Fifteen subsystems moved their multi-row writes into single database transactions, so a related group of rows is either all visible or none.
-
-- One option added in 1.8.3 went undocumented. `refresh_token_reuse_grace` controls how long a rotated refresh token remains valid; setting it to 0 treats any reuse as a compromise. The option is not new, and its behavior is unchanged in this release.
-
-- The Matrix Authentication Service guide now distinguishes MAS as a login provider from MAS as a provisioner and lists all twelve provisioning routes.
-
-- The reverse-proxy guide now correctly explains that the `/_synapse/admin/v1/register` pair uses an HMAC over `registration_shared_secret`, not an admin token. Restrict this path to trusted networks.
-
-- Internal Rust API documentation now covers the public surfaces of `tuwunel-core` and the database crate. Complement gains shared-secret registration and an advanced fork pin. Dependencies also advance, including `h2` 0.4.16 for RUSTSEC-2026-0258.
+- The guides now cover starting after a full disk, a container's database path on the host, list settings from the environment, and MatrixRTC and Cinny calls.
 
 ### Bug Fixes
 
-- LDAP logins broken by 1.8.3 work again. That release rejected binds for existing local accounts without LDAP origin, locking out deployments that added LDAP after creating accounts. The gate is reverted (bf1ba04eb), with only its deactivation check restored (b1eee0313). Before upgrading, confirm that `[global.ldap] base_dn` and `filter`, or the `bind_dn` subtree in direct-bind mode when no search runs, resolve only principals allowed to log in as that localpart. If `admin_filter` is set, a directory entry can now promote an existing local account to admin. Use `!admin query users search-ldap` on 1.8.3 to check. Sincere apologies to everyone locked out by 1.8.3.
+- Users of an identity provider whose ID tokens fail the new checks are now turned away at sign-in, accounts linked earlier included. Reported by @binski-inc, with thanks. The token must match the issuer, client, requested nonce and expiry, so a provider that always omits the nonce fails every sign-in; correct the provider, or set `check_id_token = false` for it alone. A provider with `discovery = false` now uses its configured endpoints (daed0ece73, 2210bff5da).
 
-- @dasha-uwu removed the LDAP `name_attribute` option and stopped directory searches by `givenName`; an entry must put the Matrix localpart in `uid_attribute` to allow login. A leftover `[global.ldap] name_attribute` produces no boot warning. Regenerate and diff the configuration to reveal it as `# DEPRECATED`, then remove it manually.
+- If you set `well_known.livekit_url`, it must now be a full HTTPS URL, or Tuwunel will not start. An empty `livekit_url = ""` line no longer passes. @jrl-oss reported in (#689) that Element on the web sent a bare hostname's call-token request to the site hosting the client; shipped by @boevoigoogleplex in (#745). Remove an unused value or give the whole URL, such as `https://matrix-rtc.example.com` (afffa2e895).
 
-- Push notifications reach gateways again, and failures are now retried. Rejected pushes were counted as delivered and deleted, leaving nothing to retry and permanently sidelining the pushkey. Tuwunel now deletes only accepted events, arms the destination's retry timer, and logs the user, pushkey and error chain on failure. Reported by @xcysy32 in (#543), which remains open pending confirmation. Thanks also to @NekoCWD for separating the proxy case into (#554).
+- An admin's approval to link a sign-in to an existing account now works for one sign-in and expires after 24 hours. Tip of the hat to @basnijholt for reporting it. Run `!admin query oauth associate` close to the person's first sign-in: an approval entered on Friday no longer links someone who first signs in on Monday (ad7fe9ad52).
 
-- Three related push defects are also fixed: rules combining `notify` with historical actions the spec says to ignore are accepted; gateway path stripping now matches only at the URL's end; and pushes during shutdown no longer panic.
+- Operators with a mail relay on port 587 now get a startup warning when `smtp.connection_uri` would send the password over plain SMTP; add `tls=required` for STARTTLS. @elpozewaunig reported failing notification email in (#750) and confirmed that fixes it; thank you! The mail library update also makes startup refuse a URI with an unencoded `#` (write `%23`) or any query setting other than a single `tls` (cf32f1a5e4, eb7f3d05e9).
 
-- Thanks to @haydonryan for reporting the stale iOS unread badge in (#538) and fixing it in (#539). Read advances refreshed pushers only when the stored count cleared from nonzero, so a badge left nonzero after server counts reached zero never received the explicit zero. Refresh is now unconditional, bounded by each pusher's record of the last count the gateway accepted. Leaving or being banned from an unread room updates it too.
+- Someone who has left a room can no longer delete its aliases on the strength of the power level they held there. Credit to @basnijholt for (#717). They are refused until they rejoin, while the alias's creator and server admins can still remove it without joining (f825b28648).
 
-- A one-time migration repairs two kinds of latent database damage on the first 1.9.0 boot. Releases before 1.8.3 could assign two short ids to one identity, leaving state entries that later removal could not cancel. Every release through 1.8.3 also cached auth chains truncated when an ancestor was missing, a normal backfill gap. Those chains are cleared once, and incomplete walks are now marked. A narrower cross-room case is a genuine regression first shipped in 1.5.0 (944f16520).
+- A server read error no longer makes your client believe its room-key backup is gone and stop backing up. Courtesy of @changl, who reported it in (#752) and fixed it in (#753). Only a missing version answers 404 `M_NOT_FOUND`; an unreadable one is a server error the client can retry (8dd18b9e70).
 
-- Expect a longer first boot before the listener opens while a clean database performs four full column scans once. The duration is unknown; this was found internally and not reported by a user. Plan the upgrade as downtime and allow for sustained database I/O rather than treating a closed listener as a failed start.
+- Sending to a room this server does not know now gets 403 `M_FORBIDDEN` instead of a 500 that clients retry as a server failure. Thank you @martinezrafael for reporting it in (#747). Another server's join, knock or leave attempt at a room purged meanwhile gets 404 (b515f26c0d, 1ce9879537).
 
-- **Take and verify a restorable database backup before the first 1.9.0 boot.** Startup migrations clear derived auth-chain data, may repair stored rows, and write completion markers. Once 1.9.0 has opened the database, replacing only the binary with an older release is not a supported rollback. To roll back, stop 1.9.0 and restore the complete pre-upgrade database backup before starting the previous binary.
+- Source builds now work with Rust 1.91.1, the compiler Ubuntu 22.04 packages as `rustc-1.91`; 2.1.0 needed 1.95.0. With appreciation to @afiskon for reporting it in (#679). The `.deb` still needs glibc 2.39 or newer, which 22.04 lacks; there, use the container or a static binary (1529576f18).
 
-- A federation disclosure is fixed. `/state`, `/state_ids` and `/event_auth` looked up an event by id alone, allowing a server that held any event id from a room it had never been in, and could pass the access check on any other room here, to read the first room's state through the second room's URL. Tuwunel now validates the stored event's room, and wrong-room responses are byte-identical to missing-event responses. The issue dates to the server ACL implementation in early 2022.
+- Operators on a logging build can now trace an unreadable leave request from another server to its sender, room and event ID. Graciously contributed by @boevoigoogleplex in (#746). The default release build does not show the warning (14995133ac).
 
-- `timestamp_to_event` previously ran only an ACL check, letting any server we federate with obtain a real event id from a room it had not joined and satisfying the disclosure's precondition. It now runs the shared access check.
+- People whose full Matrix ID starts with two @ signs can sign in with their password again, such as `@@historical:example.org` (2b1ee37e31).
 
-- Federated events that authorize at their own position but not against current room state are now soft-failed and re-examined on a widening schedule, as the spec requires, instead of being permanently rejected.
+- A database read error no longer lets Tuwunel restart its counter at zero or number a room, event or state key twice. A server that cannot read its saved counter stops at startup with `initialize global counter`; look at the database before restarting (84f0e8a8ed, 14499a865f, f0d34ea82e, 3bd62cbd77).
 
-- Remote joins and inbound transactions acquired the room-state and federation mutexes in opposite orders, so joining an active room could freeze it until timeout. The order is now consistent everywhere.
+- After a crash or power loss, a room's member list and its history agree again about who joined. Each event now commits together with its room state, membership changes, read position and notifications, so an interrupted write cannot leave a new topic in the timeline while the room still shows the old one. Retrying a send after a lost answer returns the original event ID, not a second message (94cdd7ba3d, 5bdd7b6a0b, 2b3539c1ee).
 
-- The `get_missing_events` walk now has its own bound, preventing a large response limit from forcing unbounded timeline lookups. Ingest also no longer panics when a signed event's `auth_events` names a non-state event we already hold; the caught panic previously returned 500.
+- A message saved just before a restart is now made searchable and handed to other servers and bridges once Tuwunel is back. Push alerts and bridge messages that 2.1.0 left queued also go out on the first start after upgrading. If a bridge registration fails to load, matching events wait for a start that succeeds; a reload does not release them (e982d5637f, bbd3aae336, 0742f2de48).
 
-- Element X can again preview or open an unjoined room, fixing the retry-dialog loop reported by @utop-top in (#470). Room v12 ids lack a server name, so an empty hierarchy-root `via` list prevented federation. It is now seeded from servers recorded on invites. A room with no local invite record and no usable client-supplied `via` still cannot be previewed.
+- Callers from other servers who send audio and video through your native LiveKit server are now receive-only unless you list their server (MSC4595). Add a pattern such as `remote_publish_servers = ['^friends\.example\.org$']` under `[global.livekit]` (default empty), or `['.*']` for the 2.1.0 behavior. Local users are unchanged, and an external lk-jwt-service issues its own tokens (8245c066c3).
 
-- @dasha-uwu changed remote space-summary fan-out to wait for the first successful response instead of the first completed one.
+- Source builds no longer stop on a compiler recursion error in the room join code that 2.1.0 introduced. Sincere apologies to anyone it caught (b0da749477, 7b5e4ffa8c).
 
-- Thanks to @schlessera for reporting in (#552) that `POST /keys/signatures/upload` returned `200` with an empty `failures` map for valid, forged and malformed signatures alike, while storing unverified signatures from arbitrary relationships in other users' keys. Signatures are now verified against the signer's stored public key, only the three relationships defined by the spec are accepted, and every rejection returns a real errcode.
+- A browser shared by two accounts can now notify only the last one that registered. A push registration without `append: true` replaces other accounts' registrations for the same key, app and kind; clients such as Sable-next send `append: true` to keep both. Signing out everywhere or deactivating an account now removes its registrations too (4d264913d4, 78519d69c6).
 
-- @basnijholt fixed (#537) a sliding-sync room returning to the window after a new message with `initial: true` but no `num_live`, causing clients to classify the whole timeline, including that message, as history. MindRoom exposed the bug when agents went silent in idle rooms; both matrix-nio and matrix-js-sdk read the field.
+- People signing in through legacy SSO now click Continue before returning to a web client on the homeserver's own site, unless you list its host in `approved_redirect_hosts`. Only the server's own sign-in pages skip the prompt on their own, and the return URL now carries a single fresh `loginToken` (1fc6e5eb55, 91a2e1efff).
 
-- Typing indicators could remain active forever in sliding-sync clients such as Element X, diagnosed by @lhjt in (#519). Explicit stops were filtered out as empty lists, while expiry sweeps ran only during classic `/sync`. Both paths are fixed.
+- An email address the provider marks unverified can no longer link a new sign-in to an existing account. An admin's email approval is kept and sign-in stops, and automatic matching can create a separate account instead. Have the user verify the address, or approve the provider's stable `sub`; a provider set `trusted = true` can still link when it omits `email_verified` (b82935a7b2, f00e9591bb).
 
-- Servers behind a forward proxy can reach push gateways again, reported by @NekoCWD in (#554). The denylist rejected the proxy's private address before requests left the process, leaving no proxy log. Proxy endpoints named in configuration or the environment are now exempt, with a guard rejecting any destination that merely names the proxy host. Direct requests and locally resolving `socks4` and `socks5` proxies still filter destinations.
+- The browser's approval page now asks to continue signing in to the named app, with Continue and Cancel, and the session details page shows braces in a device name such as `Laptop {id}` as typed (cc0ae0e153, 5f84794d6f). Anyone mid sign-in when the server upgrades may need to start again, since a login token now works only at the page it was issued for (c9332b5b5c). Sign-in cookies are now cleared with `Secure` too (da22a5786c).
 
-- Thanks to @furfy for reporting in (#542) that `/forget` rejected rooms with no membership event, preventing users from removing admin-pruned rooms from their archive. It now refuses only senders who are still joined, knocked or invited.
+- When registration is closed, a client checking whether a username is free now gets the same 403 `M_FORBIDDEN` for every name (1d3de032d8). A password tried on an account that signs in another way now gets "Invalid username or password" and counts against the failed-login limit like a typo, on `/login` and the built-in page alike (0ed61e3d2e).
 
-- @obodnikov repaired non-unix builds again by fixing the journald Unix datagram socket (#547), sysfs storage-device discovery (#548), and a platform-neutral file symlink in media migrations (#549). All three surfaced while building 1.8.3 for Windows; CI still covers no non-unix target.
+- Some JWT sign-in tokens and LiveKit webhook requests that used to pass are now refused: an unsupported `crit` header, a false or non-boolean `b64`, or an audience that is not a string or list. JWT login gets 403 and the webhook 401 until the signer issues compatible tokens (c62d0f07f6). Native LiveKit tokens also allow data publishing exactly when they allow media (MSC4576, 3f6f495012).
 
-- Media downloads whose `Content-Type` differed only by case missed all framing and content-security headers, while a type merely mentioning HTML in a parameter wrongly received them. Headers now depend only on the trimmed, case-folded media type. Credit to @x86pup.
+- The newer QR sign-in (MSC4388) now gives a fixed time to approve the login, ten minutes by default (`session_ttl`), counted from its start. A session takes 100 sends; the 101st is refused with 404 `M_NOT_FOUND` and ends it, so start a fresh QR sign-in if approval runs long (d96fea993a).
 
-- Locked-account rejections now return the spec-required HTTP 401 instead of 400, thanks to @x86pup. Separately, remote errors are no longer relayed verbatim: only errors describing the remote room pass through, a remote 401 becomes 400, and all others become 502 with the origin named.
+- Ending a session in Matrix Authentication Service (MAS) no longer signs you out of other clients whose sessions Tuwunel issued, such as a phone MAS leaves off its device list (a9ac7b62e4). An unreadable stored dehydrated device now returns a server error (5a01569582).
 
-- Admin commands prefixed by a space matched neither the command prefix nor the escape check, so they vanished without a reply or log entry. Fixed by @x86pup.
+- A moderator who has left a room can no longer list it in the public directory or take it out until they rejoin (3e2e27cef5). Restricted rooms check that a person qualifies when they join, even for a join scheduled earlier (20081594ee). A suspended user can reply in an invite-only room shared only with server admins, and changing their account email returns 403 (MSC3823, 68f189e81f, 7782a6a89b).
 
-- A successful `media delete` no longer reports failure or aborts startup command lists. The command had returned confirmation through the error path, so success appeared as failure and stopped boot. Also fixed by @x86pup.
+- A message redacted before your server received it now arrives with its text already gone, backfill included, and a removal sent by another user on the original sender's server takes effect (MSC1659, a5bbddcfa3, f60ed2c699).
 
-- Thanks to @isosphere for reporting in (#540) that `media delete-range` rejected its direction at runtime using flag spellings the parser did not accept. The constraint now lives in the parser and appears in the usage line.
+- Old-format invites from other servers now carry only `type`, `state_key`, `sender` and `content` for each room detail, and a version 12 invite without a usable create event is refused (MSC4311, 8e0ba699cc). A join or knock that leaves `origin` out is accepted (c94a0db133). Looking up a remote alias answers 403 for a blocked server, 404 for a missing alias and 502 for an unusable reply, not 500 (cd3e3ef5da, d68c609721).
 
-- @x86pup raised the report-reason limit from 750 to 2000 bytes.
+- When you send from your phone, your other devices no longer receive its `transaction_id` with the event (MSC3970, 7e621be41a). A client that reuses a transaction ID for a different type of to-device message now has both delivered; retrying a send that succeeded before the upgrade can deliver it once more (c689582c34).
 
-- Logged-out email password resets can complete again. The final step was rejected with `M_MISSING_TOKEN` before reaching the route because logged-out users have no access token. Element Web then showed "make sure you clicked the link in the email," although they had already done so.
+- Paging history in the other direction no longer skips the message at the turning point (MSC4492); a backward token saved before the upgrade can repeat one event once (20b000cf6e). A malformed `from` on threads and relations now answers 400 `M_INVALID_PARAM`, not 500 (MSC3856, 15efaaf031).
 
-- Validated registration email proofs are now single-use, so one verification email creates one account. Reuse required `smtp.connection_uri` plus either `require_email_for_registration` or `require_email_for_token_registration`; all three default to off.
+- A client reading room state from the end of a sync (MSC4222) now sees its own join (49187b3377), and an invitation from someone you ignore stays hidden even when your user ID is JSON-escaped in it (6f37f46aef). `/versions` stops advertising the unstable `org.matrix.msc3773` flag, so clients should check for Matrix v1.4 (MSC3773, 3f859e2f2f).
 
-- A UIAA short-circuit is removed (c564d9e23). With the passwordless sentinel and an OAuth session row, any `m.login.password` dictionary could satisfy the entire interactive-auth challenge, even for flows with no password stage. This covered password changes, device deletion, deactivation and cross-signing uploads, and required a valid access token for the account.
+- Retrying a fallback key upload no longer makes a used key look fresh (MSC2732, MSC4543, f6209c3329, 17825df667). Saving a sync filter can no longer overwrite one the account already uses (241978c485). Only the sender sees an event's stable `delay_id` (MSC4140, fb5d69a147), and an event of exactly 65,536 bytes passes the size check (f9c982243b).
 
-- Under `shared` history visibility, checks used current membership, hiding all history from users who had left, including their own messages from before departure. Former members can now see history through their latest leave event.
+- You can run an offline integrity check in read-only mode without also turning off migrations, and an unreachable S3 or Google Cloud Storage bucket no longer makes a maintenance run exit with an error (9cd8a91184, 00325bdbde).
 
-- `!admin server show-config` now masks the OIDC registration access token. Because `federate_admin_room` defaults to `true`, the cleartext bearer credential may have reached remote servers whose admins were invited to the admin room. Rotate or unset it, and redact the old message.
+- Admin commands that run from SIGUSR2 or at startup now log whether they worked, at INFO or ERROR, in packaged services instead of writing to stdout (064bae5795). A full admin queue refuses the extra command with a logged warning instead of stalling the room (e67b68eaa5).
 
-- Setting that token blocks next-generation auth for every ordinary client, including Element X, because Matrix clients do not send an RFC 7591 initial access token. Startup now warns about it.
+- A restart no longer hangs on one kind of damaged write-ahead log record, and closing a log after a partial write no longer cuts off later data (RocksDB 11.14.0, 20b11fa78f). Recovery can still lose writes after a failed log write.
 
-- Sliding-sync rooms whose payload failed to build no longer advance the cursor and disappear permanently from the connection. Only delivered rooms advance now; each room's payload, receipts, private read marker and account data commit together or not at all.
+- Names and avatars now come along when you import a Conduit database, read from its `userid_profile` table, leaving alone any profile cleared or erased here (36e03b15f8, 947a51f758). Startup now refuses a database that records migration steps this build does not know (bcabf58e4b). An imported lock or suspension you lifted may need lifting once more after upgrading, since imports now copy them once (7459bf826a).
 
-- Rejected federated invites can now be dismissed. Sending the leave retraction previously required resolved room state, so every request failed forever; it now depends only on membership.
-
-- A user's own private read marker, room account data and notification-read state no longer affect sliding-sync room ranking or displace another room from the list window.
-
-- An identical `PUT` to `/state` now returns the existing event id instead of appending a duplicate, so bots that reassert room state on restart stop creating copies. The guard deliberately applies only to joined senders because it returns before authorization; otherwise, a departed author could confirm the current value of any state key they once authored. That matters only with `joined` or `invited` history visibility.
-
-- Room push rules disabled by the user no longer reactivate in successor rooms after an upgrade, and upgraded rooms no longer become quieter than the user's setting (55a09e63f).
-
-- Positioning a push rule after the last rule of its kind, or first in an empty kind, no longer panics or returns 500. Any authenticated local user could trigger this through `PUT /_matrix/client/v3/pushrules/{scope}/{kind}/{ruleId}` with `after`; fixed in the ruma pin (2de190c11).
-
-- Conduwuit media imports no longer treat destination storage failures as success (0282290c9). Previously, the import counted the failure as skipped and wrote its completion marker, permanently losing the media even though the source rows remained in the same database. This fix prevents future loss but does not repair imports already run on 1.8.0 through 1.8.3, where the marker is already set.
-
-- A panicking database write no longer poisons the sequence-counter lock and causes every `/sync` and new event to panic until restart (92c81ea87, b8e2f5753).
-
-- The appservice registry's spawned-worker load no longer races registration. Before the load finished, a new registration could be reread by its scan, rejected as a duplicate id, and shut down the server (d5207d4d1).
-
-- Invalid client `since` tokens on purely local `/publicRooms` queries no longer return a 502 blaming an upstream server that was never contacted. The failure wrapper now covers only the federated path (760dbd3ac, regression 9a879776c shipped in v1.7.1).
-
-- Dynamic client registration now rejects dotless native redirect schemes (cd2c6bde8).
-
-- `/search` now limits context to 20 events on either side of each result instead of accepting the client's value without a bound (44632fb44).
-
-- With `bundle_edit_relations` enabled, bundled edits no longer expose the sending client's transaction id to other users (c11a2c213). The always-on thread `latest_event` embed still does and is unchanged.
-
-- The container image now includes `procps`, providing the `kill` binary required by the documented container reload (276b5358f).
+- People whose private read position got stuck after an import can mark newer messages read again (1d681984eb). The first start with migrations on also moves a thread receipt saved without its thread, so a room-wide read leaves it alone (3e95fd15fc), and restores the previous topic and its setter on an imported topic change (c1cc275226). The integrity check also keeps room state a saved sliding sync connection still needs (675c61b97c).

@@ -1,25 +1,32 @@
+use std::{any::TypeId, borrow::Cow};
+
 use ruma::{
-	CanonicalJsonValue, OwnedUserId,
+	CanonicalJsonValue, DeviceId, OwnedUserId, UserId,
 	api::{
 		IncomingRequest,
-		client::uiaa::{AuthData, AuthFlow, AuthType, Jwt, UiaaInfo},
+		client::uiaa::{AuthData, AuthFlow, AuthType, UiaaInfo},
 	},
 };
 use serde_json::{json, value::to_raw_value};
 use tuwunel_core::{
 	Err, Error, Result, err, is_equal_to, utils,
 	utils::{
-		OptionExt,
+		BoolExt, OptionExt,
 		future::{OptionFutureExt, TryExtExt},
 	},
 };
 use tuwunel_service::{Services, uiaa::SESSION_ID_LENGTH};
 
-use crate::{Ruma, client::jwt};
+#[cfg(feature = "jwt_login")]
+use super::jwt::validate_user;
+use crate::Ruma;
 
-pub(crate) async fn auth_uiaa<T>(services: &Services, body: &Ruma<T>) -> Result<OwnedUserId>
+/// Authenticates a user through the request's UIAA flow.
+///
+/// The configured authentication stages determine whether the flow is complete.
+pub async fn auth_uiaa<T>(services: &Services, body: &Ruma<T>) -> Result<OwnedUserId>
 where
-	T: IncomingRequest + Send + Sync,
+	T: IncomingRequest + Send + Sync + 'static,
 {
 	let sender_user = body.sender_user.as_deref();
 
@@ -28,52 +35,31 @@ where
 		.map_async(|sender_user| services.users.origin(sender_user).ok())
 		.unwrap_or(None)
 		.await;
-	let has_password = sender_user
-		.map_async(|sender_user| {
-			services
-				.users
-				.has_password(sender_user)
-				.unwrap_or(false)
-		})
-		.unwrap_or(false)
-		.await || (cfg!(feature = "ldap") && services.config.ldap.enable);
 
-	// Determine the exact IdP to bind to the UIAA session.
-	//
-	// The correct binding comes from the device that made this request, not
-	// from a heuristic scan of all user sessions.  Rules:
-	//
-	//  1. Preferred: the device is tagged with an idp_id from when it was created
-	//     via the OIDC token endpoint → use that idp_id directly. This is exact and
-	//     correct even on multi-provider servers.
-	//  2. Fallback: the device has no idp tag (pre-dates the idp_id field or was
-	//     created through a legacy path) but origin=="sso" and only one provider is
-	//     configured → routing is still unambiguous.
-	//  3. Otherwise: cannot determine provider → do NOT advertise m.login.sso.
+	let ldap_origin = cfg!(feature = "ldap")
+		&& services.config.ldap.enable
+		&& user_origin.as_deref() == Some("ldap");
+
+	let has_password = ldap_origin
+		|| sender_user
+			.map_async(|sender_user| {
+				services
+					.users
+					.has_password(sender_user)
+					.unwrap_or(false)
+			})
+			.unwrap_or(false)
+			.await;
+
 	let sso_flow = [AuthType::Sso];
-	let bound_idp: Option<String> = sender_user
-		.map_async(async |sender_user| {
-			body.sender_device
-				.as_deref()
-				.map_async(async |device_id| {
-					services
-						.users
-						.get_oidc_device_idp(sender_user, device_id)
-						.await
-						.filter(|s| !s.is_empty())
-				})
-				.await
-				.flatten()
-				.or_else(|| {
-					let use_sso = user_origin
-						.as_deref()
-						.is_some_and(is_equal_to!("sso"))
-						&& services.config.identity_provider.len() == 1;
-
-					use_sso
-						.then(|| services.oauth.providers.get_default_id())
-						.flatten()
-				})
+	let bound_idp = sender_user
+		.map_async(|sender_user| {
+			select_idp(
+				services,
+				sender_user,
+				body.sender_device.as_deref(),
+				user_origin.as_deref(),
+			)
 		})
 		.await
 		.flatten();
@@ -81,7 +67,7 @@ where
 	let has_sso = bound_idp.is_some();
 
 	let jwt_flow = [AuthType::Jwt];
-	let has_jwt = services.config.jwt.enable;
+	let has_jwt = cfg!(feature = "jwt_login") && services.config.jwt.enable;
 
 	let mut uiaainfo = UiaaInfo {
 		flows: has_password
@@ -107,15 +93,24 @@ where
 		.map(serde_json::from_value)
 		.transpose()?
 	{
-		| Some(AuthData::Jwt(Jwt { ref token, .. })) => {
-			let sender_user = jwt::validate_user(services, token)?;
+		#[cfg(feature = "jwt_login")]
+		| Some(AuthData::Jwt(ref jwt)) => {
+			let sender_user = validate_user(services, &jwt.token)?;
+
 			if !services.users.exists(&sender_user).await {
 				return Err!(Request(NotFound("User {sender_user} is not registered.")));
 			}
 
+			services
+				.users
+				.deactivated_check(&sender_user)
+				.await?;
+
 			// Success!
 			Ok(sender_user)
 		},
+		#[cfg(not(feature = "jwt_login"))]
+		| Some(AuthData::Jwt(_)) => Err!(Request(Unauthorized("JWT login is not enabled."))),
 		| Some(ref auth) => {
 			let sender_user = body
 				.sender_user
@@ -125,7 +120,7 @@ where
 			let sender_device = body.sender_device()?;
 			let (worked, uiaainfo) = services
 				.uiaa
-				.try_auth(sender_user, sender_device, auth, &uiaainfo)
+				.try_auth(sender_user, sender_device, auth, &uiaainfo, body.rate_limit_ip.ok())
 				.await?;
 
 			if !worked {
@@ -145,9 +140,7 @@ where
 				let sender_device = body.sender_device()?;
 				uiaainfo.session = Some(utils::random_string(SESSION_ID_LENGTH));
 
-				// Bind the exact IdP determined above into the UIAA session so
-				// the SSO fallback page can route re-authentication to the
-				// correct provider without any further heuristic lookups.
+				// The SSO fallback page routes re-authentication to the provider bound here.
 				if let Some(ref idp) = bound_idp {
 					uiaainfo.params = to_raw_value(&json!({
 						"m.login.sso": {
@@ -157,13 +150,62 @@ where
 					.ok();
 				}
 
-				services
-					.uiaa
-					.create(sender_user, sender_device, &uiaainfo, json);
+				services.uiaa.create(
+					sender_user,
+					sender_device,
+					&uiaainfo,
+					json,
+					TypeId::of::<T>(),
+				);
 
 				Err(Error::Uiaa(uiaainfo))
 			},
 			| _ => Err!(Request(NotJson("JSON body is not valid"))),
 		},
 	}
+}
+
+/// Choose the identity provider to bind to the UIAA session's SSO stage.
+///
+/// A device the OIDC token endpoint tagged binds its own provider. Otherwise an
+/// `sso` account on a single-provider server binds that provider. Failing both,
+/// it binds a configured provider the account's sessions link, as ranked by
+/// `Sessions::linked_provider`. The SSO callback completes the stage only for
+/// an identity that resolves to the UIAA session's owner.
+async fn select_idp<'a>(
+	services: &'a Services,
+	sender_user: &UserId,
+	sender_device: Option<&DeviceId>,
+	user_origin: Option<&str>,
+) -> Option<Cow<'a, str>> {
+	let tagged = sender_device
+		.map_async(|device_id| {
+			services
+				.users
+				.get_oidc_device_idp(sender_user, device_id)
+		})
+		.await
+		.flatten()
+		.map(Cow::Owned)
+		.or_else(|| {
+			let single = user_origin.is_some_and(is_equal_to!("sso"))
+				&& services.config.identity_provider.len() == 1;
+
+			single
+				.and_then(|| services.oauth.providers.find_default_config())
+				.map(|provider| Cow::Borrowed(provider.id()))
+		});
+
+	tagged
+		.is_none()
+		.then_async(|| {
+			services
+				.oauth
+				.sessions
+				.linked_provider(sender_user)
+		})
+		.await
+		.flatten()
+		.map(Cow::Borrowed)
+		.or(tagged)
 }

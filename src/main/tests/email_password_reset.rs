@@ -1,17 +1,25 @@
 #![cfg(test)]
+#![cfg(feature = "email")]
+#![cfg(feature = "jwt_login")]
 
-use fixture::run as run_fixture;
+use harness::run as run_fixture;
 use tuwunel_core::{
 	Result,
 	ruma::exports::serde::{Deserialize, Serialize},
 };
 
-#[path = "email_password_reset/fixture.rs"]
+#[expect(dead_code)] // Only the readiness probe is used from the client harness.
+mod client;
+#[expect(dead_code)] // Only `boot_with` is used from the boot fixture.
 mod fixture;
+#[path = "email_password_reset/harness.rs"]
+mod harness;
 #[path = "email_password_reset/http.rs"]
 mod http;
+mod jwt;
 #[path = "email_password_reset/scenarios.rs"]
 mod scenarios;
+mod smtp;
 
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "tuwunel_core::ruma::exports::serde")]
@@ -22,6 +30,7 @@ struct RestartState {
 	a_password_hash: String,
 	b_password_hash: String,
 	masked: (u16, String),
+	deactivated_sid: String,
 }
 
 #[derive(Clone, Copy)]

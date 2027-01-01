@@ -1,11 +1,11 @@
 # Summary
 
-[👋 Help Us Help You](funding.md)
+- [Introduction](introduction.md)
 
 # Installation
 
-- [Introduction](introduction.md)
 - [Deployment](deploying.md)
+  - [Migration](migrating.md)
   - [Configuration](configuration.md)
     - [Examples](configuration/examples.md)
     - [Regeneration](configuration/regeneration.md)
@@ -16,6 +16,8 @@
     - [Reverse Proxy - Nginx](deploying/reverse-proxy-nginx.md)
     - [Reverse Proxy - Traefik](deploying/reverse-proxy-traefik.md)
     - [Example: root domain delegation](deploying/root-domain-delegation.md)
+  - [Verifying Releases](deploying/verifying.md)
+  - [Alpine Linux](deploying/alpine.md)
   - [Arch Linux](deploying/arch-linux.md)
   - [Debian](deploying/debian.md)
   - [FreeBSD](deploying/freebsd.md)
@@ -27,6 +29,7 @@
     - [Docker](deploying/docker.md)
     - [Podman](deploying/podman-systemd.md)
     - [Kubernetes](deploying/kubernetes.md)
+    - [Security profiles and limits](deploying/container-security.md)
 
 # Operation
 
@@ -41,21 +44,42 @@
     - [Authentik](authentication/providers/authentik.md)
     - [Keycloak](authentication/providers/keycloak.md)
     - [Matrix Authentication Service](authentication/providers/mas.md)
+  - [Migrating Databases](authentication/migrating.md)
 - [Multimedia and Storage](media.md)
   - [Storage Providers](media/storage.md)
   - [URL Previews](media/url-previews.md)
   - [Management](media/management.md)
 - [Video and Voice Conferencing](calls.md)
   - [Matrix RTC (Element Call)](calls/matrix_rtc.md)
+    - [Installation](calls/matrix_rtc/installation.md)
+    - [Reverse Proxy](calls/matrix_rtc/reverse-proxy.md)
+    - [Native Mode](calls/matrix_rtc/native.md)
+    - [Application Service Mode](calls/matrix_rtc/appservice.md)
+    - [Delayed and Sticky Events](calls/matrix_rtc/events.md)
+    - [TURN Relays](calls/matrix_rtc/turn.md)
+    - [Troubleshooting](calls/matrix_rtc/troubleshooting.md)
   - [Legacy Telephony (TURN)](calls/turn.md)
 - [Bridge and Application Services](appservices.md)
 - [Push Notifications](pushers.md)
 - [Policy and Moderation](moderation.md)
+  - [Admin Commands](moderation/admin-commands.md)
+  - [Blocklists](moderation/blocklists.md)
+  - [Invites](moderation/invites.md)
+  - [Policy Servers](moderation/policy-servers.md)
+  - [Antispam Bot Callbacks](moderation/antispam.md)
+  - [Redactions](moderation/redactions.md)
+  - [Outbound Requests](moderation/outbound-requests.md)
+  - [Spam Incidents](moderation/spam-incidents.md)
 
 # Servicing
 
+- [Backup and Recovery](backups.md)
 - [Maintenance](maintenance.md)
 - [Troubleshooting](troubleshooting.md)
+  - [Tuwunel and Matrix](troubleshooting/matrix.md)
+  - [DNS](troubleshooting/dns.md)
+  - [RocksDB](troubleshooting/rocksdb.md)
+  - [Debugging](troubleshooting/debugging.md)
 
 # Engineering
 
@@ -68,12 +92,14 @@
     - [Complement Interoperability](development/compliance/complement-interop.md)
     - [Complemau Results](development/compliance/complemau.md)
     - [Synapse Admin API](development/compliance/synapse-admin.md)
+  - [Build Features](development/build-features.md)
   - [Testing and Delivery](development/testing.md)
     - [Docker Builder](development/testing/bake.md)
     - [Matrix Selectors](development/testing/matrix.md)
     - [Benchmarks and Performance](development/testing/performance.md)
     - [Pipeline Phases](development/testing/pipeline.md)
     - [Complement Testing](development/testing/complement.md)
+  - [Nix Binary Cache](development/nix.md)
   - [Hot Reloading ("Live" Development)](development/hot_reload.md)
   - [RISC-V](development/riscv.md)
   - [32-bit ARM](development/arm32.md)
@@ -81,3 +107,4 @@
 ---
 
 [💕 Community Code of Conduct](CODE_OF_CONDUCT.md)
+[👋 Help Us Help You](funding.md)

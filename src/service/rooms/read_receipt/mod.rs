@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use ruma::{
-	MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
+	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
 	api::appservice::event::push_events::v1::EphemeralData,
 	events::{
 		AnySyncEphemeralRoomEvent, SyncEphemeralRoomEvent,
@@ -21,17 +21,20 @@ use tuwunel_core::{
 	Result, debug,
 	debug::INFO_SPAN_LEVEL,
 	err,
-	matrix::{
-		Event,
-		pdu::{PduCount, PduId, RawPduId},
-	},
+	result::NotFound,
 	smallstr::SmallString,
 	smallvec::SmallVec,
 	utils::{BoolExt, IterStream},
 	warn,
 };
+use tuwunel_database::Txn;
+use tuwunel_matrix::{
+	Event,
+	pdu::{PduCount, PduId, RawPduId},
+};
 
 use self::data::{Data, ReceiptItem};
+use crate::{globals::Permit, pusher::Counters};
 
 /// Private read receipts surfaced by `private_read_get`. One legacy
 /// unthreaded row plus zero or more per-thread rows; inline-1 catches the
@@ -58,6 +61,20 @@ pub struct PrivateRead<'a> {
 	pub ts: MilliSecondsSinceUnixEpoch,
 	pub thread: &'a ReceiptThread,
 	pub announce: bool,
+}
+
+/// What staging a private read marker did.
+///
+/// The caller keeps it through the commit, since an announced marker's sequence
+/// number retires when it drops.
+pub enum Marked {
+	/// The marker stands, and nothing was staged.
+	Unchanged,
+
+	/// The marker advances in the staged write.
+	///
+	/// An announced one carries its sync gate's sequence number.
+	Advanced(Option<Permit>),
 }
 
 pub struct Service {
@@ -128,6 +145,16 @@ impl Service {
 		}
 
 		true
+	}
+
+	/// Whether a marker at `incoming` supersedes one stored at `current`, by
+	/// the ordering read receipts are gated on.
+	///
+	/// An identical event id never advances, and an id that does not resolve
+	/// to a known PDU on either side counts as an advance.
+	#[tracing::instrument(level = "debug", skip(self), ret(level = "trace"))]
+	pub async fn receipt_advanced(&self, current: Option<&EventId>, incoming: &EventId) -> bool {
+		self.db.receipt_advanced(current, incoming).await
 	}
 
 	/// Gets every stored private read receipt for `(room, user)`. Returns
@@ -270,8 +297,8 @@ impl Service {
 
 		self.build_private_read_event_fallible(shortroomid, count, ts, user_id, thread_kind)
 			.await
-			.map(Some)
-			.or_else(|error| error.is_not_found().then(skip).ok_or(error))
+			.optional()
+			.map(|event| event.or_else(skip))
 	}
 
 	async fn build_private_read_event(
@@ -382,10 +409,65 @@ impl Service {
 	///
 	/// Unthreaded writes supersede prior per-thread rows so the room-wide
 	/// receipt subsumes thread state. Returns whether the marker advanced; a
-	/// position at or behind the stored one writes nothing.
+	/// position at or behind the stored one writes nothing. The comparison and
+	/// the write run under the user's notification counter lock, which an
+	/// append holds while it stages its sender's marker, so neither writer
+	/// overwrites a marker the other wrote after its read.
 	#[tracing::instrument(skip(self), level = "debug", name = "set_private")]
-	pub async fn private_read_set(&self, private_read: PrivateRead<'_>) -> bool {
-		self.db.private_read_set(private_read).await
+	pub async fn private_read_set(
+		&self,
+		private_read @ PrivateRead { room_id, user_id, .. }: PrivateRead<'_>,
+	) -> bool {
+		let _counters = self
+			.services
+			.pusher
+			.lock_counters([(room_id.to_owned(), user_id.to_owned())])
+			.await;
+
+		let Some(advance) = self.db.private_read_advance(private_read).await else {
+			return false;
+		};
+
+		let (txn, _permit) = self
+			.db
+			.stage_private_read(self.services.db.txn(), private_read, advance)
+			.await;
+
+		txn.execute();
+
+		true
+	}
+
+	/// Stages a private read marker into a write whose caller holds the user's
+	/// notification counter lock.
+	///
+	/// Nothing is staged when the marker does not advance, or when an announced
+	/// write cannot read its sync snapshot. The caller commits the returned
+	/// transaction before releasing the counters, and keeps the outcome until
+	/// then.
+	#[tracing::instrument(
+		skip(self, txn, counters),
+		level = "debug",
+		name = "stage_private"
+	)]
+	pub async fn stage_private_read(
+		&self,
+		txn: Txn,
+		private_read @ PrivateRead { room_id, user_id, .. }: PrivateRead<'_>,
+		counters: &Counters,
+	) -> (Txn, Marked) {
+		debug_assert!(counters.covers(room_id, user_id), "the marker holds its counters");
+
+		let Some(advance) = self.db.private_read_advance(private_read).await else {
+			return (txn, Marked::Unchanged);
+		};
+
+		let (txn, permit) = self
+			.db
+			.stage_private_read(txn, private_read, advance)
+			.await;
+
+		(txn, Marked::Advanced(permit))
 	}
 
 	/// Returns the private read marker PDU count.
@@ -489,20 +571,34 @@ pub fn pack_receipts_fallible<I>(
 where
 	I: Iterator<Item = Raw<AnySyncEphemeralRoomEvent>>,
 {
-	let json = receipts.try_fold(BTreeMap::new(), |mut json, value| -> Result<_> {
-		let value = serde_json::from_str::<SyncEphemeralRoomEvent<ReceiptEventContent>>(
-			value.json().get(),
-		)?;
+	let content =
+		receipts.try_fold(ReceiptEventContent(BTreeMap::new()), |json, value| -> Result<_> {
+			let value = serde_json::from_str::<SyncEphemeralRoomEvent<ReceiptEventContent>>(
+				value.json().get(),
+			)?;
 
-		for (event, receipt) in value.content {
-			json.insert(event, receipt);
-		}
+			Ok(merge_receipts(json, value.content))
+		})?;
 
-		Ok(json)
-	})?;
-
-	let content = ReceiptEventContent(json);
 	let event = to_raw_value(&SyncEphemeralRoomEvent { content })?;
 
 	Ok(Raw::from_json(event))
+}
+
+fn merge_receipts(
+	mut content: ReceiptEventContent,
+	incoming: ReceiptEventContent,
+) -> ReceiptEventContent {
+	for (event, receipts) in incoming {
+		let merged = content.0.entry(event).or_default();
+
+		for (receipt_type, users) in receipts {
+			merged
+				.entry(receipt_type)
+				.or_default()
+				.extend(users);
+		}
+	}
+
+	content
 }

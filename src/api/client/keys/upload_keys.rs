@@ -2,10 +2,10 @@ use axum::extract::State;
 use ruma::{
 	DeviceId, UserId, api::client::keys::upload_keys, encryption::DeviceKeys, serde::Raw,
 };
-use tuwunel_core::{Err, Result, debug, err};
+use tuwunel_core::{Err, Result, debug, err, utils::result::NotFound};
 use tuwunel_service::Services;
 
-use crate::Ruma;
+use crate::RumaInline;
 
 /// # `POST /_matrix/client/r0/keys/upload`
 ///
@@ -16,7 +16,7 @@ use crate::Ruma;
 ///   existing keys?)
 pub(crate) async fn upload_keys_route(
 	State(services): State<crate::State>,
-	body: Ruma<upload_keys::v3::Request>,
+	body: RumaInline<upload_keys::v3::Request>,
 ) -> Result<upload_keys::v3::Response> {
 	let sender_user = body.sender_user();
 	let sender_device = body.sender_device()?;
@@ -27,7 +27,7 @@ pub(crate) async fn upload_keys_route(
 			sender_user,
 			sender_device,
 			&body.one_time_keys,
-			services.config.one_time_key_limit,
+			services.config.encryption.one_time_key_limit,
 		)
 		.await?;
 
@@ -80,12 +80,21 @@ async fn store_device_keys(
 	// Workaround for a nheko bug which omits cross-signing signatures when
 	// re-uploading the same DeviceKeys: ignore an exact-copy re-upload so the
 	// existing signatures are preserved.
-	let unchanged = services
+	let existing = services
 		.users
 		.get_device_keys(sender_user, sender_device)
 		.await
-		.and_then(|keys| keys.deserialize().map_err(Into::into))
-		.is_ok_and(|existing| existing.keys == new_keys.keys);
+		.optional()
+		.and_then(|existing| {
+			existing
+				.map(|keys| keys.deserialize().map_err(Into::into))
+				.transpose()
+		})
+		.map_err(|error| {
+			err!(Database(debug_warn!("Failed to read stored device keys: {error}")))
+		})?;
+
+	let unchanged = existing.is_some_and(|existing| existing.keys == new_keys.keys);
 
 	if unchanged {
 		debug!(
@@ -101,7 +110,5 @@ async fn store_device_keys(
 	services
 		.users
 		.add_device_keys(sender_user, sender_device, device_keys)
-		.await;
-
-	Ok(())
+		.await
 }

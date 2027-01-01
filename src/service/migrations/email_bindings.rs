@@ -1,9 +1,14 @@
-use futures::StreamExt;
-use ruma::{MilliSecondsSinceUnixEpoch, ServerName, thirdparty::Medium};
-use tuwunel_core::{Result, debug_warn, err, info, warn};
+use std::sync::Arc;
 
-use super::local_user_id;
-use crate::{Services, threepid::canonicalize_email};
+use futures::TryStreamExt;
+use ruma::{MilliSecondsSinceUnixEpoch, thirdparty::Medium};
+use tuwunel_core::{Result, debug_warn, err, info, warn};
+use tuwunel_database::Map;
+
+use crate::{
+	Services,
+	integrity::email_bindings::{Bindable, Row, bindable, column, rows},
+};
 
 /// Adopts the email addresses a foreign database binds in a column of its own.
 ///
@@ -12,31 +17,31 @@ use crate::{Services, threepid::canonicalize_email};
 /// is invisible here and the address looks unclaimed. Adopting it keeps the
 /// address answering for its owner, which is what an account authenticated by
 /// an identity provider carries instead of a password.
+pub(super) async fn migrate_email_bindings(services: &Services) -> Result {
+	let Some(localpart_email) = column(services)? else {
+		return Ok(());
+	};
+
+	adopt_email_bindings(services, &localpart_email).await
+}
+
+/// Adopts every binding an opened foreign column holds.
 ///
 /// Addresses are taken one at a time because two foreign addresses can fold
 /// onto one canonical key, and a concurrent pass would clear both through the
 /// in-use check before either wrote the reverse row.
-pub(super) async fn migrate_email_bindings(services: &Services) -> Result {
-	let Some(localpart_email) = services.db.open_cf("localpart_email")? else {
-		return Ok(());
-	};
-
-	let server_name = services.globals.server_name();
+pub(super) async fn adopt_email_bindings(
+	services: &Services,
+	localpart_email: &Arc<Map>,
+) -> Result {
 	let bound_at = MilliSecondsSinceUnixEpoch::now();
 	let cork = services.db.cork_and_sync();
 
-	let (adopted, skipped, unreadable) = localpart_email
-		.stream()
-		.fold((0_usize, 0_usize, 0_usize), async |acc, binding: Result<(&str, &str)>| {
-			let adopted = match binding {
-				| Err(e) => Err(e),
-				| Ok((localpart, address)) =>
-					adopt_one(services, server_name, bound_at, localpart, address).await,
-			};
-
-			tally_adoption(acc, adopted)
+	let (adopted, skipped, failed_lookups) = rows(services, localpart_email)
+		.try_fold((0_usize, 0_usize, 0_usize), async |acc, row| {
+			Ok(tally_adoption(acc, adopt_one(services, bound_at, row).await))
 		})
-		.await;
+		.await?;
 
 	drop(cork);
 
@@ -52,71 +57,62 @@ pub(super) async fn migrate_email_bindings(services: &Services) -> Result {
 
 	// Leaving the marker unstamped is what makes a read failure recoverable: the
 	// pass is idempotent, so the next boot retries it whole.
-	unreadable
+	failed_lookups
 		.eq(&0)
 		.then_some(())
-		.ok_or_else(|| err!(Database("{unreadable} email bindings could not be read")))
+		.ok_or_else(|| err!(Database("{failed_lookups} email bindings could not be read")))
 }
 
 /// Binds one foreign row, reporting whether it produced a binding.
 ///
-/// A `false` return is a row with nothing to bind: an unusable localpart or
-/// address, an account absent here, the server's own, or an address already
-/// held by a different account, which this store cannot represent twice. An
-/// error is a read that failed and must not be mistaken for any of them.
+/// A `false` return is a row with nothing to bind: a key that is not text, an
+/// unusable localpart or address, an account absent here, the server's own, or
+/// an address already held by a different account, which this store cannot
+/// represent twice. An error is a lookup that failed and must not be mistaken
+/// for any of them.
 async fn adopt_one(
 	services: &Services,
-	server_name: &ServerName,
 	bound_at: MilliSecondsSinceUnixEpoch,
-	localpart: &str,
-	address: &str,
+	row: Row,
 ) -> Result<bool> {
-	let Some(user_id) = local_user_id(localpart, server_name) else {
-		debug_warn!(%localpart, "skipping an unusable localpart");
-		return Ok(false);
+	let (user_id, address) = match row {
+		| Row::Binding { user_id, address, .. } => (user_id, address),
+		| Row::UnusableLocalpart { localpart } => {
+			debug_warn!(%localpart, "skipping an unusable localpart");
+			return Ok(false);
+		},
+		| Row::Unparsable { key } => {
+			warn!(key = %key.escape_ascii(), "skipping an email binding that is not text");
+			return Ok(false);
+		},
 	};
 
-	// A deactivated account still reserves its address, since neither server
-	// unhooks a binding on deactivation.
-	match services.db["userid_password"].get(&user_id).await {
-		| Ok(_) if user_id != services.globals.server_user => (),
-		| Ok(_) => return Ok(false),
-		| Err(e) if e.is_not_found() => return Ok(false),
-		| Err(e) => return Err(e),
-	}
-
-	let Ok(email_canon) = canonicalize_email(address) else {
-		debug_warn!(%localpart, "skipping an unusable address");
-		return Ok(false);
+	let email_canon = match bindable(services, &user_id, &address).await? {
+		| Bindable::NoAccount => return Ok(false),
+		| Bindable::Canonical(email_canon) => email_canon,
+		| Bindable::UnusableAddress => {
+			debug_warn!(localpart = %user_id.localpart(), "skipping an unusable address");
+			return Ok(false);
+		},
 	};
-
-	if services
-		.threepid
-		.bound_elsewhere(&user_id, &email_canon)
-		.await?
-	{
-		return Ok(false);
-	}
 
 	services
 		.threepid
-		.put_binding(&user_id, &email_canon, Medium::Email, bound_at, bound_at)
-		.await;
-
-	Ok(true)
+		.bind_unclaimed(&user_id, &email_canon, Medium::Email, bound_at)
+		.await
 }
 
 fn tally_adoption(
-	(adopted, skipped, unreadable): (usize, usize, usize),
+	(adopted, skipped, failed_lookups): (usize, usize, usize),
 	result: Result<bool>,
 ) -> (usize, usize, usize) {
 	match result {
-		| Ok(true) => (adopted.saturating_add(1), skipped, unreadable),
-		| Ok(false) => (adopted, skipped.saturating_add(1), unreadable),
+		| Ok(true) => (adopted.saturating_add(1), skipped, failed_lookups),
+		| Ok(false) => (adopted, skipped.saturating_add(1), failed_lookups),
 		| Err(e) => {
 			warn!(error = %e, "an email binding could not be read");
 
-			(adopted, skipped, unreadable.saturating_add(1))
+			(adopted, skipped, failed_lookups.saturating_add(1))
 		},
 	}
 }

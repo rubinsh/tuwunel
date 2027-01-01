@@ -1,33 +1,58 @@
-use std::collections::BTreeMap;
-
 use axum::extract::State;
-use futures::{FutureExt, future::try_join4};
+use futures::future::{join, try_join3};
 use ruma::{
-	DeviceId, RoomId, TransactionId, UserId,
-	api::client::message::send_message_event,
+	EventId, OwnedEventId, RoomId, UserId,
+	api::client::message::{
+		send_message_event, send_message_event::v3::Response as SendMessageResponse,
+	},
 	events::{
-		AnyMessageLikeEventContent, MessageLikeEventType,
-		reaction::ReactionEventContent,
-		room::{encrypted::Relation, redaction::RoomRedactionEventContent},
+		AnyMessageLikeEventContent, MessageLikeEventType, reaction::ReactionEventContent,
+		room::redaction::RoomRedactionEventContent,
 	},
 	serde::Raw,
 };
 use serde::Deserialize;
 use serde_json::from_str;
-use tuwunel_core::{
-	Err, Result, debug_warn, err,
-	matrix::{Event, pdu::PduBuilder},
-	utils::{self},
-	warn,
+use tuwunel_core::{Err, Result, debug_warn, err, result::NotFound, warn};
+use tuwunel_matrix::{Event, PduEvent, pdu::PduBuilder};
+use tuwunel_service::{
+	Services,
+	rooms::timeline::Message,
+	transaction_ids::{RoomScope, RoomTxn},
 };
-use tuwunel_service::Services;
 
-use crate::{Ruma, client::utils::is_self_redaction};
+use crate::{
+	Ruma,
+	utils::{is_self_redaction, requested_sticky, txnid_event_id, txnid_unsigned},
+};
 
 #[derive(Deserialize)]
 struct ExtractRelatesTo {
 	#[serde(rename = "m.relates_to")]
-	relates_to: Relation,
+	relates_to: ThreadRelation,
+}
+
+/// A relation read leniently, so a thread relation naming no valid event is
+/// told from no thread relation.
+#[derive(Deserialize)]
+struct ThreadRelation {
+	rel_type: Option<String>,
+	event_id: Option<String>,
+}
+
+/// The sender's policy verdict on a message event it admits.
+///
+/// An admission through the admin channel is provisional: the room's
+/// membership can change before the room lock is taken, so the content check
+/// confirms it again under that lock.
+#[derive(Default)]
+pub(crate) struct Policy {
+	/// The redaction's target, lifted for the top-level `redacts` field.
+	pub(crate) redacts: Option<OwnedEventId>,
+
+	/// Whether a suspended sender passed only as a message to the server's
+	/// admins.
+	pub(crate) admin_channel: bool,
 }
 
 /// # `PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}`
@@ -46,10 +71,94 @@ pub(crate) async fn send_message_event_route(
 	let sender_user = body.sender_user();
 	let sender_device = body.sender_device.as_deref();
 	let appservice_info = body.appservice_info.as_ref();
+	let Policy { redacts, admin_channel } = check_send_policy(
+		&services,
+		sender_user,
+		&body.room_id,
+		&body.event_type,
+		&body.body.body,
+	)
+	.await?;
 
+	let send_lock = services.timeline.lock_send(&body.room_id).await;
+	let state_lock = services.state.mutex.lock(&body.room_id).await;
+	let event_type = body.event_type.to_cow_str();
+	let txn = RoomTxn {
+		user_id: sender_user,
+		device_id: sender_device,
+		txn_id: &body.txn_id,
+		room_id: &body.room_id,
+	};
+
+	let content_checks = check_send_content(
+		&services,
+		sender_user,
+		&body.room_id,
+		&body.event_type,
+		&body.body.body,
+		admin_channel,
+	);
+
+	// A verified retry is answered before a content check that its own event
+	// would now fail, such as a duplicate reaction.
+	let (existing_txnid, content_check) =
+		join(check_existing_txnid(&services, txn, &event_type), content_checks).await;
+
+	if let Some(existing_txnid) = existing_txnid? {
+		return Ok(existing_txnid);
+	}
+
+	content_check?;
+
+	let sticky = requested_sticky(body.sticky_duration_ms)?;
+	let content = from_str(body.body.body.json().get())
+		.map_err(|e| err!(Request(BadJson("Invalid JSON body: {e}"))))?;
+
+	let pdu = PduBuilder {
+		event_type: body.event_type.clone().into(),
+		content,
+		unsigned: txnid_unsigned(&body.txn_id, sender_device).into(),
+		timestamp: appservice_info.and(body.timestamp),
+		redacts,
+		sticky,
+		..Default::default()
+	};
+
+	let message = Message {
+		pdu_builder: pdu,
+		txn,
+		scope: RoomScope::Send(&event_type),
+		admin_channel,
+	};
+
+	let event_id = services
+		.timeline
+		.build_and_append_message(message, state_lock, &send_lock)
+		.await?;
+
+	drop(send_lock);
+
+	Ok(SendMessageResponse { event_id })
+}
+
+/// Applies the sender's policy for sending a message event, before the room
+/// lock.
+///
+/// Refuses encrypted events when encryption is disabled, local redactions
+/// when the server disables them, and a suspended sender's events other than
+/// self-redactions and messages to the server's admins. Returns the target of
+/// a redaction for the top-level `redacts` field, and whether the event passed
+/// only as a message to the server's admins.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn check_send_policy(
+	services: &Services,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	event_type: &MessageLikeEventType,
+	content: &Raw<AnyMessageLikeEventContent>,
+) -> Result<Policy> {
 	// Forbid m.room.encrypted if encryption is disabled
-	if body.event_type == MessageLikeEventType::RoomEncrypted && !services.config.allow_encryption
-	{
+	if *event_type == MessageLikeEventType::RoomEncrypted && !services.config.encryption.allow {
 		return Err!(Request(Forbidden("Encryption has been disabled")));
 	}
 
@@ -58,28 +167,26 @@ pub(crate) async fn send_message_event_route(
 	// `redacts_id(...)` resolves regardless of room version. Mirrors the
 	// /redact handler.
 	let redaction_content = || {
-		body.body
-			.body
+		content
 			.deserialize_as_unchecked::<RoomRedactionEventContent>()
 			.inspect_err(|_| {
 				debug_warn!(
 					%sender_user,
-					event = %body.body.body.json(),
+					event = %content.json(),
 					"Client sent invalid redaction event"
 				);
 			})
 			.ok()
 	};
 
-	let redacts_id = body
-		.event_type
+	let redacts_id = event_type
 		.eq(&MessageLikeEventType::RoomRedaction)
 		.then(redaction_content)
 		.flatten()
 		.and_then(|content| content.redacts);
 
-	if body.event_type == MessageLikeEventType::RoomRedaction
-		&& services.config.disable_local_redactions
+	if *event_type == MessageLikeEventType::RoomRedaction
+		&& services.config.rooms.redaction.disable_local
 		&& !services.admin.user_is_admin(sender_user).await
 	{
 		warn!(
@@ -91,70 +198,74 @@ pub(crate) async fn send_message_event_route(
 		return Err!(Request(Forbidden("Redactions are disabled on this server.")));
 	}
 
-	if services.users.is_suspended(sender_user).await {
-		if body.event_type != MessageLikeEventType::RoomRedaction {
-			return Err!(Request(UserSuspended(
-				"Cannot send non-redaction events while suspended."
-			)));
-		}
-
-		let is_self = match &redacts_id {
-			| None => false,
-			| Some(redacts_id) => is_self_redaction(&services, sender_user, redacts_id).await,
-		};
-
-		if !is_self {
-			return Err!(Request(UserSuspended("Can only redact own events while suspended.")));
-		}
-	}
-
-	let state_lock = services.state.mutex.lock(&body.room_id).await;
-
-	let (existing_txnid, ..) = try_join4(
-		check_existing_txnid(&services, sender_user, sender_device, &body.txn_id).map(Ok),
-		check_duplicate_reaction(&services, &body.event_type, sender_user, &body.body.body),
-		check_public_call_invite(&services, &body.event_type, &body.room_id),
-		check_nested_thread(&services, &body.body.body),
-	)
-	.await?;
-
-	if let Some(existing_txnid) = existing_txnid {
-		return existing_txnid;
-	}
-
-	let mut unsigned = BTreeMap::new();
-	unsigned.insert("transaction_id".to_owned(), body.txn_id.to_string().into());
-
-	let content = from_str(body.body.body.json().get())
-		.map_err(|e| err!(Request(BadJson("Invalid JSON body: {e}"))))?;
-
-	let event_id = services
-		.timeline
-		.build_and_append_pdu(
-			PduBuilder {
-				event_type: body.event_type.clone().into(),
-				content,
-				unsigned: Some(unsigned),
-				timestamp: appservice_info.and(body.timestamp),
-				redacts: redacts_id,
-				..Default::default()
-			},
+	let admin_channel = services.users.is_suspended(sender_user).await
+		&& check_suspended_send(
+			services,
 			sender_user,
-			&body.room_id,
-			&state_lock,
+			room_id,
+			event_type,
+			redacts_id.as_deref(),
 		)
 		.await?;
 
-	services.transaction_ids.add_txnid(
-		sender_user,
-		sender_device,
-		&body.txn_id,
-		event_id.as_bytes(),
-	);
+	Ok(Policy { redacts: redacts_id, admin_channel })
+}
 
-	drop(state_lock);
+/// Applies MSC3823 to a suspended sender's message event, returning whether it
+/// passed as a message to the server's admins.
+///
+/// A redaction passes only for the sender's own event. Any other event passes
+/// only into a room the sender shares with this server's admins alone, the
+/// channel the spec recommends keeping open.
+async fn check_suspended_send(
+	services: &Services,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	event_type: &MessageLikeEventType,
+	redacts_id: Option<&EventId>,
+) -> Result<bool> {
+	let is_redaction = *event_type == MessageLikeEventType::RoomRedaction;
 
-	Ok(send_message_event::v3::Response { event_id })
+	match redacts_id {
+		| _ if !is_redaction
+			&& services
+				.admin
+				.is_admin_channel(sender_user, room_id)
+				.await =>
+			Ok(true),
+		| _ if !is_redaction =>
+			Err!(Request(UserSuspended("Cannot send non-redaction events while suspended."))),
+		| Some(redacts_id) if is_self_redaction(services, sender_user, redacts_id).await =>
+			Ok(false),
+		| _ => Err!(Request(UserSuspended("Can only redact own events while suspended."))),
+	}
+}
+
+/// Applies the room's content rules for sending a message event, under the
+/// room lock.
+///
+/// Refuses a duplicate reaction, a call invite in a public room, a thread whose
+/// root is missing, in another room or itself carries a relation, and a
+/// suspended sender's message to the server's admins once the room no longer
+/// qualifies.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn check_send_content(
+	services: &Services,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	event_type: &MessageLikeEventType,
+	content: &Raw<AnyMessageLikeEventContent>,
+	admin_channel: bool,
+) -> Result {
+	check_admin_channel(services, admin_channel, sender_user, room_id).await?;
+
+	try_join3(
+		check_duplicate_reaction(services, event_type, sender_user, content),
+		check_public_call_invite(services, event_type, room_id),
+		check_thread_root(services, room_id, content),
+	)
+	.await
+	.map(|((), (), ())| ())
 }
 
 async fn check_public_call_invite(
@@ -204,61 +315,217 @@ async fn check_duplicate_reaction(
 	Err!(Request(DuplicateAnnotation("Duplicate reactions are not allowed.")))
 }
 
-// MSC3440/Matrix 1.4: a thread may only target an event which itself carries
-// no rel_type; the spec assigns this rejection 400 M_UNKNOWN.
-async fn check_nested_thread(
+// A client's send in a thread names a root already in this room's timeline. The
+// append checks the root only as it stores the event, so a reply to an unknown
+// root, or to one in another room, would stay in the room beside its error.
+//
+// MSC3440/Matrix 1.4: a thread may not target an event whose `m.relates_to`
+// names a rel_type or cannot be read; the spec assigns this 400 M_UNKNOWN.
+async fn check_thread_root(
 	services: &Services,
+	room_id: &RoomId,
 	body: &Raw<AnyMessageLikeEventContent>,
 ) -> Result {
-	let Ok(ExtractRelatesTo { relates_to: Relation::Thread(thread) }) =
-		body.deserialize_as_unchecked()
+	let Ok(ExtractRelatesTo { relates_to }) = body.deserialize_as_unchecked() else {
+		return Ok(());
+	};
+
+	if relates_to.rel_type.as_deref() != Some("m.thread") {
+		return Ok(());
+	}
+
+	let Some(root_id) = relates_to
+		.event_id
+		.as_deref()
+		.and_then(|id| EventId::parse(id).ok())
 	else {
-		return Ok(());
+		return Err!(Request(InvalidParam("Thread relation has no valid root event_id.")));
 	};
 
-	let Ok(root) = services.timeline.get_pdu(&thread.event_id).await else {
-		return Ok(());
+	let Ok(root) = services
+		.timeline
+		.get_non_outlier_pdu(&root_id)
+		.await
+	else {
+		return Err!(Request(InvalidParam("Thread root not found.")));
 	};
 
-	let nested = root
-		.get_content()
-		.is_ok_and(|content: ExtractRelatesTo| content.relates_to.rel_type().is_some());
+	if root.room_id() != room_id {
+		return Err!(Request(InvalidParam("Thread root is not in this room.")));
+	}
 
-	if !nested {
+	if !root.is_relation_child() {
 		return Ok(());
 	}
 
 	Err!(Request(Unknown("Cannot start threads from an event with a relation.")))
 }
 
-/// Check if this is a new transaction id. Returns Some when the transaction id
-/// exists and the send must then be terminated by returning the contained
-/// result.
-async fn check_existing_txnid(
+// MSC3823: the room's membership can change between the sender's policy and the
+// room lock, so a message admitted to the server's admins is confirmed under it.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn check_admin_channel(
 	services: &Services,
+	admitted: bool,
 	sender_user: &UserId,
-	sender_device: Option<&DeviceId>,
-	txn_id: &TransactionId,
-) -> Option<Result<send_message_event::v3::Response>> {
-	let Ok(response) = services
-		.transaction_ids
-		.existing_txnid(sender_user, sender_device, txn_id)
-		.await
-	else {
-		return None;
-	};
-
-	// The client might have sent a txnid of the /sendToDevice endpoint
-	// This txnid has no response associated with it
-	if response.is_empty() {
-		return Some(Err!(Request(InvalidParam(
-			"Tried to use txn_id already used for an incompatible endpoint."
-		))));
+	room_id: &RoomId,
+) -> Result {
+	if !admitted
+		|| services
+			.admin
+			.is_admin_channel(sender_user, room_id)
+			.await
+	{
+		return Ok(());
 	}
 
-	let Ok(Ok(event_id)) = utils::string_from_bytes(&response).map(TryInto::try_into) else {
-		return Some(Err!(Database("Invalid event_id in txn_id data: {response:?}.")));
+	Err!(Request(UserSuspended("Cannot send non-redaction events while suspended.")))
+}
+
+/// Check if this is a new transaction id.
+///
+/// Returns Some when the transaction id exists and the send must then be
+/// terminated by returning the contained result.
+async fn check_existing_txnid(
+	services: &Services,
+	txn: RoomTxn<'_>,
+	event_type: &str,
+) -> Result<Option<SendMessageResponse>> {
+	let scope = RoomScope::Send(event_type);
+	let response = services
+		.transaction_ids
+		.existing_room_txnid(txn, scope)
+		.await;
+
+	if let Some(response) = response.optional()? {
+		return txnid_response(&response).map(Some);
+	}
+
+	let response = services
+		.transaction_ids
+		.existing_txnid(txn.user_id, txn.device_id, txn.txn_id)
+		.await;
+
+	let Some(response) = response.optional()? else {
+		return Ok(None);
 	};
 
-	Some(Ok(send_message_event::v3::Response { event_id }))
+	let Some(response) = legacy_txnid_response(&response)? else {
+		return Ok(None);
+	};
+
+	let event_id = &response.event_id;
+	let Some(pdu) = services
+		.timeline
+		.get_non_outlier_pdu(event_id)
+		.await
+		.optional()?
+	else {
+		return Ok(None);
+	};
+
+	if !legacy_txnid_matches(&pdu, txn.room_id, event_type, txn.user_id) {
+		return Ok(None);
+	}
+
+	services
+		.transaction_ids
+		.add_room_txnid(txn, scope, event_id.as_bytes());
+
+	Ok(Some(response))
+}
+
+fn txnid_response(response: &[u8]) -> Result<SendMessageResponse> {
+	txnid_event_id(response).map(SendMessageResponse::new)
+}
+
+fn legacy_txnid_response(response: &[u8]) -> Result<Option<SendMessageResponse>> {
+	if response.is_empty() {
+		return Ok(None);
+	}
+
+	txnid_response(response).map(Some)
+}
+
+fn legacy_txnid_matches(
+	pdu: &PduEvent,
+	room_id: &RoomId,
+	event_type: &str,
+	sender_user: &UserId,
+) -> bool {
+	pdu.room_id == room_id && pdu.kind.to_cow_str() == event_type && pdu.sender == sender_user
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::{event_id, room_id, user_id};
+	use serde_json::json;
+
+	use super::{PduEvent, legacy_txnid_matches, legacy_txnid_response};
+
+	#[test]
+	fn legacy_response_requires_a_valid_nonempty_event_id() {
+		assert!(
+			legacy_txnid_response(b"")
+				.expect("empty marker is valid")
+				.is_none()
+		);
+
+		legacy_txnid_response(b"not an event ID").expect_err("invalid event ID");
+		legacy_txnid_response(&[0xFF]).expect_err("invalid UTF-8");
+
+		let response = legacy_txnid_response(b"$event:example.com")
+			.expect("valid event ID")
+			.expect("nonempty response");
+
+		assert_eq!(response.event_id, event_id!("$event:example.com"));
+	}
+
+	#[test]
+	fn legacy_response_requires_matching_provenance() {
+		let pdu = pdu();
+		assert!(legacy_txnid_matches(
+			&pdu,
+			room_id!("!room:example.com"),
+			"m.room.message",
+			user_id!("@alice:example.com"),
+		));
+
+		assert!(!legacy_txnid_matches(
+			&pdu,
+			room_id!("!other:example.com"),
+			"m.room.message",
+			user_id!("@alice:example.com"),
+		));
+
+		assert!(!legacy_txnid_matches(
+			&pdu,
+			room_id!("!room:example.com"),
+			"m.room.encrypted",
+			user_id!("@alice:example.com"),
+		));
+
+		assert!(!legacy_txnid_matches(
+			&pdu,
+			room_id!("!room:example.com"),
+			"m.room.message",
+			user_id!("@bob:example.com"),
+		));
+	}
+
+	fn pdu() -> PduEvent {
+		serde_json::from_value(json!({
+			"type": "m.room.message",
+			"content": {},
+			"event_id": "$event:example.com",
+			"room_id": "!room:example.com",
+			"sender": "@alice:example.com",
+			"prev_events": ["$prev:example.com"],
+			"auth_events": ["$auth:example.com"],
+			"origin_server_ts": 1,
+			"depth": 1,
+			"hashes": { "sha256": "thishashcoversallfieldsincasethisisredacted" },
+		}))
+		.expect("valid PDU")
+	}
 }

@@ -1,11 +1,15 @@
+use std::iter::once;
+
 use axum::extract::State;
 use ruma::api::client::backup::{
-	add_backup_keys_for_session, delete_backup_keys_for_session, get_backup_keys_for_session,
+	add_backup_keys_for_session::{self, v3::Response as AddResponse},
+	delete_backup_keys_for_session::{self, v3::Response as DeleteResponse},
+	get_backup_keys_for_session::{self, v3::Response as GetResponse},
 };
-use tuwunel_core::{Result, err};
+use tuwunel_core::{Result, err, utils::stream::IterStream};
 
-use super::{check_backup_version, get_count_etag};
-use crate::Ruma;
+use super::format_count_etag;
+use crate::{Ruma, RumaInline};
 
 /// # `PUT /_matrix/client/r0/room_keys/keys/{roomId}/{sessionId}`
 ///
@@ -19,22 +23,17 @@ pub(crate) async fn add_backup_keys_for_session_route(
 	State(services): State<crate::State>,
 	body: Ruma<add_backup_keys_for_session::v3::Request>,
 ) -> Result<add_backup_keys_for_session::v3::Response> {
-	check_backup_version(&services, body.sender_user(), &body.version).await?;
+	let keys =
+		once((body.room_id.as_ref(), body.session_id.as_str(), &body.session_data)).stream();
 
-	services
+	let metadata = services
 		.key_backups
-		.add_key(
-			body.sender_user(),
-			&body.version,
-			&body.room_id,
-			&body.session_id,
-			&body.session_data,
-		)
+		.add_keys(body.sender_user(), &body.version, keys)
 		.await?;
 
-	let (count, etag) = get_count_etag(&services, body.sender_user(), &body.version).await?;
+	let (count, etag) = format_count_etag(metadata)?;
 
-	Ok(add_backup_keys_for_session::v3::Response { count, etag })
+	Ok(AddResponse { count, etag })
 }
 
 /// # `GET /_matrix/client/r0/room_keys/keys/{roomId}/{sessionId}`
@@ -42,17 +41,23 @@ pub(crate) async fn add_backup_keys_for_session_route(
 /// Retrieves a key from the backup.
 pub(crate) async fn get_backup_keys_for_session_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_backup_keys_for_session::v3::Request>,
+	body: RumaInline<get_backup_keys_for_session::v3::Request>,
 ) -> Result<get_backup_keys_for_session::v3::Response> {
 	let key_data = services
 		.key_backups
 		.get_session(body.sender_user(), &body.version, &body.room_id, &body.session_id)
 		.await
-		.map_err(|_| {
-			err!(Request(NotFound(debug_error!("Backup key not found for this user's session."))))
+		.map_err(|error| {
+			if error.is_not_found() {
+				err!(Request(NotFound(debug_error!(
+					"Backup key not found for this user's session."
+				))))
+			} else {
+				error
+			}
 		})?;
 
-	Ok(get_backup_keys_for_session::v3::Response { key_data })
+	Ok(GetResponse { key_data })
 }
 
 /// # `DELETE /_matrix/client/r0/room_keys/keys/{roomId}/{sessionId}`
@@ -62,12 +67,12 @@ pub(crate) async fn delete_backup_keys_for_session_route(
 	State(services): State<crate::State>,
 	body: Ruma<delete_backup_keys_for_session::v3::Request>,
 ) -> Result<delete_backup_keys_for_session::v3::Response> {
-	services
+	let metadata = services
 		.key_backups
 		.delete_room_key(body.sender_user(), &body.version, &body.room_id, &body.session_id)
-		.await;
+		.await?;
 
-	let (count, etag) = get_count_etag(&services, body.sender_user(), &body.version).await?;
+	let (count, etag) = format_count_etag(metadata)?;
 
-	Ok(delete_backup_keys_for_session::v3::Response { count, etag })
+	Ok(DeleteResponse { count, etag })
 }

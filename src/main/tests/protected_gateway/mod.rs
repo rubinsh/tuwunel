@@ -5,7 +5,6 @@
 //! second is the port-squatter control, and it is only meaningful if it runs
 //! against exactly the same machinery as the first.
 
-
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::{ServerConfig, pki_types::PrivateKeyDer};
 use tokio::{
@@ -15,7 +14,8 @@ use tokio::{
 	task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
-use tuwunel_core::{Result, err,
+use tuwunel_core::{
+	Result, err,
 	ruma::{
 		api::client::push::{
 			Pusher, PusherIds, PusherInit, PusherKind,
@@ -87,7 +87,6 @@ pub(crate) fn pki(server_name: &str) -> Result<Pki> {
 	Ok(Pki { ca_pem, server })
 }
 
-
 pub(crate) fn pusher_action(pushkey: &str, url: &str) -> PusherAction {
 	let mut data = HttpPusherData::new(url.to_owned());
 	data.format = Some(PushFormat::EventIdOnly);
@@ -111,8 +110,8 @@ pub(crate) fn pusher_action(pushkey: &str, url: &str) -> PusherAction {
 /// is exactly what the wrong-certificate control expects to happen.
 pub(crate) async fn tls_gateway(listener: TcpListener, acceptor: TlsAcceptor, tx: CaptureTx) {
 	let response = format!(
-		"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-		 15\r\nConnection: close\r\n\r\n{{\"rejected\":[]}}"
+		"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: \
+		 close\r\n\r\n{{\"rejected\":[]}}"
 	);
 
 	while let Ok((socket, _)) = listener.accept().await {
@@ -171,7 +170,9 @@ fn request_path(head: &[u8]) -> Option<String> {
 	let head = str::from_utf8(head).ok()?;
 	let line = head.lines().next()?;
 
-	line.split_whitespace().nth(1).map(ToOwned::to_owned)
+	line.split_whitespace()
+		.nth(1)
+		.map(ToOwned::to_owned)
 }
 
 fn content_length(head: &[u8]) -> Option<usize> {

@@ -12,7 +12,6 @@ use std::{
 	time::Duration,
 };
 
-use tuwunel::{Args, Runtime, Server};
 use tuwunel_core::{
 	Err, Result,
 	ruma::{
@@ -21,6 +20,11 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_service::Services;
+
+use self::maintain::maintain;
+
+#[path = "fixture/maintain.rs"]
+mod maintain;
 
 /// A password-origin account must not reach LDAP during UIA reauthentication,
 /// even with LDAP enabled. Otherwise a wrong password triggers a directory-wide
@@ -53,40 +57,11 @@ fn uiaa_password_account_skips_ldap() -> Result {
 		}
 	});
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-	args.maintenance = true;
-	// Isolate the database under /tmp so parallel test binaries do not contend.
-	let db_path = format!("/tmp/tuwunel-test-uiaa-ldap-{}", std::process::id());
-	args.option
-		.push(format!("database_path=\"{db_path}\""));
-	args.option.push("ldap.enable=true".into());
-	args.option
-		.push(format!("ldap.uri=\"ldap://127.0.0.1:{port}\""));
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-
-	let result: Result = runtime.block_on(async {
-		let services = tuwunel::async_start(&server).await?;
-
-		let outcome = reauth(&services).await;
-
-		server.server.shutdown()?;
-		drop(services);
-
-		tuwunel::async_run(&server).await?;
-		tuwunel::async_stop(&server).await?;
-
-		outcome
-	});
-
-	drop(runtime);
+	let uri = format!("ldap.uri=\"ldap://127.0.0.1:{port}\"");
+	let result = maintain("uiaa-ldap", ["ldap.enable=true", uri.as_str()], reauth);
 
 	stop.store(true, Ordering::Relaxed);
 	probe.join().ok();
-
-	// `cleanup` only fires on a clean DB close, which dangling refs can prevent.
-	std::fs::remove_dir_all(&db_path).ok();
 
 	result?;
 
@@ -98,7 +73,7 @@ fn uiaa_password_account_skips_ldap() -> Result {
 	Ok(())
 }
 
-async fn reauth(services: &Arc<Services>) -> Result {
+async fn reauth(services: &Services) -> Result {
 	let user_id = UserId::parse_with_server_name("alice", services.globals.server_name())?;
 
 	services
@@ -113,7 +88,13 @@ async fn reauth(services: &Arc<Services>) -> Result {
 
 	let (worked, _) = services
 		.uiaa
-		.try_auth(&user_id, "ALICEDEVICE".into(), &auth, &UiaaInfo::default())
+		.try_auth(
+			&user_id,
+			"ALICEDEVICE".into(),
+			&auth,
+			&UiaaInfo::default(),
+			Some([192, 0, 2, 1].into()),
+		)
 		.await?;
 
 	if worked {

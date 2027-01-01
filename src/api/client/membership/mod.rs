@@ -1,6 +1,7 @@
 mod ban;
 mod forget;
 mod invite;
+mod is_joined;
 mod join;
 mod kick;
 mod knock;
@@ -20,6 +21,7 @@ pub(crate) use self::{
 	ban::ban_user_route,
 	forget::forget_room_route,
 	invite::invite_user_route,
+	is_joined::is_joined_route,
 	join::{join_room_by_id_or_alias_route, join_room_by_id_route},
 	kick::kick_user_route,
 	knock::knock_room_route,
@@ -99,6 +101,7 @@ async fn maybe_deactivate(services: &Services, user_id: &UserId, client_ip: IpAd
 	if services
 		.server
 		.config
+		.rooms
 		.auto_deactivate_banned_room_attempts
 	{
 		let notice = format!(
@@ -113,7 +116,7 @@ async fn maybe_deactivate(services: &Services, user_id: &UserId, client_ip: IpAd
 		services
 			.deactivate
 			.full_deactivate(user_id, false)
-			.boxed()
+			.boxed() // cold arm
 			.await?;
 	}
 

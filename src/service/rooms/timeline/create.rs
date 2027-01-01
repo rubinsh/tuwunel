@@ -1,38 +1,53 @@
+//! Constructs and signs local room events without persisting them.
+//!
+//! The builder derives authorization events, depth, predecessor hashes, and
+//! unsigned prior-state data from the current room. Room-version rules then
+//! govern canonical hashing, signing, event IDs, and room IDs.
+
 use std::cmp;
 
 use futures::{StreamExt, TryStreamExt};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	OwnedRoomId, RoomId, UserId,
-	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
+	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId,
+	UserId,
+	events::{TimelineEventType, room::create::RoomCreateEventContent},
 	room_version_rules::RoomIdFormatVersion,
 	uint,
 };
 use serde_json::value::to_raw_value;
 use tuwunel_core::{
-	Err, Error, Result, err, implement,
-	matrix::{
-		event::{Event, StateKey, TypeExt},
-		pdu::{EventHash, PduBuilder, PduEvent, PrevEvents, check_rules},
-		room_version,
-	},
+	Error, Result, boxed, err, implement,
 	utils::{
 		IterStream, ReadyExt, TryReadyExt, millis_since_unix_epoch, stream::TryIgnore,
 		to_canonical_object,
 	},
 };
+use tuwunel_matrix::{
+	event::Event,
+	pdu::{EventHash, PduBuilder, PduEvent, PrevEvents, check_fields, check_local_size},
+	room::state::resolution::auth_check,
+	room_version,
+};
 
 use super::RoomMutexGuard;
-use crate::rooms::state_res;
 
+/// Builds a canonical signed PDU and its structured representation.
+///
+/// Up to twenty current forward extremities become predecessors; a failed read
+/// of one returns its error, and a non-create event is rejected when no
+/// predecessor is available. The event is authorization-checked and formatted
+/// under the room version, including the version-specific room-ID rules, but
+/// is not persisted here.
 #[implement(super::Service)]
-pub async fn create_hash_and_sign_event(
-	&self,
+// cross-crate codegen firewall, query-depth firewall
+#[boxed]
+pub async fn create_hash_and_sign_event<'a>(
+	&'a self,
 	pdu_builder: PduBuilder,
-	sender: &UserId,
-	room_id: &RoomId,
+	sender: &'a UserId,
+	room_id: &'a RoomId,
 	// Take mutex guard to make sure users get the room state mutex
-	_mutex_lock: &RoomMutexGuard,
+	_mutex_lock: &'a RoomMutexGuard,
 ) -> Result<(PduEvent, CanonicalJsonObject)> {
 	let PduBuilder {
 		event_type,
@@ -41,6 +56,7 @@ pub async fn create_hash_and_sign_event(
 		state_key,
 		redacts,
 		timestamp,
+		sticky,
 	} = pdu_builder;
 
 	let prev_events = self
@@ -133,6 +149,7 @@ pub async fn create_hash_and_sign_event(
 		depth,
 		redacts,
 		unsigned,
+		sticky,
 		hashes: EventHash::default(),
 		prev_events,
 		auth_events: auth_events
@@ -147,20 +164,9 @@ pub async fn create_hash_and_sign_event(
 			.collect(),
 	};
 
-	let auth_fetch = async |k: StateEventType, s: StateKey| {
-		auth_events
-			.get(&k.with_state_key(s.as_str()))
-			.map(ToOwned::to_owned)
-			.ok_or_else(|| err!(Request(NotFound("Missing auth events"))))
-	};
-
-	state_res::auth_check(
-		&version_rules,
-		&pdu,
-		&async |event_id: OwnedEventId| self.get_pdu(&event_id).await,
-		&auth_fetch,
-	)
-	.await?;
+	auth_check(&version_rules, &pdu, self, &auth_events)
+		.await?
+		.into_result()?;
 
 	// Hash and sign
 	let mut pdu_json = to_canonical_object(&pdu).map_err(|e| {
@@ -189,7 +195,8 @@ pub async fn create_hash_and_sign_event(
 		pdu_json.insert("room_id".into(), CanonicalJsonValue::String(pdu.room_id.clone().into()));
 	}
 
-	check_rules(&pdu_json, &version_rules.event_format)?;
+	check_local_size(&pdu_json, &room_version)?;
+	check_fields(&pdu_json, &version_rules.event_format)?;
 
 	Ok((pdu, pdu_json))
 }
@@ -200,23 +207,73 @@ async fn compute_prev_events(
 	room_id: &RoomId,
 	event_type: &TimelineEventType,
 ) -> Result<PrevEvents> {
+	// Replacing the frontier would remove an unreadable leaf without referencing it.
 	let prev_events: PrevEvents = self
 		.services
 		.state
-		.get_forward_extremities(room_id)
+		.forward_extremities_checked(room_id)
 		.take(20)
-		.map(Into::into)
-		.collect()
-		.await;
+		.map_ok(Into::into)
+		.try_collect()
+		.await?;
 
 	// An empty frontier would sign a detached event, which is valid only for a
 	// room's create event; anything else would silently fork the room.
 	if prev_events.is_empty() && *event_type != TimelineEventType::RoomCreate {
-		let message = "cannot create a non-create event in a room with no forward extremities";
-		let room_id = room_id.to_owned();
-
-		return Err!(InconsistentRoomState(message, room_id));
+		return Err(self.frontierless_refusal(room_id).await);
 	}
 
 	Ok(prev_events)
+}
+
+/// Returns the error for a non-create event in a room with an empty frontier.
+///
+/// A room this server holds nothing of is unknown here, so the event is refused
+/// as forbidden. Anything held of the room makes the empty frontier damage
+/// rather than an unknown room, and a failed read is returned as it is.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn frontierless_refusal(&self, room_id: &RoomId) -> Error {
+	match self.holds_room(room_id).await {
+		| Err(error) => error,
+		| Ok(false) => err!(Request(Forbidden("Room does not exist to this server"))),
+		| Ok(true) => {
+			let message =
+				"cannot create a non-create event in a room with no forward extremities";
+
+			let room_id = room_id.to_owned();
+
+			err!(InconsistentRoomState(message, room_id))
+		},
+	}
+}
+
+/// Reports whether this server holds a frontier row, a state snapshot or a
+/// timeline event of a room.
+///
+/// A failed read of any of the three is returned as the error rather than
+/// taken for an absence.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub(super) async fn holds_room(&self, room_id: &RoomId) -> Result<bool> {
+	// Any frontier row holds the room, one that cannot be decoded included.
+	if self
+		.services
+		.state
+		.has_forward_extremities(room_id)
+		.await?
+	{
+		return Ok(true);
+	}
+
+	match self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await
+	{
+		| Err(error) if !error.is_missing() => Err(error),
+		| Err(_) => self.has_timeline_events(room_id).await,
+		| Ok(_) => Ok(true),
+	}
 }

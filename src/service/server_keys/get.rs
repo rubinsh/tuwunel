@@ -1,13 +1,24 @@
+//! Retrieval of cached and remote federation verify keys.
+//!
+//! Event signature requirements are translated into ruma public-key maps.
+//! Individual keys can fall back from the cache to trusted notaries and the
+//! origin server according to configuration.
+
 use std::borrow::Borrow;
 
+use futures::StreamExt;
 use ruma::{
 	CanonicalJsonObject, ServerName, ServerSigningKeyId, api::federation::discovery::VerifyKey,
 	room_version_rules::RoomVersionRules,
 };
-use tuwunel_core::{Err, Result, implement};
+use tuwunel_core::{Err, Result, implement, utils::IterStream};
 
 use super::{PubKeyMap, PubKeys, extract_key};
 
+/// Resolves the public keys required to verify an event.
+///
+/// Invalid signature metadata returns an error. Fetch failures for individual
+/// keys are omitted, so a successful result can still be a partial key map.
 #[implement(super::Service)]
 pub async fn get_event_keys(
 	&self,
@@ -30,6 +41,10 @@ pub async fn get_event_keys(
 	Ok(self.get_pubkeys(batch).await)
 }
 
+/// Resolves public-key sets for a batch of servers and key IDs.
+///
+/// Every requested server is inserted, even when its key set is empty.
+/// Individual key errors are suppressed by [`Self::get_pubkeys_for`].
 #[implement(super::Service)]
 pub async fn get_pubkeys<'a, S, K>(&self, batch: S) -> PubKeyMap
 where
@@ -45,6 +60,10 @@ where
 	keys
 }
 
+/// Resolves the requested public keys for one server.
+///
+/// Keys that cannot be loaded or fetched are omitted, making the returned set
+/// intentionally partial rather than failing the whole request.
 #[implement(super::Service)]
 pub async fn get_pubkeys_for<'a, I>(&self, origin: &ServerName, key_ids: I) -> PubKeys
 where
@@ -60,6 +79,10 @@ where
 	keys
 }
 
+/// Retrieves one current or retired verify key for a server.
+///
+/// The cache is checked first. Trusted notaries and the origin are then queried
+/// in configured order, with origin requests disabled in notary-only mode.
 #[implement(super::Service)]
 pub async fn get_verify_key(
 	&self,
@@ -70,13 +93,17 @@ pub async fn get_verify_key(
 		.services
 		.server
 		.config
-		.query_trusted_key_servers_first;
+		.federation
+		.keys
+		.query_trusted_servers_first;
 
 	let notary_only = self
 		.services
 		.server
 		.config
-		.only_query_trusted_key_servers;
+		.federation
+		.keys
+		.only_query_trusted_servers;
 
 	if let Some(result) = self.verify_keys_for(origin).await.remove(key_id) {
 		return Ok(result);
@@ -113,23 +140,41 @@ pub async fn get_verify_key(
 	)))
 }
 
+/// Asks each trusted notary in turn for one of the origin's keys.
+///
+/// A notary may answer with documents for other servers; only those naming the
+/// origin are cached or searched, as `server_request` requires of the origin's
+/// own answer.
 #[implement(super::Service)]
 async fn get_verify_key_from_notaries(
 	&self,
 	origin: &ServerName,
 	key_id: &ServerSigningKeyId,
 ) -> Result<VerifyKey> {
-	for notary in &self.services.config.trusted_servers {
-		if let Ok(server_keys) = self.notary_request(notary, origin).await {
-			for server_key in server_keys.clone() {
-				self.add_signing_keys(server_key).await;
-			}
+	for notary in &self
+		.services
+		.config
+		.federation
+		.keys
+		.trusted_servers
+	{
+		let Ok(server_keys) = self.notary_request(notary, origin).await else {
+			continue;
+		};
 
-			for server_key in server_keys {
-				if let Some(result) = extract_key(server_key, key_id) {
-					return Ok(result);
-				}
-			}
+		let found = server_keys
+			.filter(|server_key| server_key.server_name.eq(origin))
+			.stream()
+			.fold(None, async |found, server_key| {
+				let found = found.or_else(|| extract_key(&server_key, key_id));
+
+				self.add_signing_keys(server_key).await;
+				found
+			})
+			.await;
+
+		if let Some(result) = found {
+			return Ok(result);
 		}
 	}
 
@@ -143,8 +188,11 @@ async fn get_verify_key_from_origin(
 	key_id: &ServerSigningKeyId,
 ) -> Result<VerifyKey> {
 	if let Ok(server_key) = self.server_request(origin).await {
-		self.add_signing_keys(server_key.clone()).await;
-		if let Some(result) = extract_key(server_key, key_id) {
+		let found = extract_key(&server_key, key_id);
+
+		self.add_signing_keys(server_key).await;
+
+		if let Some(result) = found {
 			return Ok(result);
 		}
 	}

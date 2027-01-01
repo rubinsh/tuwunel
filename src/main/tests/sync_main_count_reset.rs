@@ -12,7 +12,10 @@ use tuwunel_core::{
 	Result, err,
 	ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId},
 };
-use tuwunel_service::{Services, users::Register};
+use tuwunel_service::{
+	Services,
+	users::{Register, device::NewDevice},
+};
 
 const READER_TOKEN: &str = "sync-main-count-reset-reader-token";
 const WRITER_TOKEN: &str = "sync-main-count-reset-writer-token";
@@ -334,7 +337,10 @@ async fn register(services: &Services, localpart: &str, token: &str) -> Result<O
 
 	services
 		.users
-		.create_device(&user_id, None, (Some(token), None), None, None, None)
+		.create_device(&user_id, NewDevice {
+			access_token: Some(token),
+			..Default::default()
+		})
 		.await?;
 
 	Ok(user_id)

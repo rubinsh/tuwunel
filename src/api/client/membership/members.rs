@@ -1,48 +1,56 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, pin_mut};
+use futures::{FutureExt, StreamExt};
 use ruma::{
 	api::client::membership::{
-		get_member_events::{self},
+		get_member_events,
 		joined_members::{self, v3::RoomMember},
 	},
 	events::{
 		StateEventType,
-		room::{
-			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
-			member::{MembershipState, RoomMemberEventContent},
-		},
+		room::member::{MembershipState, RoomMemberEventContent},
 	},
 };
 use tuwunel_core::{
-	Err, Result, at, is_equal_to, is_not_equal_to,
-	matrix::Event,
-	utils::{
-		future::{BoolExt, TryExtExt},
-		stream::ReadyExt,
-	},
+	Err, Result, at, err, is_equal_to, is_not_equal_to,
+	utils::{future::OptionFutureExt, option::OptionExt, stream::ReadyExt},
 };
+use tuwunel_matrix::{Event, PduCount};
 
-use crate::Ruma;
+use crate::{Ruma, RumaInline};
 
-/// # `GET /_matrix/client/r0/rooms/{roomId}/members`
+/// Lists the room's member events at the current state or a token's snapshot.
 ///
-/// Lists all joined users in a room (TODO: at a specific point in time, with a
-/// specific membership).
-///
-/// - Only works if the user is currently joined
+/// Accepts sync `prev_batch`/`next_batch` and `/messages` tokens.
+/// Visibility is decided from the caller's current membership; Synapse
+/// decides it from the state at the token. A former member's snapshot never
+/// extends past their departure.
 pub(crate) async fn get_member_events_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_member_events::v3::Request>,
+	body: RumaInline<get_member_events::v3::Request>,
 ) -> Result<get_member_events::v3::Response> {
+	let denied = "You aren't a member of the room and weren't previously a member of the room.";
+	let requester = body.requester();
+
 	if !services
 		.state_accessor
-		.user_can_see_state_events(body.sender_user(), &body.room_id)
+		.user_can_see_state_events(requester.user_id, &body.room_id)
 		.await
 	{
-		return Err!(Request(Forbidden(
-			"You aren't a member of the room and weren't previously a member of the room."
-		)));
+		return Err!(Request(Forbidden("{denied}")));
 	}
+
+	let at: Option<PduCount> = body
+		.at
+		.as_deref()
+		.map(str::parse)
+		.transpose()
+		.map_err(|_| err!(Request(InvalidParam("Invalid `at` token."))))?;
+
+	let state = services
+		.state_accessor
+		.user_visible_state(requester.user_id, &body.room_id, at)
+		.map(|result| result?.ok_or_else(|| err!(Request(Forbidden("{denied}")))))
+		.await?;
 
 	let membership = body.membership.as_ref();
 	let not_membership = body.not_membership.as_ref();
@@ -54,8 +62,7 @@ pub(crate) async fn get_member_events_route(
 	Ok(get_member_events::v3::Response {
 		chunk: services
 			.state_accessor
-			.room_state_full(&body.room_id)
-			.ready_filter_map(Result::ok)
+			.view_full(state)
 			.ready_filter(|((ty, _), _)| *ty == StateEventType::RoomMember)
 			.map(at!(1))
 			.ready_filter(|pdu| {
@@ -63,9 +70,10 @@ pub(crate) async fn get_member_events_route(
 					.as_ref()
 					.is_ok_and(membership_filter)
 			})
+			.map(Event::into_pdu)
+			.map(|pdu| pdu.served_unfolded_to(Some(requester)))
 			.map(Event::into_format)
 			.collect()
-			.boxed()
 			.await,
 	})
 }
@@ -74,25 +82,30 @@ pub(crate) async fn get_member_events_route(
 ///
 /// Lists all members of a room.
 ///
-/// - The sender user must be in the room
-/// - TODO: An appservice just needs a puppet joined
+/// - The sender user must be in the room, or the room must be world-readable
+/// - An appservice needs its sender or one of its namespaced users joined
 pub(crate) async fn joined_members_route(
 	State(services): State<crate::State>,
 	body: Ruma<joined_members::v3::Request>,
 ) -> Result<joined_members::v3::Response> {
-	let is_joined = services
-		.state_cache
-		.is_joined(body.sender_user(), &body.room_id);
-
-	let is_world_readable = services
+	// Sequenced, not raced: a member's point get skips the appservice lookup.
+	let permitted = services
 		.state_accessor
-		.room_state_get_content(&body.room_id, &StateEventType::RoomHistoryVisibility, "")
-		.map_ok_or(false, |c: RoomHistoryVisibilityEventContent| {
-			c.history_visibility == HistoryVisibility::WorldReadable
-		});
+		.user_can_peek(body.sender_user(), &body.room_id)
+		.await
+		|| body
+			.appservice_info
+			.as_ref()
+			.map_async(|appservice| {
+				// A copy taken outside the registry guard must bypass the memo.
+				services
+					.state_cache
+					.appservice_in_room_uncached(&body.room_id, appservice)
+			})
+			.unwrap_or_default()
+			.await;
 
-	pin_mut!(is_joined, is_world_readable);
-	if !is_joined.or(is_world_readable).await {
+	if !permitted {
 		return Err!(Request(Forbidden("You aren't a member of the room.")));
 	}
 
@@ -119,7 +132,6 @@ pub(crate) async fn joined_members_route(
 				})
 			})
 			.collect()
-			.boxed()
 			.await,
 	})
 }

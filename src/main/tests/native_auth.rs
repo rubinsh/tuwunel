@@ -1,49 +1,27 @@
 #![cfg(test)]
 
-use std::{fs::remove_dir_all, process::id as process_id};
-
-use tuwunel::{Args, Runtime, Server};
 use tuwunel_core::{Err, Result, ruma::UserId};
-use tuwunel_service::{Services, users::Register};
+use tuwunel_service::{
+	Services,
+	users::{LoginTokenPurpose, Register},
+};
+
+use self::maintain::maintain;
+
+#[path = "fixture/maintain.rs"]
+mod maintain;
 
 /// The OIDC server (next-gen auth) constructs in native mode with no
 /// third-party `identity_provider`, and the login-token tail the native handler
 /// relies on round-trips for a freshly registered local account.
 #[test]
 fn native_oidc_serves_local_accounts() -> Result {
-	// Isolate the database under /tmp so parallel test binaries do not contend.
-	let db_path = format!("/tmp/tuwunel-test-native-auth-{}", process_id());
+	let options = [
+		"well_known.client=\"https://localhost\"",
+		"authentication.oidc.native_auth=true",
+	];
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-	args.maintenance = true;
-	args.option.extend([
-		format!("database_path=\"{db_path}\""),
-		"well_known.client=\"https://localhost\"".to_owned(),
-		"oidc_native_auth=true".to_owned(),
-	]);
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-
-	let result: Result = runtime.block_on(async {
-		let services = tuwunel::async_start(&server).await?;
-
-		let outcome = native_round_trip(&services).await;
-
-		server.server.shutdown()?;
-		drop(services);
-
-		tuwunel::async_run(&server).await?;
-		tuwunel::async_stop(&server).await?;
-
-		outcome
-	});
-
-	drop(runtime);
-
-	remove_dir_all(&db_path).ok();
-
-	result
+	maintain("native-auth", options, native_round_trip)
 }
 
 async fn native_round_trip(services: &Services) -> Result {
@@ -68,10 +46,14 @@ async fn native_round_trip(services: &Services) -> Result {
 	// The native submit handler authenticates, mints a login token, and lets
 	// _complete consume it; exercise that token tail directly.
 	let token = "native-auth-test-login-token";
-	let _expires_in = services.users.create_login_token(&user_id, token);
+	let _expires_in =
+		services
+			.users
+			.create_login_token(&user_id, token, LoginTokenPurpose::Complete);
+
 	let resolved = services
 		.users
-		.find_from_login_token(token)
+		.find_from_login_token(token, LoginTokenPurpose::Complete)
 		.await?;
 
 	if resolved != user_id {

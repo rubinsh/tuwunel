@@ -8,7 +8,7 @@ use tuwunel_core::{
 	version::{name as package_name, version as package_version},
 };
 
-use crate::Ruma;
+use crate::RumaInline;
 
 /// # `GET /_matrix/client/versions`
 ///
@@ -24,7 +24,7 @@ use crate::Ruma;
 /// should avoid using unstable features in their stable releases
 pub(crate) async fn get_supported_versions_route(
 	State(services): State<crate::State>,
-	_body: Ruma<get_supported_versions::Request>,
+	_body: RumaInline<get_supported_versions::Request>,
 ) -> Result<get_supported_versions::Response> {
 	// MSC4383: client-side parity with /_matrix/federation/v1/version.
 	let server = Server {
@@ -32,21 +32,54 @@ pub(crate) async fn get_supported_versions_route(
 		..Server::new(package_name().into(), package_version().into())
 	};
 
+	let webpush = services
+		.pusher
+		.vapid_public_key()
+		.is_some()
+		.then_some("org.matrix.msc4174");
+
+	let unstable_features = UNSTABLE_FEATURES
+		.into_iter()
+		.chain(
+			services
+				.config
+				.rendezvous
+				.enable
+				.then_some("org.matrix.msc4108"),
+		)
+		.chain(
+			services
+				.oauth
+				.server
+				.is_some()
+				.then_some(OIDC_FEATURES)
+				.into_iter()
+				.flatten(),
+		)
+		.chain(
+			services
+				.delayed_events
+				.limits()
+				.is_some()
+				.then_some(DELAYED_EVENTS_FEATURES)
+				.into_iter()
+				.flatten(),
+		)
+		.chain(
+			services
+				.config
+				.livekit
+				.is_enabled()
+				.then_some("org.matrix.msc4195.stable"),
+		)
+		.chain(webpush)
+		.map(Into::into)
+		.zip(once(true).cycle())
+		.collect();
+
 	Ok(get_supported_versions::Response {
 		versions: VERSIONS.into_iter().map(Into::into).collect(),
-
-		unstable_features: UNSTABLE_FEATURES
-			.into_iter()
-			.chain(
-				services
-					.config
-					.rendezvous_enabled
-					.then_some("org.matrix.msc4108"),
-			)
-			.map(Into::into)
-			.zip(once(true).cycle())
-			.collect(),
-
+		unstable_features,
 		server: Some(server),
 	})
 }
@@ -81,7 +114,7 @@ static VERSIONS: [&str; 27] = [
 	"v1.19",  /* mutual rooms (MSC2666) */
 ];
 
-static UNSTABLE_FEATURES: [&str; 39] = [
+static UNSTABLE_FEATURES: [&str; 42] = [
 	"org.matrix.e2e_cross_signing",
 	// Chat Harness notification guard and its activity endpoint
 	// (docs/design/notification-guard.md)
@@ -114,6 +147,9 @@ static UNSTABLE_FEATURES: [&str; 39] = [
 	"org.matrix.msc3952_intentional_mentions",
 	// MatrixRTC transport discovery (https://github.com/matrix-org/matrix-spec-proposals/pull/4143)
 	"org.matrix.msc4143",
+	"org.matrix.msc4143.stable",
+	// Sticky events (https://github.com/matrix-org/matrix-spec-proposals/pull/4354)
+	"org.matrix.msc4354",
 	// MSC4133 (custom profile fields) and MSC4175 (m.tz) stabilized in
 	// Matrix 1.16; advertise the historical unstable prefixes alongside
 	// the post-merge `.stable` flags for clients that haven't migrated.
@@ -125,8 +161,41 @@ static UNSTABLE_FEATURES: [&str; 39] = [
 	"org.matrix.msc4180",
 	// Simplified Sliding sync (https://github.com/matrix-org/matrix-spec-proposals/pull/4186)
 	"org.matrix.simplified_msc3575",
+	// Sliding sync profiles extension (https://github.com/matrix-org/matrix-spec-proposals/pull/4262)
+	"org.matrix.msc4262",
+	// Sliding sync to-device extension (https://github.com/matrix-org/matrix-spec-proposals/pull/4538)
+	"org.matrix.msc4538",
+	// Profile updates for legacy sync (https://github.com/matrix-org/matrix-spec-proposals/pull/4429)
+	"org.matrix.msc4429",
 	// Allow room moderators to view redacted event content (https://github.com/matrix-org/matrix-spec-proposals/pull/2815)
 	"fi.mau.msc2815",
+	// Backwards-compatible redaction sending via /send (https://github.com/matrix-org/matrix-spec-proposals/pull/4169)
+	"com.beeper.msc4169",
+	// Invite filtering lists in m.invite_permission_config (https://github.com/matrix-org/matrix-spec-proposals/pull/4155)
+	"org.matrix.msc4155",
+	// Invite blocking via m.invite_permission_config (https://github.com/matrix-org/matrix-spec-proposals/pull/4380)
+	"org.matrix.msc4380",
+	"org.matrix.msc4380.stable",
+	// Client-server discovery of server version (https://github.com/matrix-org/matrix-spec-proposals/pull/4383)
+	"net.zemos.msc4383",
+	// Read receipts for threads (https://github.com/matrix-org/matrix-spec-proposals/pull/3771)
+	"org.matrix.msc3771",
+	// Threading via m.thread relations, stable since Matrix 1.4 (https://github.com/matrix-org/matrix-spec-proposals/pull/3440)
+	"org.matrix.msc3440.stable",
+	// state_after on /sync (https://github.com/matrix-org/matrix-spec-proposals/pull/4222)
+	"org.matrix.msc4222",
+	// Backward fully-read moves on request (https://github.com/matrix-org/matrix-spec-proposals/pull/4446)
+	"com.beeper.msc4446",
+	// Profile change propagation (https://github.com/matrix-org/matrix-spec-proposals/pull/4466)
+	"computer.gingershaped.msc4466",
+	// Replace the whole profile (https://github.com/matrix-org/matrix-spec-proposals/pull/4437)
+	"com.beeper.msc4437",
+	"com.beeper.msc4437.stable",
+	// Targeted room member queries for appservices (https://github.com/matrix-org/matrix-spec-proposals/pull/4502)
+	"io.element.msc4502",
+];
+
+static OIDC_FEATURES: [&str; 6] = [
 	// OIDC-native auth umbrella (https://github.com/matrix-org/matrix-spec-proposals/pull/3861)
 	"org.matrix.msc3861",
 	// OIDC-native auth: authorization code grant (https://github.com/matrix-org/matrix-spec-proposals/pull/2964)
@@ -139,21 +208,11 @@ static UNSTABLE_FEATURES: [&str; 39] = [
 	"org.matrix.msc2967",
 	// OIDC delegation aware
 	"org.matrix.msc3824",
-	// Backwards-compatible redaction sending via /send (https://github.com/matrix-org/matrix-spec-proposals/pull/4169)
-	"com.beeper.msc4169",
-	// Invite blocking via m.invite_permission_config (https://github.com/matrix-org/matrix-spec-proposals/pull/4380)
-	"org.matrix.msc4380",
-	"org.matrix.msc4380.stable",
-	// Client-server discovery of server version (https://github.com/matrix-org/matrix-spec-proposals/pull/4383)
-	"net.zemos.msc4383",
-	// Policy servers (https://github.com/matrix-org/matrix-spec-proposals/pull/4284)
-	"org.matrix.msc4284",
-	// Read receipts for threads (https://github.com/matrix-org/matrix-spec-proposals/pull/3771)
-	"org.matrix.msc3771",
-	// Notifications for threads (https://github.com/matrix-org/matrix-spec-proposals/pull/3773)
-	"org.matrix.msc3773",
-	// Threading via m.thread relations, stable since Matrix 1.4 (https://github.com/matrix-org/matrix-spec-proposals/pull/3440)
-	"org.matrix.msc3440.stable",
-	// state_after on /sync (https://github.com/matrix-org/matrix-spec-proposals/pull/4222)
-	"org.matrix.msc4222",
+];
+
+static DELAYED_EVENTS_FEATURES: [&str; 2] = [
+	// Delayed events (https://github.com/matrix-org/matrix-spec-proposals/pull/4140)
+	"org.matrix.msc4140",
+	// Delayed events on their stable endpoints, ahead of a spec version
+	"org.matrix.msc4140.stable",
 ];

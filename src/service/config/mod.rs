@@ -1,3 +1,11 @@
+//! Reloadable homeserver configuration.
+//!
+//! The service exposes the active configuration and replaces it after validation.
+//! Reloads replay the startup sources so command-line paths and overrides remain in force.
+
+#[cfg(test)]
+mod tests;
+
 #[cfg(all(feature = "systemd", target_os = "linux"))]
 use std::borrow::Cow;
 use std::{iter::empty, ops::Deref, path::Path, sync::Arc};
@@ -9,10 +17,14 @@ use sd_notify::{NotifyState, notify};
 use tuwunel_core::itertools::Itertools;
 use tuwunel_core::{
 	Result, Server,
-	config::{Config, check},
+	config::{Config, check::reload as check_reload},
 	error, implement,
 };
 
+/// Provides access to the active configuration and its reload path.
+///
+/// Values are read through the shared server configuration handle. Reloads publish a
+/// replacement only after the new configuration passes the reload checks.
 pub struct Service {
 	server: Arc<Server>,
 }
@@ -68,7 +80,8 @@ fn handle_reload(&self) -> Result {
 	let reloaded = self
 		.server
 		.config
-		.config_reload_signal
+		.configuration
+		.reload_signal
 		.then(|| self.reload(empty()))
 		.transpose();
 
@@ -104,20 +117,30 @@ fn one_line(status: &str) -> String {
 		.collect()
 }
 
+/// Loads, validates, and publishes a replacement configuration.
+///
+/// The stored startup sources are replayed together with `paths`. The active configuration
+/// remains unchanged when loading or reload validation fails.
 #[implement(Service)]
 pub fn reload<'a, I>(&'a self, paths: I) -> Result<Arc<Config>>
 where
 	I: Iterator<Item = &'a Path>,
 {
-	let old = self.server.config.clone();
-
 	// Replay the startup command line so -c paths and -O overrides survive.
-	let new = self
-		.server
+	self.server
 		.config_sources
 		.load(paths)
-		.and_then(|raw| Config::new(&raw))?;
+		.and_then(|raw| Config::new(&raw))
+		.and_then(|new| self.replace(new))
+}
 
-	check::reload(&old, &new)?;
+/// Validates and publishes a replacement configuration.
+///
+/// The active configuration remains unchanged when reload validation fails.
+#[implement(Service)]
+pub fn replace(&self, new: Config) -> Result<Arc<Config>> {
+	let old = self.server.config.clone();
+
+	check_reload(&old, &new)?;
 	self.server.config.update(new)
 }

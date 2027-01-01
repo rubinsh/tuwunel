@@ -1,8 +1,13 @@
 mod account_data;
 mod e2ee;
+mod profiles;
 mod receipts;
+mod sticky_events;
 mod to_device;
 mod typing;
+
+#[cfg(test)]
+mod tests;
 
 use std::{collections::BTreeMap, fmt::Debug};
 
@@ -15,30 +20,31 @@ use ruma::{
 		response::{Extensions, Room as ResponseRoom},
 	},
 };
-use tuwunel_core::{Result, apply, at, extract_variant, utils::BoolExt};
+use tuwunel_core::{Result, apply, at, extract_variant, implement, utils::BoolExt};
 use tuwunel_service::sync::Connection;
 
 use self::{
 	account_data::{
 		collect as collect_account_data, collect_ranges as collect_account_data_ranges,
 	},
+	profiles::collect as collect_profiles,
 	receipts::collect_ranges as collect_receipt_ranges,
+	sticky_events::collect_ranges as collect_sticky_event_ranges,
 };
-use super::{SyncInfo, Window, WindowRoom, range::Results, share_encrypted_room};
+pub(super) use self::{
+	sticky_events::check as check_sticky_events,
+	to_device::{
+		acknowledge as acknowledge_to_device, check as check_to_device,
+		pending as to_device_pending,
+	},
+};
+use super::{SyncInfo, Window, WindowRoom, joined_since, range::Results, share_encrypted_room};
 
 pub(super) struct Collected {
 	response: Extensions,
 	typing: typing::Collected,
-}
-
-impl Collected {
-	pub(super) fn into_response(
-		mut self,
-		payloads: &BTreeMap<OwnedRoomId, ResponseRoom>,
-	) -> Extensions {
-		self.response.typing = self.typing.into_response(payloads);
-		self.response
-	}
+	/// Whether the one-time-key counts changed since the connection's position.
+	keys_changed: bool,
 }
 
 #[tracing::instrument(
@@ -75,31 +81,61 @@ pub(super) async fn handle(
 		.extensions
 		.to_device
 		.enabled
-		.unwrap_or(false)
 		.then_async(|| to_device::collect(sync_info, conn));
 
 	let e2ee = conn
 		.extensions
 		.e2ee
 		.enabled
-		.unwrap_or(false)
 		.then_async(|| e2ee::collect(sync_info, conn));
 
 	let (account_data, typing, to_device, e2ee) = join4(account_data, typing, to_device, e2ee)
 		.map(apply!(4, |t: Option<_>| t.unwrap_or(Ok(Default::default()))))
 		.await;
 
-	// Receipt and room account-data payloads only exist as bounded room-range
-	// outputs, applied by `apply_ranges` after the ranges resolve.
+	let (e2ee, keys_changed) = e2ee?;
+
+	// Receipt, room account-data and sticky-event payloads only exist as bounded
+	// room-range outputs, applied by `apply_ranges` after the ranges resolve.
 	let response = Extensions {
 		account_data: account_data?,
 		receipts: Default::default(),
 		typing: Default::default(),
 		to_device: to_device?,
-		e2ee: e2ee?,
+		e2ee,
+		profiles: Default::default(),
+		sticky_events: Default::default(),
 	};
 
-	Ok(Collected { response, typing: typing? })
+	Ok(Collected { response, typing: typing?, keys_changed })
+}
+
+#[implement(Collected)]
+#[inline]
+pub(super) fn keys_changed(&self) -> bool { self.keys_changed }
+
+#[implement(Collected)]
+pub(super) fn into_response(
+	mut self,
+	payloads: &BTreeMap<OwnedRoomId, ResponseRoom>,
+) -> Extensions {
+	self.response.typing = self.typing.into_response(payloads);
+	self.response
+}
+
+#[tracing::instrument(level = "trace", skip_all)]
+pub(super) async fn apply_profiles(
+	sync_info: SyncInfo<'_>,
+	conn: &Connection,
+	window: &Window,
+	ranges: &Results,
+	extensions: &mut Collected,
+) -> Result {
+	if conn.extensions.profiles.enabled.unwrap_or(false) {
+		extensions.response.profiles = collect_profiles(sync_info, conn, window, ranges).await?;
+	}
+
+	Ok(())
 }
 
 pub(super) fn apply_ranges(
@@ -120,6 +156,15 @@ pub(super) fn apply_ranges(
 	{
 		extensions.response.account_data.rooms =
 			collect_account_data_ranges(conn, window, ranges);
+	}
+
+	if conn
+		.extensions
+		.sticky_events
+		.enabled
+		.unwrap_or(false)
+	{
+		extensions.response.sticky_events = collect_sticky_event_ranges(conn, window, ranges);
 	}
 }
 
@@ -188,6 +233,11 @@ where
 	all_subscribed
 		.chain(rooms_explicit)
 		.chain(rooms_selected)
+		.filter(|room_id| {
+			window
+				.get(*room_id)
+				.is_some_and(|room| !room.forgotten)
+		})
 }
 
 fn implicit_match<'a, ListIter>(room: &WindowRoom, implicit: Option<&ListIter>) -> bool
@@ -199,125 +249,4 @@ where
 			.clone()
 			.any(|list| room.lists.contains(list))
 	})
-}
-
-#[cfg(test)]
-mod tests {
-	use std::slice::Iter;
-
-	use ruma::room_id;
-
-	use super::*;
-	use crate::client::sync::v5::ListIds;
-
-	#[test]
-	fn explicit_room_outside_the_window_is_rejected() {
-		let selected = room_id!("!selected:example.com");
-		let foreign = room_id!("!foreign:example.com");
-		let window = window(selected, 0);
-		let conn = Connection::default();
-		let list = ListId::from("unmatched");
-		let lists = [list];
-		let rooms = [ExtensionRoomConfig::Room(foreign.to_owned())];
-
-		assert!(
-			selector(&conn, &window, Some(lists.iter()), Some(rooms.iter()))
-				.next()
-				.is_none()
-		);
-	}
-
-	#[test]
-	fn all_subscribed_room_outside_the_window_is_rejected() {
-		let selected = room_id!("!selected:example.com");
-		let foreign = room_id!("!foreign:example.com");
-		let window = window(selected, 0);
-		let mut conn = Connection::default();
-		conn.subscriptions
-			.insert(foreign.to_owned(), Default::default());
-		let list = ListId::from("unmatched");
-		let lists = [list];
-		let rooms = [ExtensionRoomConfig::AllSubscribed];
-
-		assert!(
-			selector(&conn, &window, Some(lists.iter()), Some(rooms.iter()))
-				.next()
-				.is_none()
-		);
-	}
-
-	#[test]
-	fn stale_payload_room_in_the_window_remains_extension_eligible() {
-		let room_id = room_id!("!stale:example.com");
-		let window = window(room_id, 1);
-		let mut conn = Connection::default();
-		conn.rooms
-			.entry(room_id.to_owned())
-			.or_default()
-			.roomsince = 9;
-
-		let lists: Option<Iter<'_, ListId>> = None;
-		let rooms: Option<Iter<'_, ExtensionRoomConfig>> = None;
-
-		let selected = selector(&conn, &window, lists, rooms).collect::<Vec<_>>();
-
-		assert_eq!(selected, [room_id]);
-	}
-
-	#[test]
-	fn explicit_room_already_selected_by_list_is_not_duplicated() {
-		let room_id = room_id!("!explicit-overlap:example.com");
-		let list = ListId::from("main");
-		let mut window = window(room_id, 0);
-
-		window
-			.get_mut(room_id)
-			.expect("test room should be present")
-			.lists
-			.push(list.clone());
-
-		let conn = Connection::default();
-		let lists = [list];
-		let rooms = [ExtensionRoomConfig::Room(room_id.to_owned())];
-		let selected =
-			selector(&conn, &window, Some(lists.iter()), Some(rooms.iter())).collect::<Vec<_>>();
-
-		assert_eq!(selected, [room_id]);
-	}
-
-	#[test]
-	fn subscribed_room_already_selected_by_list_is_not_duplicated() {
-		let room_id = room_id!("!subscribed-overlap:example.com");
-		let list = ListId::from("main");
-		let mut window = window(room_id, 0);
-
-		window
-			.get_mut(room_id)
-			.expect("test room should be present")
-			.lists
-			.push(list.clone());
-
-		let mut conn = Connection::default();
-		conn.subscriptions
-			.insert(room_id.to_owned(), Default::default());
-
-		let lists = [list];
-		let rooms = [ExtensionRoomConfig::AllSubscribed];
-		let selected =
-			selector(&conn, &window, Some(lists.iter()), Some(rooms.iter())).collect::<Vec<_>>();
-
-		assert_eq!(selected, [room_id]);
-	}
-
-	fn window(room_id: &RoomId, payload_count: u64) -> Window {
-		let room = WindowRoom {
-			room_id: room_id.to_owned(),
-			membership: None,
-			lists: ListIds::new(),
-			event_count: 0,
-			payload_count,
-		};
-
-		[(room_id.to_owned(), room)].into()
-	}
 }

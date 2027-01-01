@@ -8,12 +8,16 @@ use std::{
 	sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+#[cfg(feature = "jemalloc_conf")]
+use const_str::concat_bytes;
 use jevmalloc::{
 	Jemalloc,
 	global::hook::{ALLOC, ALLOC_ZEROED},
 	stats::print as print_stats,
 };
 pub use jevmalloc::{arenas::trim, background_thread_enable};
+#[cfg(feature = "jemalloc_conf")]
+use libc::c_char;
 use libc::{STDOUT_FILENO, c_void, write};
 
 use crate::{arrayvec::ArrayVec, utils::BoolExt};
@@ -24,19 +28,35 @@ type TraceLine = ArrayVec<u8, 128>;
 
 /// Provides the process-wide jemalloc startup configuration.
 ///
-/// Jemalloc reads this unmangled symbol during allocator initialization, which
-/// can occur before `main`. The NUL-terminated options enable CPU-affine
-/// arenas, background purging, metadata huge pages, and tuned cache and decay
-/// thresholds.
+/// Jemalloc declares this symbol as a mutable `const char *` and reads it
+/// during allocator initialization, which can occur before `main`. The
+/// NUL-terminated options tune the cache and decay thresholds. CPU-affine
+/// arenas, metadata huge pages and background thread settings are requested
+/// only on the platforms whose jemalloc provides them.
 #[cfg(feature = "jemalloc_conf")]
 #[used]
 #[unsafe(no_mangle)]
-pub static malloc_conf: &[u8] = const_str::concat_bytes!(
+pub static mut malloc_conf: *const c_char = MALLOC_CONF.as_ptr().cast();
+
+/// Provides the jemalloc startup configuration under the symbol name a
+/// prefixed build reads.
+///
+/// Jemalloc renames its public symbols when configured with a prefix, which
+/// `jevmalloc-sys` does for musl, Apple, Android, DragonFly and OpenBSD, and
+/// which a substituted `JEMALLOC_OVERRIDE` library may do on any target.
+/// Defining both names lets the linked allocator take whichever one it declares
+/// and leaves the other unreferenced.
+#[cfg(feature = "jemalloc_conf")]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static mut MALLOC_CONF_PREFIXED: *const c_char = MALLOC_CONF.as_ptr().cast();
+
+#[cfg(feature = "jemalloc_conf")]
+const MALLOC_CONF: &[u8] = concat_bytes!(
 	"tcache:true",
-	",percpu_arena:percpu",
-	",metadata_thp:always",
-	",background_thread:true",
-	",max_background_threads:-1",
+	MALLOC_CONF_PERCPU_ARENA,
+	MALLOC_CONF_METADATA_THP,
+	MALLOC_CONF_BACKGROUND,
 	",lg_extent_max_active_fit:4",
 	",oversize_threshold:2097152",
 	",tcache_max:8192",
@@ -46,17 +66,58 @@ pub static malloc_conf: &[u8] = const_str::concat_bytes!(
 	0
 );
 
-#[cfg(all(
-	feature = "jemalloc_conf",
-	feature = "jemalloc_prof",
-	target_arch = "x86_64",
-))]
-const _MALLOC_CONF_PROF: &str = ",prof_active:false";
-#[cfg(all(
-	feature = "jemalloc_conf",
-	any(not(feature = "jemalloc_prof"), not(target_arch = "x86_64")),
-))]
-const _MALLOC_CONF_PROF: &str = "";
+/// Assigns arenas by CPU where jemalloc can tell which CPU a thread runs on.
+///
+/// Jemalloc needs `sched_getcpu`, or its own Apple and Windows paths. Without
+/// them a release build falls back to its default arena count and prints a
+/// notice, and a debug build aborts during allocator initialization.
+#[cfg(feature = "jemalloc_conf")]
+const MALLOC_CONF_PERCPU_ARENA: &str = if cfg!(any(
+	target_os = "linux",
+	target_os = "android",
+	target_os = "freebsd",
+	target_os = "dragonfly",
+	target_vendor = "apple",
+	target_os = "windows",
+)) {
+	",percpu_arena:percpu"
+} else {
+	""
+};
+
+/// Asks jemalloc to back allocator metadata with huge pages where it can.
+///
+/// Jemalloc needs `MADV_HUGEPAGE` (which its build ignores on 32-bit ARM) or
+/// `memcntl`. Without either, a debug build aborts during allocator
+/// initialization, and the key's only remaining effect in release is
+/// whether the tcache stacks come from the never-purging base allocator,
+/// since base blocks keep the 2 MiB alignment and rounding of
+/// `BASE_BLOCK_MIN_ALIGN` either way.
+#[cfg(feature = "jemalloc_conf")]
+const MALLOC_CONF_METADATA_THP: &str = if cfg!(any(
+	target_os = "solaris",
+	target_os = "illumos",
+	all(any(target_os = "linux", target_os = "android"), not(target_arch = "arm")),
+)) {
+	",metadata_thp:always"
+} else {
+	""
+};
+
+#[cfg(feature = "jemalloc_conf")]
+const _MALLOC_CONF_PROF: &str = if cfg!(all(feature = "jemalloc_prof", target_arch = "x86_64")) {
+	",prof_active:false"
+} else {
+	""
+};
+
+// Apple's jemalloc has no background threads and prints a notice when asked.
+#[cfg(feature = "jemalloc_conf")]
+const MALLOC_CONF_BACKGROUND: &str = if cfg!(target_vendor = "apple") {
+	""
+} else {
+	",background_thread:false,max_background_threads:-1"
+};
 
 #[global_allocator]
 static JEMALLOC: Jemalloc = Jemalloc;

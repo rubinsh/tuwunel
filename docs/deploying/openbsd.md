@@ -3,21 +3,43 @@
 Tuwunel builds and runs on OpenBSD, but OpenBSD is not a supported platform.
 Nothing in the CI matrix builds it, no release artifact is published for it, and
 there is no port or package. Of the three BSDs this takes the most setup, and
-one requirement is not optional: **the Rust in 7.9-release is too old**, so the
-compiler has to come from `-current`.
+for 1.8.1 through 2.1.0 one requirement is not optional: **the Rust in
+7.9-release is too old** for those versions, so the compiler has to come from
+`-current`.
 
 Verified against 1.8.3 on OpenBSD 7.9, `arm64` and `amd64`. The resulting server
 opens its database, answers the client and federation version endpoints,
 registers an account, creates a room, sends and reads back a message, reopens a
-populated database across a restart, and exits cleanly on `SIGTERM`.
+populated database across a restart, and exits cleanly on `SIGTERM`. That
+binary was built without `jemalloc`. A release build with the feature set below,
+`jemalloc` included, passed the same checks on both architectures against the
+tree after 1.9.1.
 
 Contributions for getting Tuwunel into ports are welcome.
 
 
-## The compiler has to come from -current
+## The compiler
 
-7.9-release packages Rust 1.94.1. The workspace declares `rust-version =
-"1.95.0"` and means it:
+7.9-release packages Rust 1.94.1 on both `arm64` and `amd64`. Install it from
+the release packages:
+
+```sh
+pkg_add rust
+```
+
+Versions after 2.1.0 declare `rust-version = "1.91.1"` in the workspace, which
+that package meets. We have not yet verified a build of those versions with the
+packaged compiler on OpenBSD.
+
+If you build 1.8.1 through 2.1.0, that package is too old. Follow the next
+subsection instead. Releases before 1.8.1 declare an older `rust-version`:
+1.8.0 declares 1.94.0, which the packaged compiler meets. To check any other
+tag, read `rust-version` in its `Cargo.toml`.
+
+### 1.8.1 through 2.1.0: from -current
+
+From 1.8.1 through 2.1.0 the workspace declares `rust-version = "1.95.0"` and
+means it:
 
 ```
 error[E0658]: `if let` guards are experimental
@@ -26,12 +48,9 @@ error[E0658]: `if let` guards are experimental
 116 |         | None if let Some(pos) = dest.as_str().find(':') =>
 ```
 
-`if let` match guards were stabilised in 1.95.0. `cargo build
+`if let` match guards were stabilized in 1.95.0. `cargo build
 --ignore-rust-version` skips the manifest check but not the compiler, so it does
 not help here.
-
-This is the same on both architectures: 7.9-release packages 1.94.1 for `arm64`
-and for `amd64`.
 
 The `-current` snapshots carry 1.97.1, which installs and runs on a 7.9 system.
 The last path element is the package architecture, `aarch64` or `amd64`:
@@ -138,8 +157,8 @@ pin fails on `aarch64` like this:
 contained and needs the types first, so the whole header failed to parse. That
 block has probably never compiled since it was written.
 
-The order is corrected as of `rust-rocksdb` `c6e73b5`, which is what the
-workspace pins. Building an older revision needs the types forced in ahead of
+The order is corrected as of `rust-rocksdb` `c6e73b5`, which the workspace's
+pin includes. Building an older revision needs the types forced in ahead of
 everything instead:
 
 ```sh
@@ -198,41 +217,76 @@ for you here.
 ## Features
 
 The default feature set includes `io_uring` and `systemd`, both of which are
-Linux only, so the defaults have to be opted out of. The set below is what the
-verified binary was built with, and it also leaves out `jemalloc`:
+Linux only. Every OpenBSD build therefore has to opt out of the defaults and
+name its features explicitly.
+
+The list below is the default set with `io_uring` and `systemd` removed.
+
+> [!NOTE]
+> The features added to the default set in 2.0 have not yet been tested on
+> OpenBSD.
+
+> [!WARNING]
+> Tuwunel 1.9.1 and earlier cannot use `jemalloc` here: a binary built with it
+> aborts before it starts. Build those releases without `jemalloc` and
+> `jemalloc_conf`, which leaves OpenBSD's own allocator in charge.
+
+Later releases can leave both out too, if you would rather every allocation
+went through OpenBSD's allocator and its hardening.
 
 ```
 brotli_compression
+bzip2_compression
+console
+cpu_affinity
+direct_tls
 element_hacks
+email
+gcs_storage
 gzip_compression
+jemalloc
+jemalloc_conf
+jwt_login
+ldap
+livekit
+lz4_compression
+markdown
+mas
 media_thumbnail
+oidc
 release_max_log_level
+s3_storage
+sentry_telemetry
+synapse_admin
 url_preview
 zstd_compression
 ```
 
-Leaving `jemalloc` out was a precaution rather than a requirement. It does
-compile here: building `tuwunel_core` with the feature takes `jevmalloc-sys`
-through its C build and links it without complaint. The server that was tested
-end to end simply did not include it, so adding it back is untested rather than
-known bad. OpenBSD's own allocator is the one in use otherwise.
+On OpenBSD jemalloc is built with a symbol prefix, so Tuwunel's own allocations
+go through it while RocksDB and the other C and C++ libraries keep OpenBSD's
+allocator. The prefix covers jemalloc's configuration variable too: to change
+the tuning Tuwunel ships with, set `_RJEM_MALLOC_CONF` rather than
+`MALLOC_CONF`, and check what a binary is running with:
+
+```sh
+_RJEM_MALLOC_CONF=stats_print:true tuwunel -V
+```
 
 
 ## Building
 
-```sh
-export PATH=/usr/local/bin:/usr/local/sbin:$PATH
-export LIBCLANG_PATH=/usr/local/llvm21/lib
-export CARGO_TARGET_DIR=/home/build/target
+Run the build from the root of the Tuwunel source tree. The command below
+uses the current tree's features. For `1.8.3`, use the `default` list in that
+release's `src/main/Cargo.toml` and omit `io_uring` and `systemd`.
 
-cargo build --release -p tuwunel --no-default-features \
-    --features brotli_compression,element_hacks,gzip_compression,media_thumbnail,release_max_log_level,url_preview,zstd_compression
-```
+> [!WARNING]
+> For `1.9.1` and earlier, also omit `jemalloc` and `jemalloc_conf`. A binary
+> built with `jemalloc` on those releases aborts at startup on OpenBSD.
 
-Building the 1.8.3 release rather than the current tree needs one more change.
-`tuwunel_core` denies `missing_docs`, and the OpenBSD arm of
-`available_parallelism` in `src/core/utils/sys/compute.rs` carried no doc
-comment, so the crate failed to compile on OpenBSD and nowhere else:
+If you build `1.8.3`, add a doc comment above the OpenBSD definition of
+`available_parallelism` in `src/core/utils/sys/compute.rs`. The current tree
+already has the comment. Without it, `tuwunel_core` fails the `missing_docs`
+check on OpenBSD with this error.
 
 ```
 error: missing documentation for a function
@@ -241,7 +295,14 @@ error: missing documentation for a function
 131 | pub fn available_parallelism() -> usize { num_cpus::get() }
 ```
 
-Adding a doc comment above it is enough. This is fixed in the tree.
+```sh
+export PATH=/usr/local/bin:/usr/local/sbin:$PATH
+export LIBCLANG_PATH=/usr/local/llvm21/lib
+export CARGO_TARGET_DIR=/home/build/target
+
+cargo build --release -p tuwunel --no-default-features \
+    --features brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,url_preview,zstd_compression
+```
 
 A cold build took about 57 minutes on 2 jobs on `arm64`, and about 80 minutes on
 2 jobs on `amd64`, producing an 81.6 MB and a 90 MB binary respectively. The

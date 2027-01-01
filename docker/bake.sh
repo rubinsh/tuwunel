@@ -21,6 +21,18 @@ default_sys_names='["debian"]'
 default_sys_versions='["testing-slim"]'
 default_sys_targets='["x86_64-v1-linux-gnu"]'
 
+# Package defaults are shared with CI; explicit system selections still win.
+for target in ${bake_target:-$*}; do
+    case "$target" in
+        pkg|deb|deb-install|build-deb|build-bins-deb|deps-build-bins-deb|rpm|rpm-install|build-rpm|nix|build-nix)
+            # shellcheck source=docker/package.env
+            source "$BASEDIR/package.env"
+            default_sys_versions="$package_sys_versions"
+            break
+            ;;
+    esac
+done
+
 if test ! -z "$cargo_profile"; then
     env_cargo_profiles="[\"${cargo_profile}\"]"
 fi
@@ -67,9 +79,14 @@ builder_name="${GITHUB_ACTOR:-owo}"
 # nightly to the `rust_toolchains` array as intended. see bake.hcl
 rust_nightly="${rust_nightly:-nightly}"
 
-# Translates 'stable' in `rust_toolchains` to some specific toolchain. Used
-# by default for all callers to ensure the msrv is used instead of latest
-# stable. see bake.hcl
+# Translates 'stable' in `rust_toolchains` to some other value, the moving
+# stable channel by default. Release artifacts build on this toolchain; pin a
+# specific release here the same way as for nightly. see bake.hcl
+rust_stable="${rust_stable:-stable}"
+
+# Translates 'msrv' in `rust_toolchains` to the toolchain pinned in
+# rust-toolchain.toml, the minimum supported version, for all callers. see
+# bake.hcl
 toolchain_toml="$docker_dir/../rust-toolchain.toml"
 rust_msrv=$(grep "channel = " "$toolchain_toml" | cut -d'=' -f2 | sed 's/\s"\|"$//g')
 
@@ -83,6 +100,24 @@ cargo_semantic="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
 package_version="${package_version:-${git_semantic:-$cargo_semantic}}"
 package_revision="${package_revision:-$(git rev-parse HEAD 2>/dev/null || true)}"
 package_last_modified="${package_last_modified:-$(git show -s --format=%cI HEAD 2>/dev/null || true)}"
+
+# Nix binary cache. Substituting from the cache is public and unconditional;
+# uploading requires a token, so forks and local builds simply skip the push.
+# CACHIX_AUTH_TOKEN itself reaches buildkit as a secret mount, never an arg.
+cachix_cache="${cachix_cache:-tuwunel}"
+if test -n "$CACHIX_AUTH_TOKEN"; then
+    cachix_push=1
+else
+    cachix_push=0
+fi
+
+attic_cache="${attic_cache:-tuwunel}"
+attic_endpoint="${attic_endpoint:-https://cache.tuwunel.chat}"
+if test -n "$ATTIC_TOKEN"; then
+    attic_push=1
+else
+    attic_push=0
+fi
 
 # other options
 rustdoc_base_path="${rustdoc_base_path:-}"
@@ -116,6 +151,10 @@ else
     :
 fi
 
+export valgrind_build_jobs="${valgrind_build_jobs:-$(( (nprocs + 1) / 2 ))}"
+export linker_jobs="${linker_jobs:-${nprocs}}"
+export lto_linker_jobs="${lto_linker_jobs:-$(( (nprocs + 3) / 4 ))}"
+
 if test "$CI_SILENT_BAKE" = "true"; then
 	args="$args --progress=quiet"
 fi
@@ -138,6 +177,14 @@ fi
 
 trap '' ERR
 set -ux
-docker buildx bake $arg $bake_target
+docker buildx bake $arg ${iid:+--metadata-file "$RUNNER_TEMP/bake.json"} $bake_target
 set +x
+
+# Another job on the shared daemon can replace the tag before extraction.
+if test -n "${iid:-}"; then
+    iid=$(jq -er '.[$ENV.iid]["containerimage.digest"]' "$RUNNER_TEMP/bake.json")
+    if [[ $bake_target == ghcr_io || $bake_target == docker_io ]]; then echo "$iid" > "$RUNNER_TEMP/digest"; fi
+    echo "iid=$iid" >> "$GITHUB_ENV"
+fi
+
 echo -e "\033[1;42;30mACCEPT\033[0m"

@@ -1,19 +1,15 @@
 #![cfg(test)]
 
-use std::{env::temp_dir, fs::remove_dir_all, path::PathBuf, process::id as process_id};
-
-use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{
 	Err, Result,
 	ruma::{UserId, api::error::ErrorKind},
 };
 use tuwunel_service::{Services, users::PASSWORD_SENTINEL};
 
-struct DatabasePath(PathBuf);
+use self::maintain::maintain;
 
-impl Drop for DatabasePath {
-	fn drop(&mut self) { remove_dir_all(&self.0).ok(); }
-}
+#[path = "fixture/maintain.rs"]
+mod maintain;
 
 /// The LDAP login gate keys on account state alone, never on the stored origin
 /// or on password ownership.
@@ -24,33 +20,7 @@ impl Drop for DatabasePath {
 /// sentinel reactivates it.
 #[test]
 fn ldap_login_gate_rejects_only_deactivated_accounts() -> Result {
-	let db_path =
-		DatabasePath(temp_dir().join(format!("tuwunel-ldap-login-gate-{}", process_id())));
-
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-
-	args.maintenance = true;
-	args.option
-		.push(format!("database_path={:?}", db_path.0));
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-	let result = runtime.block_on(async {
-		let services = async_start(&server).await?;
-		let outcome = exercise(&services).await;
-		let shutdown = server.server.shutdown();
-
-		drop(services);
-
-		let run = async_run(&server).await;
-		let stop = async_stop(&server).await;
-
-		outcome.and(shutdown).and(run).and(stop)
-	});
-
-	drop(runtime);
-
-	result
+	maintain("ldap-login-gate", [], exercise)
 }
 
 async fn exercise(services: &Services) -> Result {

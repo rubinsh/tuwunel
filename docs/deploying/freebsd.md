@@ -1,16 +1,48 @@
 # Tuwunel for FreeBSD
 
 Tuwunel builds and runs on FreeBSD, but FreeBSD is not a supported platform.
-Nothing in the CI matrix builds it, no release artifact is published for it, and
-there is no port or package. This page records a build that was verified end to
-end, and the handful of things that differ from the platforms we do ship.
+Nothing in the CI matrix builds it and no release artifact is published for it.
+For installation through the FreeBSD ports tree, see [Port](#port); for a
+container image, see [FreeBSD-native OCI image](#freebsd-native-oci-image). The
+rest of this page records a build from source that was verified end to end, and
+the handful of things that differ from the platforms we do ship.
 
-Verified against 1.8.3 on FreeBSD 15.1-RELEASE, `aarch64` and `amd64`. The
+Verified against `1.8.3` on FreeBSD `15.1-RELEASE`, `aarch64` and `amd64`. The
 resulting server opens its database, answers the client and federation version
 endpoints, registers an account, creates a room, sends and reads back a message,
 reopens a populated database across a restart, and exits cleanly on `SIGTERM`.
 
-Contributions for getting Tuwunel into ports are welcome.
+
+## Port
+
+The FreeBSD ports tree provides
+[`net-im/tuwunel`](https://www.freshports.org/net-im/tuwunel) for `aarch64`
+and `amd64`.
+
+The port is maintained in the FreeBSD ports tree, not by this project, so the
+version it carries can trail the latest release. Its page lists the current
+one.
+
+Install the package:
+
+```sh
+pkg install tuwunel
+```
+
+Or build the port:
+
+```sh
+cd /usr/ports/net-im/tuwunel && make install clean
+```
+
+
+## FreeBSD-native OCI image
+
+The [daemonless](https://daemonless.io) project publishes a FreeBSD-native OCI
+image of Tuwunel for running it in a jail with Podman. Like the port, it is
+maintained outside this project. Its
+[catalog page](https://daemonless.io/images/tuwunel/) covers the available
+tags, configuration and setup.
 
 
 ## Toolchain
@@ -19,10 +51,14 @@ Contributions for getting Tuwunel into ports are welcome.
 pkg install rust cmake git llvm21 pkgconf gmake curl
 ```
 
-`rust` supplies `cargo` and `rustc`; FreeBSD 15.1 carries 1.96.1, which is at or
-above the `rust-version` the workspace declares. `llvm21` is needed for
-`libclang.so`, which `rust-librocksdb-sys` runs bindgen against; the base system
-clang does not ship it. Point the build at it with `LIBCLANG_PATH`.
+`rust` supplies `cargo` and `rustc`. A packaged toolchain ignores
+`rust-toolchain.toml`, so the release your package set carries must be at or
+above the `rust-version` the workspace declares in the `Cargo.toml` at the root
+of the source tree. Run `rustc --version` to see which release you have.
+
+`llvm21` provides `libclang.so`, which `rust-librocksdb-sys` runs bindgen
+against. The base system clang does not ship it, so point the build at it with
+`LIBCLANG_PATH`. The [Building](#building) section sets it.
 
 This is the set that was verified rather than a minimal one. `curl` is only used
 by the checks further down this page.
@@ -32,21 +68,41 @@ by the checks further down this page.
 
 The default feature set includes `io_uring` and `systemd`, both of which are
 Linux only. Every FreeBSD build therefore has to opt out of the defaults and
-name its features explicitly:
+name its features explicitly.
+
+The list below is the default set with `io_uring` and `systemd` removed.
+
+> [!NOTE]
+> The features added to the default set in 2.0 have not yet been tested on
+> FreeBSD.
 
 ```
 brotli_compression
+bzip2_compression
+console
+cpu_affinity
+direct_tls
 element_hacks
+email
+gcs_storage
 gzip_compression
 jemalloc
 jemalloc_conf
+jwt_login
+ldap
+livekit
+lz4_compression
+markdown
+mas
 media_thumbnail
+oidc
 release_max_log_level
+s3_storage
+sentry_telemetry
+synapse_admin
 url_preview
 zstd_compression
 ```
-
-That is the default set with `io_uring` and `systemd` removed.
 
 
 ## RocksDB on arm64
@@ -124,11 +180,15 @@ for you here.
 
 ## Building
 
+Run the build from the root of the Tuwunel source tree. The command below
+uses the current tree's features. For `1.8.3`, use the `default` list in that
+release's `src/main/Cargo.toml` and omit `io_uring` and `systemd`.
+
 ```sh
 export LIBCLANG_PATH=/usr/local/llvm21/lib
 
 cargo build --release -p tuwunel --no-default-features \
-    --features brotli_compression,element_hacks,gzip_compression,jemalloc,jemalloc_conf,media_thumbnail,release_max_log_level,url_preview,zstd_compression
+    --features brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,url_preview,zstd_compression
 ```
 
 A cold build took about 17 minutes on 8 jobs on `aarch64`, and about 33 minutes
@@ -166,20 +226,6 @@ database_path = "/var/db/tuwunel"
 ```sh
 tuwunel -c /usr/local/etc/tuwunel/tuwunel.toml
 ```
-
-### The jemalloc notice
-
-Every invocation, `--version` included, prints one line to standard error:
-
-```
-<jemalloc>: option background_thread currently supports pthread only
-```
-
-Tuwunel compiles a `malloc_conf` string into the binary that asks for
-`background_thread:true`. FreeBSD's jemalloc does not implement that option and
-says so. The option is ignored and nothing else changes, so the notice is
-cosmetic. Building without the `jemalloc_conf` feature silences it, at the cost
-of the rest of the tuned allocator configuration.
 
 
 ## Running under rc.d

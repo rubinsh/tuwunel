@@ -18,8 +18,8 @@ block with no extra work.
 **[Nginx](deploying/reverse-proxy-nginx.md)** is a solid choice if you are
 already running it. The configuration is more verbose but well-documented. Set
 `client_max_body_size` to match or exceed Tuwunel's `max_request_size` (default
-20 MiB), and never use `$request_uri` in the proxy pass — it causes subtle
-breakage.
+24 MiB), and never use `$request_uri` in the proxy pass, since it causes
+subtle breakage.
 
 > [!WARNING]
 > Apache and Lighttpd are **not supported** for Matrix federation. Both alter
@@ -52,24 +52,33 @@ and `-v3-` CPU-optimized variants. Running the wrong one produces an
 variant your CPU supports; `-v2-` or better is recommended for RocksDB's CRC32
 performance.
 
-**Debian and Ubuntu have an apt repository.** Instead of downloading packages by
-hand, add the repository from the [Debian guide](deploying/debian.md) and install
-with `apt install tuwunel`; upgrades then arrive through `apt upgrade`. Installing
+**Debian and Ubuntu have an `apt` repository.** Follow the
+[Debian guide](deploying/debian.md) to add it, then install Tuwunel with
+`apt install tuwunel`. Use `apt upgrade` to install updates. Installing
 the package also adopts an existing conduwuit or Conduit database automatically.
 
-**RocksDB is the only supported database.** SQLite support has been removed. A
-RocksDB database from Conduit or a fork of conduwuit migrates in place on first
-boot: stop the source server, back up its data directory and media, then start
-Tuwunel against it. Tuwunel reconciles the schema version, room history, account
-data, and media automatically; no flags are required. For a Conduit source using
-the content-addressed media layout, set
-`conduit_media_directory_depth` and `conduit_media_directory_length` to match its
-`media.directory_structure`: Conduit v0.10.0 stored media flat, so use
-`conduit_media_directory_depth = 0`, while v0.10.1 and later shard it (the
-default). If media lived outside `<database_path>/media`, set
-`conduit_source_media_path`; if it lived in an S3 bucket, see
-[importing media from a Conduit S3 bucket](media/storage.md#importing-media-from-a-conduit-s3-bucket).
-SQLite databases are not supported.
+**RocksDB is the only supported database.** SQLite databases are not
+supported. A RocksDB database from Conduit or a fork of conduwuit migrates in
+place on first boot. Stop the source server, back up its data directory and
+media, then start Tuwunel against it. Tuwunel reconciles the schema version, room
+history, account data, and media automatically; no flags are required.
+
+A Conduit source may need media settings, all in the
+`[global.media.import.conduit]` section of your configuration file:
+
+- If Conduit used the content-addressed media layout, set `directory_depth` and
+  `directory_length` to match where it stored its files. Before the first boot,
+  look at one file in Conduit's media directory. The import runs once and skips
+  any file it does not find at the expected path.
+  - A file named by its whole digest, directly in the media directory, needs
+    `directory_depth = 0`.
+  - A file under nested folders, such as `ab/cd/<rest of the digest>`, needs the
+    number of folders as `directory_depth` and the length of each folder name as
+    `directory_length`. The default is two folders of two characters, which
+    matches Conduit's default.
+- If media lived outside `<database_path>/media`, set `source_path`. If it lived
+  in an S3 bucket, see
+  [importing media from a Conduit S3 bucket](media/storage.md#importing-media-from-a-conduit-s3-bucket).
 
 **Port 8448 matters for federation.** Clients connect on port 443, but other
 Matrix homeservers connect on port 8448. Both must be reachable for a fully
@@ -77,9 +86,8 @@ functional server. NAT hairpinning or split-horizon DNS may be needed for
 internal clients that need to reach the same domain.
 
 **Container images are minimal.** Docker and Podman images contain only the
-binary, a minimal init (tini), and CA certificates — no shell. If you need to
-inspect a running container you will need to `exec` into it using the binary
-directly.
+binary, a minimal init (tini), and CA certificates. They have no shell. To
+inspect a running container, `exec` into it using the binary directly.
 
 **Rootless Podman requires linger.** Without `loginctl enable-linger`, rootless
 containers stop when the user logs out. The [Podman guide](deploying/podman-systemd.md)

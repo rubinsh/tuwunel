@@ -4,22 +4,26 @@ use axum::extract::State;
 use futures::{StreamExt, future::join};
 use ruma::{
 	OneTimeKeyAlgorithm, OwnedDeviceId, OwnedOneTimeKeyId, OwnedUserId, ServerName, UserId,
-	api::{client::keys::claim_keys, federation},
+	api::{
+		client::keys::claim_keys,
+		federation::keys::claim_keys::v1::{
+			Request as FederationRequest, Response as FederationResponse,
+		},
+	},
 	encryption::OneTimeKey,
 	serde::Raw,
 };
-use serde_json::json;
 use tuwunel_core::{
-	Result, debug_warn,
-	utils::{
-		BoolExt, IterStream,
-		stream::{BroadbandExt, ReadyExt},
-	},
+	Result,
+	utils::{IterStream, stream::BroadbandExt},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{
+	Services,
+	federation::feds::{OutcomeExt, fanout_with},
+};
 
-use super::FailureMap;
-use crate::Ruma;
+use super::{FailureMap, federation_failures, federation_opts};
+use crate::RumaInline;
 
 #[derive(Default)]
 struct Claims {
@@ -39,12 +43,15 @@ type OneTimeKeyMap = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, OneTimeKeys>>
 /// Claims one-time keys
 pub(crate) async fn claim_keys_route(
 	State(services): State<crate::State>,
-	body: Ruma<claim_keys::v3::Request>,
+	body: RumaInline<claim_keys::v3::Request>,
 ) -> Result<claim_keys::v3::Response> {
 	claim_keys_helper(&services, &body.one_time_keys).await
 }
 
-pub(crate) async fn claim_keys_helper(
+/// Claims one-time keys for the requested users and devices.
+///
+/// Local claims and federated claims are combined into one response.
+pub async fn claim_keys_helper(
 	services: &Services,
 	one_time_keys_input: &RequestClaims,
 ) -> Result<claim_keys::v3::Response> {
@@ -76,62 +83,37 @@ pub(crate) async fn claim_keys_helper(
 }
 
 async fn collect_local_one_time_keys(services: &Services, users: &[LocalClaim<'_>]) -> Claims {
+	let take_one_time_key = async |(user_id, device_id, algorithm)| {
+		let key = services
+			.users
+			.take_one_time_key(user_id, device_id, algorithm)
+			.await
+			.ok();
+
+		// MSC2732: serve the fallback key when the one-time pool is empty.
+		let key = match key {
+			| Some(key) => Some(key),
+			| None => services
+				.users
+				.take_fallback_key(user_id, device_id, algorithm)
+				.await
+				.ok(),
+		};
+
+		key.map(|key| (device_id.to_owned(), [key].into()))
+	};
+
 	let one_time_keys = users
 		.iter()
 		.copied()
 		.stream()
 		.broad_filter_map(async |(user_id, requested)| {
-			let (mut device_keys, mut needed) = requested
+			let device_keys: BTreeMap<_, _> = requested
 				.iter()
 				.stream()
-				.fold(
-					(BTreeMap::new(), BTreeMap::new()),
-					async |(mut device_keys, mut needed), (device_id, algorithm)| {
-						match services
-							.users
-							.take_one_time_key(user_id, device_id, algorithm)
-							.await
-						{
-							| Ok(key) => {
-								device_keys.insert(device_id.clone(), [key].into());
-							},
-							| Err(_) => {
-								needed.insert(device_id.clone(), algorithm.clone());
-							},
-						}
-
-						(device_keys, needed)
-					},
-				)
-				.await;
-
-			// MSC3983: claim from appservices before marking local fallback keys used.
-			let claimed = needed
-				.is_empty()
-				.is_false()
-				.then_async(|| services.appservice.claim_keys(user_id, &needed))
-				.await
-				.unwrap_or_default();
-
-			for (device_id, keys) in claimed {
-				needed.remove(&device_id);
-				device_keys.insert(device_id, keys);
-			}
-
-			let device_keys = needed
-				.into_iter()
-				.stream()
-				.fold(device_keys, async |mut device_keys, (device_id, algorithm)| {
-					if let Ok(key) = services
-						.users
-						.take_fallback_key(user_id, &device_id, &algorithm)
-						.await
-					{
-						device_keys.insert(device_id, [key].into());
-					}
-
-					device_keys
-				})
+				.map(|(device_id, algorithm)| (user_id, device_id.as_ref(), algorithm))
+				.filter_map(take_one_time_key)
+				.collect()
 				.await;
 
 			// Omit a depleted user entirely; Synapse returns no entry, not an empty map.
@@ -147,33 +129,54 @@ async fn collect_federation_one_time_keys(
 	services: &Services,
 	server: ServerClaims<'_>,
 ) -> Claims {
-	server
+	let requests = server
 		.into_iter()
 		.stream()
-		.broad_then(async |(server, one_time_keys)| {
-			let failed = || Claims {
-				failures: [(server.to_string(), json!({}))].into(),
-				..Default::default()
-			};
+		.map(|(server, one_time_keys)| (server.to_owned(), FederationRequest { one_time_keys }));
 
-			let request = federation::keys::claim_keys::v1::Request { one_time_keys };
-
-			match services
+	let outcomes = fanout_with(
+		requests,
+		async |server, request| {
+			let response = services
 				.federation
-				.execute_keys(server, request)
-				.await
-				.inspect_err(
-					|e| debug_warn!(%server, "claim_keys federation request failed: {e}"),
-				) {
-				| Err(_e) => failed(),
-				| Ok(keys) => Claims {
-					one_time_keys: keys.one_time_keys,
-					failures: Default::default(),
-				},
-			}
+				.execute_keys(&server, request)
+				.await?;
+
+			Ok(retain_origin_users(&server, response))
+		},
+		federation_opts(services),
+	);
+
+	let (claims, faults) = outcomes
+		.merge(Claims::default(), |mut claims, response: FederationResponse| {
+			claims
+				.one_time_keys
+				.extend(response.one_time_keys);
+
+			claims
 		})
-		.ready_fold(Claims::default(), Claims::merge)
-		.await
+		.await;
+
+	Claims {
+		failures: federation_failures("claim_keys", faults).collect(),
+		..claims
+	}
+}
+
+/// Drops the one-time keys of users who do not belong to the server that
+/// answered.
+///
+/// A server is only authoritative for its own users; any other entry, local
+/// users included, would otherwise replace that user's keys in the response.
+fn retain_origin_users(
+	origin: &ServerName,
+	mut response: FederationResponse,
+) -> FederationResponse {
+	response
+		.one_time_keys
+		.retain(|user, _| user.server_name().eq(origin));
+
+	response
 }
 
 impl Claims {
@@ -181,5 +184,23 @@ impl Claims {
 		self.one_time_keys.extend(other.one_time_keys);
 		self.failures.extend(other.failures);
 		self
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::{server_name, user_id};
+
+	use super::*;
+
+	#[test]
+	fn drops_one_time_keys_of_users_on_other_servers() {
+		let remote = user_id!("@bob:remote.example");
+		let users = [remote, user_id!("@alice:local.example"), user_id!("@carol:third.example")];
+		let one_time_keys = users.map(|user| (user.to_owned(), BTreeMap::new()));
+		let response = FederationResponse::new(one_time_keys.into());
+		let response = retain_origin_users(server_name!("remote.example"), response);
+
+		assert!(response.one_time_keys.keys().eq([remote]));
 	}
 }

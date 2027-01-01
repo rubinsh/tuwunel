@@ -10,6 +10,7 @@ use ruma::{
 		federation,
 		federation::authenticated_media::{Content, FileOrLocation},
 	},
+	http_headers::ContentDisposition,
 };
 use tuwunel_core::{
 	Err, Error, Result, debug_warn, err, implement,
@@ -17,7 +18,7 @@ use tuwunel_core::{
 };
 use url::Url;
 
-use super::{Dim, Media, preview::Agent};
+use super::{Animate, Dim, Fetched, Media, preview::Agent, thumbnail::sequence};
 use crate::{
 	client::read_response_capped,
 	federation::scheme::{FedAuth, FedPath},
@@ -33,6 +34,12 @@ pub(super) enum Fetch {
 	Preview(Agent),
 }
 
+/// Fetches a thumbnail at this dimension from the origin server.
+///
+/// The authenticated endpoint is asked first, falling back to the legacy one
+/// only where the peer answers no such media and this server is configured to
+/// ask. What the walk filing the answer settled travels back with it, so a
+/// caller deciding whether the picture may be served reads no bytes again.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip(self))]
 pub async fn fetch_remote_thumbnail(
@@ -41,24 +48,31 @@ pub async fn fetch_remote_thumbnail(
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
 	dim: &Dim,
-) -> Result<Media> {
+	animate: Animate,
+) -> Result<Fetched> {
 	self.check_fetch_authorized(mxc)?;
 
 	let result = self
-		.fetch_thumbnail_authenticated(mxc, server, timeout_ms, dim)
+		.fetch_thumbnail_authenticated(mxc, server, timeout_ms, dim, animate)
 		.await;
 
 	if let Err(Error::Request(NotFound, ..)) = &result
-		&& self.services.server.config.request_legacy_media
+		&& self.services.server.config.media.request_legacy
 	{
 		return self
-			.fetch_thumbnail_unauthenticated(mxc, server, timeout_ms, dim)
+			.fetch_thumbnail_unauthenticated(mxc, server, timeout_ms, dim, animate)
 			.await;
 	}
 
 	result
 }
 
+/// Fetches the original file from the origin server.
+///
+/// The authenticated endpoint is asked first, falling back to the legacy one
+/// only where the peer answers no such media and this server is configured to
+/// ask. What the walk filing the answer settled travels back with it, so a
+/// caller deciding whether the picture may be served reads no bytes again.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip(self))]
 pub async fn fetch_remote_content(
@@ -66,7 +80,7 @@ pub async fn fetch_remote_content(
 	mxc: &Mxc<'_>,
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
-) -> Result<Media> {
+) -> Result<Fetched> {
 	self.check_fetch_authorized(mxc)?;
 
 	let result = self
@@ -74,7 +88,7 @@ pub async fn fetch_remote_content(
 		.await;
 
 	if let Err(Error::Request(NotFound, ..)) = &result
-		&& self.services.server.config.request_legacy_media
+		&& self.services.server.config.media.request_legacy
 	{
 		return self
 			.fetch_content_unauthenticated(mxc, server, timeout_ms)
@@ -91,7 +105,8 @@ async fn fetch_thumbnail_authenticated(
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
 	dim: &Dim,
-) -> Result<Media> {
+	animate: Animate,
+) -> Result<Fetched> {
 	use federation::authenticated_media::get_content_thumbnail::v1::{Request, Response};
 
 	let request = Request {
@@ -99,7 +114,7 @@ async fn fetch_thumbnail_authenticated(
 		method: dim.method.clone().into(),
 		width: dim.width.into(),
 		height: dim.height.into(),
-		animated: true.into(),
+		animated: animate.into(),
 		timeout_ms,
 	};
 
@@ -121,7 +136,7 @@ async fn fetch_content_authenticated(
 	mxc: &Mxc<'_>,
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
-) -> Result<Media> {
+) -> Result<Fetched> {
 	use federation::authenticated_media::get_content::v1::{Request, Response};
 
 	let request = Request {
@@ -147,13 +162,14 @@ async fn fetch_thumbnail_unauthenticated(
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
 	dim: &Dim,
-) -> Result<Media> {
+	animate: Animate,
+) -> Result<Fetched> {
 	use media::get_content_thumbnail::v3::{Request, Response};
 
 	let request = Request {
 		allow_remote: true,
-		allow_redirect: true,
-		animated: true.into(),
+		allow_redirect: false,
+		animated: animate.into(),
 		method: dim.method.clone().into(),
 		width: dim.width.into(),
 		height: dim.height.into(),
@@ -181,12 +197,12 @@ async fn fetch_content_unauthenticated(
 	mxc: &Mxc<'_>,
 	server: Option<&ServerName>,
 	timeout_ms: Duration,
-) -> Result<Media> {
+) -> Result<Fetched> {
 	use media::get_content::v3::{Request, Response};
 
 	let request = Request {
 		allow_remote: true,
-		allow_redirect: true,
+		allow_redirect: false,
 		server_name: mxc.server_name.into(),
 		media_id: mxc.media_id.into(),
 		timeout_ms,
@@ -209,62 +225,84 @@ async fn handle_thumbnail_file(
 	mxc: &Mxc<'_>,
 	dim: &Dim,
 	content: Content,
-) -> Result<Media> {
+) -> Result<Fetched> {
 	let content_disposition = make_content_disposition(
 		content.content_disposition.as_ref(),
 		content.content_type.as_deref(),
 		None,
 	);
 
-	self.upload_thumbnail(
-		mxc,
-		Some(&content_disposition),
-		content.content_type.as_deref(),
-		dim,
-		&content.file,
-	)
-	.await
-	.map(|()| Media {
-		content: content.file,
-		content_type: content.content_type.map(Into::into),
-		content_disposition: Some(content_disposition),
-	})
+	let walk = sequence(&content.file);
+	let content_type = walk.stored_type(content.content_type.as_deref());
+
+	self.upload_thumbnail(mxc, Some(&content_disposition), content_type, dim, &content.file)
+		.await?;
+
+	let animates = Some(walk.animates());
+	let media = fetched_media(content, content_disposition);
+
+	Ok(Fetched { media, animates })
 }
 
 #[implement(super::Service)]
-async fn handle_content_file(&self, mxc: &Mxc<'_>, content: Content) -> Result<Media> {
+async fn handle_content_file(&self, mxc: &Mxc<'_>, content: Content) -> Result<Fetched> {
 	let content_disposition = make_content_disposition(
 		content.content_disposition.as_ref(),
 		content.content_type.as_deref(),
 		None,
 	);
 
-	self.create(
-		mxc,
-		None,
-		Some(&content_disposition),
-		content.content_type.as_deref(),
-		&content.file,
-	)
-	.await
-	.map(|()| Media {
-		content: content.file,
-		content_type: content.content_type.map(Into::into),
-		content_disposition: Some(content_disposition),
-	})
+	let animates = self
+		.create(
+			mxc,
+			None,
+			Some(&content_disposition),
+			content.content_type.as_deref(),
+			&content.file,
+		)
+		.await
+		.map(Some)?;
+
+	let media = fetched_media(content, content_disposition);
+
+	Ok(Fetched { media, animates })
 }
 
 #[implement(super::Service)]
-async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Media> {
-	let limit = self.services.server.config.max_response_size;
+async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Fetched> {
+	let limit = self
+		.services
+		.server
+		.config
+		.network
+		.http
+		.max_response_size;
 
-	self.location_request(Fetch::Extern, location, limit)
+	let media = self
+		.location_request(Fetch::Extern, location, limit)
 		.await
 		.map_err(|error| {
 			err!(Request(NotFound(
 				debug_warn!(%mxc, ?location, ?error, "Fetching media from location failed")
 			)))
-		})
+		})?;
+
+	// nothing files a redirected object, so no walk of it has happened and the
+	// one caller that asks pays for its own
+	Ok(Fetched { media, animates: None })
+}
+
+/// Assembles what a peer answered into media under the disposition it was
+/// filed with.
+///
+/// The type reported is the one the peer declared, where the row it was filed
+/// under carries whatever its own container named instead.
+fn fetched_media(content: Content, content_disposition: ContentDisposition) -> Media {
+	Media {
+		content: content.file,
+		content_type: content.content_type.map(Into::into),
+		content_disposition: Some(content_disposition),
+	}
 }
 
 #[implement(super::Service)]
@@ -277,35 +315,20 @@ pub(super) async fn location_request(
 	let url = Url::parse(location)
 		.map_err(|e| err!(Request(Unknown("Invalid media location URL: {e}"))))?;
 
-	self.check_url_host(&url)?;
-
 	let request = match fetch {
 		| Fetch::Extern => self
 			.services
 			.client
 			.extern_media
 			.get(url.as_str()),
-		| Fetch::Preview(agent) => {
-			let request = self.services.client.url_preview.get(url.as_str());
-
-			self.preview_headers(request, &url, agent)
-		},
+		| Fetch::Preview(agent) => self.preview_get(&url, agent),
 	};
 
-	let response = request.send().await?;
-
-	// a missing peer address cannot be screened, so fail closed
-	let Some(remote_addr) = response.remote_addr() else {
-		return Err!(Request(Forbidden("Media response has no peer address")));
-	};
-
-	if !self
+	let response = self
 		.services
 		.client
-		.valid_cidr_range_remote_addr(response.url(), remote_addr)
-	{
-		return Err!(Request(Forbidden("Requesting from this address is forbidden")));
-	}
+		.send_screened(request)
+		.await?;
 
 	// an upstream error document must not be relayed as media
 	if !response.status().is_success() {
@@ -355,9 +378,14 @@ where
 	Request::Authentication: FedAuth,
 	Request::PathBuilder: FedPath,
 {
-	self.services
-		.federation
-		.execute(server.unwrap_or(mxc.server_name), request)
+	// query-depth firewall
+	let fetch = Box::pin(
+		self.services
+			.federation
+			.execute(server.unwrap_or(mxc.server_name), request),
+	);
+
+	fetch
 		.await
 		.map_err(|error| handle_federation_error(mxc, server, error))
 }
@@ -387,40 +415,42 @@ fn handle_federation_error(mxc: &Mxc<'_>, server: Option<&ServerName>, error: Er
 	error
 }
 
+/// Fetches a thumbnail from the origin server over the legacy media API.
+///
+/// The dimension the origin is asked for is the dimension its answer is filed
+/// under, and every later lookup normalizes before it seeks, so the two have
+/// to agree or nothing cached on one request is found on the next. A request
+/// too large for any thumbnail size normalizes to the original file, which is
+/// fetched rather than asked for at a dimension that is not a size.
 #[implement(super::Service)]
-#[expect(deprecated)]
 pub async fn fetch_remote_thumbnail_legacy(
 	&self,
-	body: &media::get_content_thumbnail::v3::Request,
-) -> Result<media::get_content_thumbnail::v3::Response> {
-	let mxc = Mxc {
-		server_name: &body.server_name,
-		media_id: &body.media_id,
+	mxc: &Mxc<'_>,
+	timeout_ms: Duration,
+	dim: &Dim,
+	animate: Animate,
+) -> Result<Media> {
+	self.check_legacy_freeze()?;
+	self.check_fetch_authorized(mxc)?;
+
+	let dim = dim.normalized();
+
+	// both helpers cache what they fetch, so a picture the request forbids is
+	// kept beside the still derived from it rather than shadowed by it later
+	let fetched = match dim.is_original() {
+		| true =>
+			self.fetch_content_unauthenticated(mxc, None, timeout_ms)
+				.await?,
+		| false =>
+			self.fetch_thumbnail_unauthenticated(mxc, None, timeout_ms, &dim, animate)
+				.await?,
 	};
 
-	self.check_legacy_freeze()?;
-	self.check_fetch_authorized(&mxc)?;
-	let response = self
-		.services
-		.federation
-		.execute(mxc.server_name, media::get_content_thumbnail::v3::Request {
-			allow_remote: body.allow_remote,
-			height: body.height,
-			width: body.width,
-			method: body.method.clone(),
-			server_name: body.server_name.clone(),
-			media_id: body.media_id.clone(),
-			timeout_ms: body.timeout_ms,
-			allow_redirect: body.allow_redirect,
-			animated: body.animated,
-		})
-		.await?;
+	if animate.accepts_fetched(&fetched) {
+		return Ok(fetched.media);
+	}
 
-	let dim = Dim::from_ruma(body.width, body.height, body.method.clone())?;
-	self.upload_thumbnail(&mxc, None, response.content_type.as_deref(), &dim, &response.file)
-		.await?;
-
-	Ok(response)
+	self.store_still(mxc, &dim, fetched.media).await
 }
 
 #[implement(super::Service)]
@@ -428,7 +458,6 @@ pub async fn fetch_remote_thumbnail_legacy(
 pub async fn fetch_remote_content_legacy(
 	&self,
 	mxc: &Mxc<'_>,
-	allow_redirect: bool,
 	timeout_ms: Duration,
 ) -> Result<media::get_content::v3::Response, Error> {
 	self.check_legacy_freeze()?;
@@ -441,7 +470,7 @@ pub async fn fetch_remote_content_legacy(
 			server_name: mxc.server_name.into(),
 			media_id: mxc.media_id.into(),
 			timeout_ms,
-			allow_redirect,
+			allow_redirect: false,
 		})
 		.await?;
 
@@ -469,7 +498,8 @@ fn check_fetch_authorized(&self, mxc: &Mxc<'_>) -> Result {
 		.services
 		.server
 		.config
-		.prevent_media_downloads_from
+		.media
+		.prevent_downloads_from
 		.is_match(mxc.server_name.host())
 		|| self
 			.services
@@ -491,7 +521,8 @@ fn check_legacy_freeze(&self) -> Result {
 	self.services
 		.server
 		.config
-		.freeze_legacy_media
+		.media
+		.freeze_legacy
 		.then_some(())
 		.ok_or(err!(Request(NotFound("Remote media is frozen."))))
 }

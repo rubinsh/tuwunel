@@ -50,14 +50,28 @@ Removes one media file from the database and from storage. Use
 
 ### Delete media referenced by an event
 
+When someone reports unwanted media in a message, replace
+`$abc123:example.com` with the message's event ID and run this command in
+the admin room.
+
 ```
 !admin media delete-by-event --event-id $abc123:example.com
 ```
 
-Extracts all MXC URIs from the event (including the primary media URL,
-thumbnail URL, and encrypted file URL) and deletes each one. Returns the
-number of files deleted. Useful when a user reports a specific message
-containing unwanted media.
+Tuwunel looks for media addresses (MXC URIs) in only three fields of the
+event's `content`.
+
+| Field | Media |
+| --- | --- |
+| `url` | Main file |
+| `info.thumbnail_url` | Thumbnail |
+| `file.url` | Encrypted file |
+
+The reply counts successful deletions. If a deletion fails, Tuwunel logs a
+warning and skips that file. To delete a missed file, run
+`!admin media delete --mxc` followed by its MXC URI. Use the same command
+for files listed elsewhere, such as an encrypted thumbnail in
+`info.thumbnail_file.url`.
 
 ### Delete a list of MXC URIs
 
@@ -134,6 +148,6 @@ uploads that somehow reference the server, add the confirmation flag:
 
 The full incident playbook (cached-media delete, federation blocks, invite
 gating, and the per-room policy-server option) lives in
-[Policy and Moderation > Responding to a spam incident](../moderation.md#responding-to-a-spam-incident).
-That chapter is the source of truth; refer to it when an incident is in
+[Policy and Moderation > Spam Incidents](../moderation/spam-incidents.md).
+That page is the source of truth; refer to it when an incident is in
 progress.

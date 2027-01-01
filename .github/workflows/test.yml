@@ -73,7 +73,7 @@ on:
         default: 'true'
       complement_runner:
         type: string
-        default: 'het'
+        default: 'compliance-tester'
       complement_verbose:
         type: string
         default: 'false'
@@ -104,12 +104,21 @@ on:
       mas_verbose:
         type: string
         default: 'false'
+      enable_policyserv:
+        type: string
+        default: 'false'
+      policyserv_verbose:
+        type: string
+        default: 'false'
+      enable_rtc:
+        type: string
+        default: 'false'
       enable_playwright:
         type: string
         default: 'false'
       playwright_runner:
         type: string
-        default: 'het'
+        default: 'acceptance-tester'
       playwright_retries:
         type: string
         default: '3'
@@ -119,6 +128,20 @@ on:
       playwright_shards:
         type: string
         default: '1'
+      bench_runner:
+        type: string
+        default: 'bench-tester'
+
+    secrets:
+      cachix_auth_token:
+        required: false
+        description: Write token for the Cachix binary cache.
+      attic_token:
+        required: false
+        description: Write token for the self-hosted binary cache.
+
+permissions:
+  contents: read
 
 jobs:
   doc:
@@ -152,7 +175,11 @@ jobs:
       && !contains(inputs.pipeline, '[ci only it]')
       && contains(fromJSON(inputs.cargo_profiles), fromJSON('["test"]')[0])
       && contains(fromJSON(inputs.feat_sets), fromJSON('["all"]')[0])
-      && contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+      && (
+        contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+        || contains(fromJSON(inputs.rust_toolchains), fromJSON('["stable"]')[0])
+        || contains(fromJSON(inputs.rust_toolchains), fromJSON('["msrv"]')[0])
+      )
       && contains(fromJSON(inputs.sys_targets), fromJSON('["x86_64-v1-linux-gnu"]')[0])
 
     name: Module
@@ -192,6 +219,7 @@ jobs:
       rust_targets: ${{inputs.rust_targets}}
       sys_targets: '["x86_64-v3-linux-gnu"]'
       machines: ${{inputs.machines}}
+      runner: ${{inputs.bench_runner}}
       excludes: ${{inputs.excludes}}
       includes: ${{inputs.includes}}
       checkout: ${{inputs.checkout}}
@@ -210,6 +238,7 @@ jobs:
     with:
       #bake_targets: '["unit-valgrind", "integ-valgrind"]'
       bake_targets: '["integ-valgrind"]'
+      timeout_minutes: 360
       cargo_profiles: '["bench"]' # use bench not release for debug syms
       feat_sets: '["all"]'
       rust_toolchains: '["nightly"]'
@@ -218,6 +247,7 @@ jobs:
       rust_targets: ${{inputs.rust_targets}}
       sys_targets: '["x86_64-v3-linux-gnu"]'
       machines: ${{inputs.machines}}
+      runner: ${{inputs.bench_runner}}
       includes: ${{inputs.includes}}
       excludes: ${{inputs.excludes}}
       checkout: ${{inputs.checkout}}
@@ -250,13 +280,20 @@ jobs:
           {"cargo_profile": "test", "feat_set": "default"},
           {"cargo_profile": "test", "feat_set": "logging"},
           {"cargo_profile": "test", "feat_set": "none", "bake_target": "smoke-valgrind"},
+          {"cargo_profile": "test", "rust_toolchain": "msrv"},
           {"cargo_profile": "test", "rust_toolchain": "stable"},
+          {"rust_toolchain": "msrv", "cargo_profile": "release-debuginfo"},
+          {"rust_toolchain": "msrv", "rust_target": "aarch64-unknown-linux-gnu"},
+          {"rust_toolchain": "msrv", "sys_target": "x86_64-v2-linux-gnu"},
+          {"rust_toolchain": "msrv", "sys_target": "x86_64-v3-linux-gnu"},
+          {"rust_toolchain": "msrv", "sys_target": "x86_64-v4-linux-gnu"},
           {"cargo_profile": "test", "rust_target": "aarch64-unknown-linux-gnu"},
           {"cargo_profile": "test", "sys_target": "x86_64-v2-linux-gnu"},
           {"cargo_profile": "test", "sys_target": "x86_64-v3-linux-gnu"},
           {"cargo_profile": "test", "bake_target": "smoke-valgrind"},
           {"cargo_profile": "bench"},
           {"cargo_profile": "release", "rust_toolchain": "nightly"},
+          {"cargo_profile": "release", "rust_toolchain": "msrv", "feat_set": "none"},
           {"cargo_profile": "release", "rust_toolchain": "stable", "feat_set": "none"},
           {"cargo_profile": "release", "bake_target": "smoke-valgrind"},
           {"cargo_profile": "release-debuginfo", "feat_set": "logging"},
@@ -264,6 +301,7 @@ jobs:
           {"cargo_profile": "release-debuginfo", "rust_toolchain": "stable", "feat_set": "none"},
           {"cargo_profile": "release-debuginfo", "bake_target": "smoke"},
           {"cargo_profile": "release-debuginfo", "rust_target": "aarch64-unknown-linux-gnu"},
+          {"cargo_profile": "release-native", "rust_toolchain": "msrv"},
           {"cargo_profile": "release-native", "rust_toolchain": "stable"},
           {"cargo_profile": "release-native", "feat_set": "none"},
           {"cargo_profile": "release-native", "feat_set": "default"},
@@ -314,6 +352,7 @@ jobs:
     uses: ./.github/workflows/bake.yml
     with:
       bake_targets: '["smoke-nix"]'
+      runner: 'nix-builder'
       cargo_profiles: '["release"]'
       feat_sets: '["all"]'
       rust_toolchains: '["stable"]'
@@ -325,6 +364,9 @@ jobs:
       excludes: ${{inputs.excludes}}
       includes: ${{inputs.includes}}
       checkout: ${{inputs.checkout}}
+    secrets:
+      cachix_auth_token: ${{secrets.cachix_auth_token}}
+      attic_token: ${{secrets.attic_token}}
 
   mas:
     if: >
@@ -339,6 +381,58 @@ jobs:
     uses: ./.github/workflows/bake.yml
     with:
       bake_targets: '["mas-testee"]'
+      cargo_profiles: '["bench"]'
+      feat_sets: '["logging"]'
+      rust_toolchains: '["nightly"]'
+      sys_names: ${{inputs.sys_names}}
+      sys_versions: ${{inputs.sys_versions}}
+      rust_targets: ${{inputs.rust_targets}}
+      sys_targets: '["x86_64-v3-linux-gnu"]'
+      machines: ${{inputs.machines}}
+      runner: ${{inputs.complement_runner}}
+      excludes: ${{inputs.excludes}}
+      includes: ${{inputs.includes}}
+      checkout: ${{inputs.checkout}}
+
+  rtc:
+    if: >
+      !failure() && !cancelled()
+      && fromJSON(inputs.enable_rtc)
+      && !contains(inputs.pipeline, '[ci no build]')
+      && contains(fromJSON(inputs.cargo_profiles), fromJSON('["bench"]')[0])
+      && contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+      && contains(fromJSON(inputs.sys_targets), fromJSON('["x86_64-v3-linux-gnu"]')[0])
+
+    name: MatrixRTC
+    uses: ./.github/workflows/bake.yml
+    with:
+      bake_targets: '["rtc-tester", "rtc-testee"]'
+      cargo_profiles: '["bench"]'
+      feat_sets: '["logging"]'
+      rust_toolchains: '["nightly"]'
+      sys_names: ${{inputs.sys_names}}
+      sys_versions: ${{inputs.sys_versions}}
+      rust_targets: ${{inputs.rust_targets}}
+      sys_targets: '["x86_64-v3-linux-gnu"]'
+      machines: ${{inputs.machines}}
+      runner: ${{inputs.playwright_runner}}
+      excludes: ${{inputs.excludes}}
+      includes: ${{inputs.includes}}
+      checkout: ${{inputs.checkout}}
+
+  policyserv:
+    if: >
+      !failure() && !cancelled()
+      && fromJSON(inputs.enable_policyserv)
+      && !contains(inputs.pipeline, '[ci no build]')
+      && contains(fromJSON(inputs.cargo_profiles), fromJSON('["bench"]')[0])
+      && contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+      && contains(fromJSON(inputs.sys_targets), fromJSON('["x86_64-v3-linux-gnu"]')[0])
+
+    name: Policyserv
+    uses: ./.github/workflows/bake.yml
+    with:
+      bake_targets: '["policyserv-testee"]'
       cargo_profiles: '["bench"]'
       feat_sets: '["logging"]'
       rust_toolchains: '["nightly"]'
@@ -590,6 +684,83 @@ jobs:
       includes: ${{inputs.includes}}
       checkout: ${{inputs.checkout}}
 
+  moderation:
+    if: >
+      !failure() && !cancelled()
+      && fromJSON(inputs.enable_policyserv)
+      && !contains(inputs.pipeline, '[ci no build]')
+      && inputs.machines
+      && contains(fromJSON(inputs.cargo_profiles), fromJSON('["bench"]')[0])
+      && contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+      && contains(fromJSON(inputs.sys_targets), fromJSON('["x86_64-v3-linux-gnu"]')[0])
+
+    name: Moderation (policyserv)
+    needs: [policyserv]
+
+    uses: ./.github/workflows/compliance.yml
+    with:
+      regime: moderation
+      counterparty: policyserv
+      runner: ${{inputs.complement_runner}}
+      script: docker/policyserv.sh
+      summariser: .github/workflows/summarise/policyserv.sh
+      results_path: tests/policyserv/results.jsonl
+      logs_path: tests/policyserv/tuwunel.log
+      runtime_metrics_path: tests/policyserv/policyserv.log
+      verbose: ${{inputs.policyserv_verbose}}
+      results_artifact_prefix: policyserv_results
+      output_artifact_prefix: policyserv_output
+      metrics_artifact_prefix: policyserv_worker_log
+      runtime_history: false
+      cargo_profiles: '["bench"]'
+      feat_sets: '["logging"]'
+      rust_toolchains: '["nightly"]'
+      sys_names: ${{inputs.sys_names}}
+      sys_versions: ${{inputs.sys_versions}}
+      rust_targets: ${{inputs.rust_targets}}
+      sys_targets: '["x86_64-v3-linux-gnu"]'
+      machines: ${{inputs.machines}}
+      excludes: ${{inputs.excludes}}
+      includes: ${{inputs.includes}}
+      checkout: ${{inputs.checkout}}
+
+  conferencing:
+    if: >
+      !failure() && !cancelled()
+      && fromJSON(inputs.enable_rtc)
+      && !contains(inputs.pipeline, '[ci no build]')
+      && inputs.machines
+      && contains(fromJSON(inputs.cargo_profiles), fromJSON('["bench"]')[0])
+      && contains(fromJSON(inputs.rust_toolchains), fromJSON('["nightly"]')[0])
+      && contains(fromJSON(inputs.sys_targets), fromJSON('["x86_64-v3-linux-gnu"]')[0])
+
+    name: MatrixRTC (cinny)
+    needs: [rtc]
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      regime: rtc
+      counterparty: cinny
+      runner: ${{inputs.playwright_runner}}
+      retries: ${{inputs.playwright_retries}}
+      script: docker/rtc.sh
+      summariser: .github/workflows/summarise/rtc.sh
+      results_path: tests/rtc/results.jsonl
+      output_path: tests/rtc/logs
+      artifacts_path: tests/rtc/logs/test-results
+      artifact_prefix: rtc
+      concurrency_group: rtc-cinny
+      cargo_profiles: '["bench"]'
+      feat_sets: '["logging"]'
+      rust_toolchains: '["nightly"]'
+      sys_names: ${{inputs.sys_names}}
+      sys_versions: ${{inputs.sys_versions}}
+      rust_targets: ${{inputs.rust_targets}}
+      sys_targets: '["x86_64-v3-linux-gnu"]'
+      machines: ${{inputs.machines}}
+      excludes: ${{inputs.excludes}}
+      includes: ${{inputs.includes}}
+      checkout: ${{inputs.checkout}}
+
   compliance:
     if: >
       !failure() && !cancelled()
@@ -645,8 +816,9 @@ jobs:
     name: Compliance (mautrix-go)
     needs: [complement]
     concurrency:
-      group: complemau
+      queue: max
       cancel-in-progress: false
+      group: complemau
 
     uses: ./.github/workflows/compliance.yml
     with:
@@ -784,6 +956,7 @@ jobs:
       results_artifact_prefix: complement_interop_results
       output_artifact_prefix: complement_interop_output
       metrics_artifact_prefix: complement_interop_runtime_metrics
+      digest_artifact_prefix: complement_interop_board
       cargo_profiles: '["test"]'
       feat_sets: '["logging"]'
       rust_toolchains: '["nightly"]'
@@ -818,7 +991,7 @@ jobs:
       counterparty: ${{inputs.complement_interop_peer}}
       runner: ${{inputs.complement_runner}}
       script: interop_hs=hs1 interop=${{inputs.complement_interop_peer}} docker/complement.sh "${{inputs.complement_interop_run}}"
-      summariser: .github/workflows/summarise/complement_interop.sh
+      summariser: .github/workflows/summarise/complement_interop_inverse.sh
       results_path: tests/complement/interop/results.jsonl
       logs_path: tests/complement/interop/logs.jsonl
       runtime_metrics_path: tests/complement/interop/runtime_metrics.tar.zst
@@ -826,6 +999,7 @@ jobs:
       results_artifact_prefix: complement_interop_inverse_results
       output_artifact_prefix: complement_interop_inverse_output
       metrics_artifact_prefix: complement_interop_inverse_runtime_metrics
+      digest_artifact_prefix: complement_interop_inverse_board
       cargo_profiles: '["test"]'
       feat_sets: '["logging"]'
       rust_toolchains: '["nightly"]'

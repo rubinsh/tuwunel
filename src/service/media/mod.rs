@@ -2,6 +2,7 @@ mod data;
 pub(super) mod migrations;
 mod preview;
 mod remote;
+mod space;
 mod tests;
 mod thumbnail;
 #[cfg(feature = "media_thumbnail")]
@@ -27,7 +28,9 @@ use ruma::{
 use tokio::sync::Semaphore;
 use tokio::{fs, sync::Notify};
 use tuwunel_core::{
-	Err, Error, Result, debug, debug_error, debug_info, debug_warn, err, trace,
+	Err, Error, Result, boxed,
+	config::Media as MediaConfig,
+	debug, debug_error, debug_info, debug_warn, err, implement, trace,
 	utils::{
 		self, BoolExt, MutexMap,
 		result::LogDebugErr,
@@ -40,8 +43,12 @@ use url::Url;
 
 #[cfg(feature = "media_thumbnail")]
 use self::video::{FAILURES, Failures, sweep_staging_dir};
-use self::{data::Data, preview::Agent, remote::Fetch};
-pub use self::{data::Metadata, preview::UrlPreviewData, thumbnail::Dim};
+use self::{data::Data, preview::Agent, remote::Fetch, thumbnail::sequence};
+pub use self::{
+	data::Metadata,
+	preview::UrlPreviewData,
+	thumbnail::{Animate, Dim},
+};
 use crate::storage::Provider;
 
 #[derive(Debug)]
@@ -49,6 +56,22 @@ pub struct Media {
 	pub content: Vec<u8>,
 	pub content_type: Option<String>,
 	pub content_disposition: Option<ContentDisposition>,
+}
+
+/// A picture fetched from a peer, and what a walk of its container settled.
+///
+/// The walk picking the type a fetched row is filed under settles the same
+/// question a caller asks before serving the picture, so the answer travels
+/// with the bytes rather than being read out of them a second time. A redirect
+/// files no row and so walks nothing, which is what an absent answer means.
+#[derive(Debug)]
+pub struct Fetched {
+	pub media: Media,
+	/// Whether the bytes carry a frame sequence, where storing them settled it.
+	///
+	/// Private to the crate so nobody outside it can pair an answer with bytes
+	/// it was not walked from, which would defeat the gate reading it.
+	pub(crate) animates: Option<bool>,
 }
 
 /// One row of a user's uploaded media, holding only the fields tuwunel can
@@ -88,6 +111,8 @@ pub struct Service {
 	federation_mutex: MutexMap<String, ()>,
 	mxc_state: MXCState,
 	#[cfg(feature = "media_thumbnail")]
+	animated_thumbnail_slots: Arc<Semaphore>,
+	#[cfg(feature = "media_thumbnail")]
 	video_thumbnail_slots: Semaphore,
 	#[cfg(feature = "media_thumbnail")]
 	video_thumbnail_failures: Mutex<Failures>,
@@ -108,6 +133,13 @@ const REDIRECT_TTL: Duration = Duration::from_mins(5);
 #[async_trait]
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
+		#[cfg(feature = "media_thumbnail")]
+		let media = &args.server.config.media;
+
+		#[cfg(feature = "media_thumbnail")]
+		let animated_thumbnail_slots =
+			Arc::new(Semaphore::new(media.thumbnail.animated_concurrency.max(1)));
+
 		let service = Arc::new(Self {
 			db: Data::new(args.db),
 			services: args.services.clone(),
@@ -120,12 +152,9 @@ impl crate::Service for Service {
 			#[cfg(feature = "media_thumbnail")]
 			video_thumbnail_failures: Failures::new(FAILURES).into(),
 			#[cfg(feature = "media_thumbnail")]
-			video_thumbnail_slots: Semaphore::new(
-				args.server
-					.config
-					.media_video_thumbnail_concurrency
-					.max(1),
-			),
+			animated_thumbnail_slots,
+			#[cfg(feature = "media_thumbnail")]
+			video_thumbnail_slots: Semaphore::new(media.video_thumbnail.concurrency.max(1)),
 		});
 
 		#[cfg(feature = "media_thumbnail")]
@@ -139,6 +168,11 @@ impl crate::Service for Service {
 
 impl Service {
 	/// Create a pending media upload ID.
+	///
+	/// The ID is refused past the user's create rate or pending-upload cap, or
+	/// while storage is short of space, and expires unused at
+	/// `unused_expires_at`. The space check runs after the create rate is
+	/// charged, so a client retrying a refusal is still rate limited.
 	#[tracing::instrument(level = "debug", skip(self))]
 	pub async fn create_pending(
 		&self,
@@ -149,8 +183,8 @@ impl Service {
 		let config = &self.services.server.config;
 
 		// Rate limiting (rc_media_create)
-		let rate = f64::from(config.media_rc_create_per_second);
-		let burst = f64::from(config.media_rc_create_burst_count);
+		let rate = f64::from(config.media.rc_create_per_second);
+		let burst = f64::from(config.media.rc_create_burst_count);
 
 		// Check rate limiting
 		if rate > 0.0 && burst > 0.0 {
@@ -178,7 +212,9 @@ impl Service {
 			}
 		}
 
-		let max_uploads = config.max_pending_media_uploads;
+		self.check_upload_space().await?;
+
+		let max_uploads = config.media.max_pending_uploads;
 		let (current_uploads, earliest_expiration) =
 			self.db.count_pending_mxc_for_user(user).await;
 
@@ -242,7 +278,13 @@ impl Service {
 		Ok(())
 	}
 
-	/// Uploads a file.
+	/// Uploads a file and reports whether its own bytes carry a sequence.
+	///
+	/// The declared type is whoever uploaded it saying so, and a picture that
+	/// animates is stored under the type its own container names instead. That
+	/// is the only record of whether the media animates that a later lookup can
+	/// read without fetching the whole of it. The disposition is left as the
+	/// caller computed it, so a file already bound for download stays there.
 	pub async fn create(
 		&self,
 		mxc: &Mxc<'_>,
@@ -250,18 +292,22 @@ impl Service {
 		content_disposition: Option<&ContentDisposition>,
 		content_type: Option<&str>,
 		file: &[u8],
-	) -> Result {
+	) -> Result<bool> {
+		let walk = sequence(file);
+
 		// Width, Height = 0 if it's not a thumbnail
 		let key = self.db.create_file_metadata(
 			mxc,
 			user,
 			&Dim::default(),
 			content_disposition,
-			content_type,
+			walk.stored_type(content_type),
 		)?;
 
 		//TODO: Dangling metadata in database if creation fails
-		self.create_media_file(&key, file).await
+		self.create_media_file(&key, file)
+			.map_ok(|()| walk.animates())
+			.await
 	}
 
 	/// Deletes a file in the database and from the media directory via an MXC
@@ -369,6 +415,7 @@ impl Service {
 		}
 
 		self.fetch_remote_content(mxc, None, timeout_ms)
+			.map_ok(|fetched| fetched.media)
 			.await
 	}
 
@@ -411,11 +458,14 @@ impl Service {
 	}
 
 	/// Get file from local storage.
+	///
+	/// A metadata miss falls through to the lazy-media path, which serializes
+	/// on a per-mxc mutex and fetches the origin once.
 	#[tracing::instrument(level = "debug", skip(self))]
 	pub async fn get_stored(&self, mxc: &Mxc<'_>) -> Result<Media> {
 		let meta = self
 			.db
-			.search_file_metadata(mxc, &Dim::default())
+			.search_file_metadata(mxc, &Dim::default(), Animate::Allowed)
 			.await;
 
 		let Ok(Metadata { content_type, content_disposition, key }) = meta else {
@@ -449,8 +499,10 @@ impl Service {
 	/// Resolve lazy URL-preview media on first download, promoting the staged
 	/// or freshly-fetched bytes into the media store so the origin is fetched
 	/// at most once per item.
-	#[tracing::instrument(level = "debug", skip(self))]
-	async fn fetch_lazy_media(&self, mxc: &Mxc<'_>) -> Result<Media> {
+	// cross-crate codegen firewall, query-depth firewall
+	#[boxed]
+	#[tracing::instrument(name = "fetch_lazy_media", level = "debug", skip(self))]
+	async fn fetch_lazy_media<'a>(&'a self, mxc: &'a Mxc<'a>) -> Result<Media> {
 		let key = mxc.to_string();
 
 		// bound outbound amplification to one in-flight fetch per mxc; requests
@@ -460,7 +512,7 @@ impl Service {
 		// a queued waiter for the same mxc may have promoted it already
 		if self
 			.db
-			.search_file_metadata(mxc, &Dim::default())
+			.search_file_metadata(mxc, &Dim::default(), Animate::Allowed)
 			.await
 			.is_ok()
 		{
@@ -475,7 +527,12 @@ impl Service {
 					return Err!(Request(NotFound("Media not found.")));
 				};
 
-				let limit = self.services.config.url_preview_max_media_size;
+				let limit = self
+					.services
+					.config
+					.media
+					.url_preview
+					.max_media_size;
 
 				self.location_request(Fetch::Preview(Agent::Media), &url, limit)
 					.await?
@@ -513,17 +570,34 @@ impl Service {
 	/// Presigned redirect URL for locally-stored media (MSC3860).
 	///
 	/// Returns the first configured provider's signed URL for the object, or
-	/// `None` when redirects are disabled, the media is unknown, or no provider
-	/// can presign (filesystem-only media).
+	/// `None` when redirects are disabled, the media is unknown, or no
+	/// provider can presign it (filesystem-only media). A stored file that
+	/// animates also answers `None` to a request forbidding animation, since
+	/// handing over the object as it stands cannot re-encode it.
 	#[tracing::instrument(level = "debug", skip(self))]
-	pub async fn redirect_url(&self, mxc: &Mxc<'_>, dim: &Dim) -> Result<Option<Url>> {
-		if !self.services.config.media_allow_redirect {
+	pub async fn redirect_url(
+		&self,
+		mxc: &Mxc<'_>,
+		dim: &Dim,
+		animate: Animate,
+	) -> Result<Option<Url>> {
+		if !self.services.config.media.allow_redirect {
 			return Ok(None);
 		}
 
-		let Ok(Metadata { key, .. }) = self.db.search_file_metadata(mxc, dim).await else {
+		let Ok(Metadata { key, content_type, .. }) = self
+			.db
+			.search_file_metadata(mxc, dim, animate)
+			.await
+		else {
 			return Ok(None);
 		};
+
+		// a redirect hands over the stored object as it is, so a variant the
+		// request forbids has to fall through to the re-encoding path
+		if !animate.accepts_type(content_type.as_deref()) {
+			return Ok(None);
+		}
 
 		let path = self.get_media_name_sha256(&key);
 		let urls = self
@@ -808,7 +882,7 @@ impl Service {
 						},
 					}
 				})
-				.boxed()
+				.boxed() // Unpin for next
 				.next()
 				.await
 			{
@@ -891,14 +965,8 @@ impl Service {
 	}
 
 	async fn create_media_file(&self, key: &[u8], file: &[u8]) -> Result {
-		self.storage_providers()
+		self.upload_providers()
 			.try_stream()
-			.ready_try_filter(|provider| {
-				let store_media_on_providers = &self.services.config.store_media_on_providers;
-
-				store_media_on_providers.is_empty()
-					|| store_media_on_providers.contains(&provider.name)
-			})
 			.and_then(async |provider| {
 				let path = self.get_media_name_sha256(key);
 				debug!(
@@ -927,25 +995,10 @@ impl Service {
 			.await
 	}
 
-	fn storage_providers(&self) -> impl Iterator<Item = &Arc<Provider>> + Send + '_ {
-		let explicit_providers = &self.services.config.media_storage_providers;
-
-		let or_all_providers = explicit_providers
-			.is_empty()
-			.then(|| self.services.storage.providers())
-			.into_iter()
-			.flatten();
-
-		explicit_providers
-			.iter()
-			.filter_map(|id| self.services.storage.provider(id).ok())
-			.chain(or_all_providers)
-	}
-
 	#[inline]
 	pub async fn get_metadata(&self, mxc: &Mxc<'_>) -> Option<Metadata> {
 		self.db
-			.search_file_metadata(mxc, &Dim::default())
+			.search_file_metadata(mxc, &Dim::default(), Animate::Allowed)
 			.await
 			.ok()
 	}
@@ -985,6 +1038,42 @@ impl Service {
 			.database_path
 			.join("media")
 	}
+}
+
+/// Storage providers media is read from.
+///
+/// An empty `media.storage_providers` selects every built provider.
+#[implement(Service)]
+#[inline]
+fn storage_providers(&self) -> impl Iterator<Item = &Arc<Provider>> + Send + '_ {
+	self.selected_providers(MediaConfig::reads_from)
+}
+
+/// Storage providers a new media file is written to.
+///
+/// An empty `media.store_on_providers` selects every media provider.
+#[implement(Service)]
+#[inline]
+fn upload_providers(&self) -> impl Iterator<Item = &Arc<Provider>> + Send + '_ {
+	self.selected_providers(MediaConfig::writes_to)
+}
+
+/// Built storage providers that `select` accepts under the live media
+/// settings.
+///
+/// One snapshot of the config judges every provider, so a reload while the
+/// consumer awaits cannot change the selection midway through.
+#[implement(Service)]
+fn selected_providers(
+	&self,
+	select: fn(&MediaConfig, &str) -> bool,
+) -> impl Iterator<Item = &Arc<Provider>> + Send + '_ {
+	let config = Arc::clone(&self.services.server.config);
+
+	self.services
+		.storage
+		.providers()
+		.filter(move |provider| select(&config.media, &provider.name))
 }
 
 #[inline]

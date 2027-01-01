@@ -1,21 +1,31 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, TryFutureExt, future::join3, stream::FuturesUnordered};
+use futures::{
+	FutureExt, StreamExt, TryFutureExt,
+	future::{join3, join4, join5},
+};
 use ruma::{
 	OwnedServerName, RoomId, UserId,
 	api::{
-		client::room::get_summary,
-		federation::space::{SpaceHierarchyParentSummary, get_hierarchy},
+		client::room::get_summary::{self, v1::Response},
+		federation::space::get_hierarchy,
 	},
 	events::room::member::MembershipState,
 	room::{JoinRuleSummary, RoomSummary},
 };
 use tuwunel_core::{
-	Err, Result, debug_warn, trace,
-	utils::{IterStream, future::TryExtExt, option::OptionExt},
+	Err, Result, debug_warn, err, trace,
+	utils::{
+		BoolExt, FutureBoolExt, IterStream,
+		future::{OptionFutureExt, TryExtExt},
+		option::OptionExt,
+	},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{
+	Services,
+	federation::feds::{Fault, Opts, OutcomeExt, Record},
+};
 
-use crate::{ClientIp, Ruma, RumaResponse};
+use crate::{ClientIp, RumaInline, RumaResponse};
 
 /// # `GET /_matrix/client/unstable/im.nheko.summary/rooms/{roomIdOrAlias}/summary`
 ///
@@ -29,10 +39,9 @@ use crate::{ClientIp, Ruma, RumaResponse};
 pub(crate) async fn get_room_summary_legacy(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_summary::v1::Request>,
-) -> Result<RumaResponse<get_summary::v1::Response>> {
+	body: RumaInline<get_summary::v1::Request>,
+) -> Result<RumaResponse<Response>> {
 	get_room_summary(State(services), ClientIp(client), body)
-		.boxed()
 		.await
 		.map(RumaResponse)
 }
@@ -46,8 +55,8 @@ pub(crate) async fn get_room_summary_legacy(
 pub(crate) async fn get_room_summary(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_summary::v1::Request>,
-) -> Result<get_summary::v1::Response> {
+	body: RumaInline<get_summary::v1::Request>,
+) -> Result<Response> {
 	let (room_id, servers) = services
 		.alias
 		.maybe_resolve_with_servers(&body.room_id_or_alias, Some(&body.via))
@@ -57,9 +66,7 @@ pub(crate) async fn get_room_summary(
 		return Err!(Request(Forbidden("This room is banned on this homeserver.")));
 	}
 
-	room_summary_response(&services, &room_id, &servers, body.sender_user.as_deref())
-		.boxed()
-		.await
+	room_summary_response(&services, &room_id, &servers, body.sender_user.as_deref()).await
 }
 
 async fn room_summary_response(
@@ -67,35 +74,38 @@ async fn room_summary_response(
 	room_id: &RoomId,
 	servers: &[OwnedServerName],
 	sender_user: Option<&UserId>,
-) -> Result<get_summary::v1::Response> {
+) -> Result<Response> {
 	if services
 		.state_cache
 		.server_in_room(services.globals.server_name(), room_id)
 		.await
 	{
 		return local_room_summary_response(services, room_id, sender_user)
-			.boxed()
+			.boxed() // size firewall
 			.await;
 	}
 
-	let summary = remote_room_summary_hierarchy_response(services, room_id, servers, sender_user)
-		.await?
-		.summary;
+	let summary =
+		remote_room_summary_hierarchy_response(services, room_id, servers, sender_user).await?;
 
-	Ok(get_summary::v1::Response {
-		summary,
-		membership: sender_user
-			.is_some()
-			.then_some(MembershipState::Leave),
-	})
+	let membership = sender_user
+		.map_async(|sender_user| {
+			services
+				.state_cache
+				.is_invited(sender_user, room_id)
+				.map(|invited| invited.map_or(MembershipState::Leave, || MembershipState::Invite))
+		})
+		.await;
+
+	Ok(Response { summary, membership })
 }
 
 async fn local_room_summary_response(
 	services: &Services,
 	room_id: &RoomId,
 	sender_user: Option<&UserId>,
-) -> Result<get_summary::v1::Response> {
-	trace!(?sender_user, "Sending local room summary response for {room_id:?}");
+) -> Result<Response> {
+	trace!(?sender_user, ?room_id, "Sending local room summary response");
 	let join_rule = services.state_accessor.get_join_rules(room_id);
 
 	let world_readable = services.state_accessor.is_world_readable(room_id);
@@ -105,7 +115,7 @@ async fn local_room_summary_response(
 	let (join_rule, world_readable, guest_can_join) =
 		join3(join_rule, world_readable, guest_can_join).await;
 
-	trace!("{join_rule:?}, {world_readable:?}, {guest_can_join:?}");
+	trace!(?join_rule, world_readable, guest_can_join, "Room summary access");
 	user_can_see_summary(
 		services,
 		room_id,
@@ -129,11 +139,6 @@ async fn local_room_summary_response(
 		.get_room_topic(room_id)
 		.ok();
 
-	let room_type = services
-		.state_accessor
-		.get_room_type(room_id)
-		.ok();
-
 	let avatar_url = services
 		.state_accessor
 		.get_avatar(room_id)
@@ -141,6 +146,15 @@ async fn local_room_summary_response(
 		.ok()
 		.map(Option::flatten);
 
+	let room_type = services
+		.state_accessor
+		.get_room_type(room_id)
+		.ok();
+
+	let (canonical_alias, name, topic, avatar_url, room_type) =
+		join5(canonical_alias, name, topic, avatar_url, room_type).await;
+
+	// Two rounds overlay in the layout; one nine-way join holds every read at once.
 	let room_version = services.state.get_room_version(room_id).ok();
 
 	let encryption = services
@@ -160,29 +174,10 @@ async fn local_room_summary_response(
 			.map_ok_or(MembershipState::Leave, |content| content.membership)
 	});
 
-	let (
-		canonical_alias,
-		name,
-		num_joined_members,
-		topic,
-		avatar_url,
-		room_type,
-		room_version,
-		encryption,
-		membership,
-	) = futures::join!(
-		canonical_alias,
-		name,
-		num_joined_members,
-		topic,
-		avatar_url,
-		room_type,
-		room_version,
-		encryption,
-		membership,
-	);
+	let (room_version, encryption, num_joined_members, membership) =
+		join4(room_version, encryption, num_joined_members, membership).await;
 
-	Ok(get_summary::v1::Response {
+	Ok(Response {
 		summary: RoomSummary {
 			room_id: room_id.to_owned(),
 			canonical_alias,
@@ -207,15 +202,13 @@ async fn remote_room_summary_hierarchy_response(
 	room_id: &RoomId,
 	servers: &[OwnedServerName],
 	sender_user: Option<&UserId>,
-) -> Result<SpaceHierarchyParentSummary> {
-	trace!(?sender_user, ?servers, "Sending remote room summary response for {room_id:?}");
-	if !services.config.allow_federation {
-		return Err!(Request(Forbidden("Federation is disabled.")));
-	}
+) -> Result<RoomSummary> {
+	trace!(?sender_user, ?servers, ?room_id, "Sending remote room summary response");
+	services.config.require_federation()?;
 
 	if services.metadata.is_disabled(room_id).await {
 		return Err!(Request(Forbidden(
-			"Federaton of room {room_id} is currently disabled on this server."
+			"Federation of room {room_id} is currently disabled on this server."
 		)));
 	}
 
@@ -227,54 +220,62 @@ async fn remote_room_summary_hierarchy_response(
 	}
 
 	let request = get_hierarchy::v1::Request::new(room_id.to_owned());
+	let opts = Opts {
+		record: Record::Contribute,
+		..Default::default()
+	};
+	let acceptable = |response: &get_hierarchy::v1::Response| {
+		trace!(?response, "federation response");
+		let returned_room_id = &response.room.summary.room_id;
+		let accepted = returned_room_id == room_id;
 
-	let mut requests: FuturesUnordered<_> = servers
-		.iter()
-		.map(|server| {
-			services
-				.federation
-				.execute(server, request.clone())
-		})
-		.collect();
-
-	while let Some(result) = requests.next().await {
-		let response = match result {
-			| Ok(response) => response,
-			| Err(e) => {
-				debug_warn!(?e, "Failed to fetch room hierarchy over federation");
-				continue;
-			},
-		};
-
-		trace!("{response:?}");
-		let room = response.room;
-		let summary = &room.summary;
-		if summary.room_id != room_id {
+		if !accepted {
 			debug_warn!(
-				"Room ID {} returned does not belong to the requested room ID {}",
-				summary.room_id,
-				room_id
+				%returned_room_id,
+				requested_room_id = %room_id,
+				"federation room hierarchy response did not match request"
 			);
-			continue;
 		}
 
-		return user_can_see_summary(
-			services,
-			room_id,
-			&summary.join_rule,
-			summary.guest_can_join,
-			summary.world_readable,
-			summary.join_rule.allowed_room_ids(),
-			sender_user,
-		)
-		.await
-		.map(|()| room);
-	}
+		accepted
+	};
 
-	Err!(Request(NotFound(
-		"Room is unknown to this server and was unable to fetch over federation with the \
-		 provided servers available"
-	)))
+	let response = services
+		.federation
+		.fanout_to(servers.iter().cloned().stream(), move |_| request.clone(), opts)
+		.inspect(|outcome| match &outcome.result {
+			| Ok(_) => {},
+			| Err(Fault::Error(e)) => {
+				debug_warn!(?e, "Failed to fetch room hierarchy over federation");
+			},
+			| Err(fault) => {
+				debug_warn!(?fault, "Failed to fetch room hierarchy over federation");
+			},
+		})
+		.first_acceptable(acceptable)
+		.await;
+
+	let Some((_, response)) = response else {
+		return Err!(Request(NotFound(
+			"Room is unknown to this server and was unable to fetch over federation with the \
+			 provided servers available"
+		)));
+	};
+
+	let room = response.room;
+	let summary = &room.summary;
+
+	user_can_see_summary(
+		services,
+		room_id,
+		&summary.join_rule,
+		summary.guest_can_join,
+		summary.world_readable,
+		summary.join_rule.allowed_room_ids(),
+		sender_user,
+	)
+	.await
+	.map(|()| room.summary)
 }
 
 async fn user_can_see_summary<'a, I>(
@@ -294,49 +295,49 @@ where
 		JoinRuleSummary::Public | JoinRuleSummary::Knock | JoinRuleSummary::KnockRestricted(_)
 	);
 
-	match sender_user {
-		| Some(sender_user) => {
-			let user_can_see_state_events = services
-				.state_accessor
-				.user_can_see_state_events(sender_user, room_id);
+	if is_public_room {
+		return Ok(());
+	}
 
-			let is_guest = services
-				.users
-				.is_deactivated(sender_user)
-				.unwrap_or(false);
-
-			let user_in_allowed_restricted_room = allowed_room_ids
-				.stream()
-				.any(|room| services.state_cache.is_joined(sender_user, room));
-
-			let (user_can_see_state_events, is_guest, user_in_allowed_restricted_room) =
-				join3(user_can_see_state_events, is_guest, user_in_allowed_restricted_room)
-					.boxed()
-					.await;
-
-			if user_can_see_state_events
-				|| (is_guest && guest_can_join)
-				|| is_public_room
-				|| user_in_allowed_restricted_room
-			{
-				return Ok(());
-			}
-
-			Err!(Request(Forbidden(
-				"Room is not world readable, not publicly accessible/joinable, restricted room \
-				 conditions not met, and guest access is forbidden. Not allowed to see details \
-				 of this room."
-			)))
-		},
-		| None => {
-			if is_public_room || world_readable {
-				return Ok(());
-			}
-
-			Err!(Request(Forbidden(
+	let Some(sender_user) = sender_user else {
+		return BoolExt::ok_or_else(world_readable, || {
+			err!(Request(Forbidden(
 				"Room is not world readable or publicly accessible/joinable, authentication is \
 				 required"
 			)))
-		},
-	}
+		});
+	};
+
+	// The summary shows the room as it is now, which a former member may not see.
+	let is_invited = services
+		.state_cache
+		.is_invited(sender_user, room_id);
+
+	let user_can_peek = services
+		.state_accessor
+		.user_can_peek(sender_user, room_id);
+
+	let guest_admitted = guest_can_join
+		.then_async(|| {
+			services
+				.users
+				.is_deactivated(sender_user)
+				.unwrap_or(false)
+		})
+		.unwrap_or_default();
+
+	let user_in_allowed_restricted_room = services
+		.state_cache
+		.is_joined_any(sender_user, allowed_room_ids);
+
+	// The allowed-room scan trails; any cheaper check can admit first.
+	let can_see = is_invited.or3(user_can_peek, guest_admitted, user_in_allowed_restricted_room);
+
+	BoolExt::ok_or_else(can_see.await, || {
+		err!(Request(Forbidden(
+			"Room is not world readable, not publicly accessible/joinable, restricted room \
+			 conditions not met, and guest access is forbidden. Not allowed to see details of \
+			 this room."
+		)))
+	})
 }

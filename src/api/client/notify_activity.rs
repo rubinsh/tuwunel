@@ -15,13 +15,12 @@ use crate::Ruma;
 /// The endpoint's types, implemented by hand: ruma's request macros assume
 /// the crate defines ruma's `client`/`server` features.
 pub(crate) mod activity {
-	use bytes::BufMut;
 	use ruma::{
 		OwnedRoomId,
 		api::{
-			IncomingRequest, OutgoingResponse,
+			BytesBody, IncomingRequest, OutgoingResponse,
 			auth_scheme::AccessToken,
-			error::{FromHttpRequestError, IntoHttpError},
+			error::{DeserializationError, IntoHttpError},
 			metadata,
 		},
 	};
@@ -53,30 +52,23 @@ pub(crate) mod activity {
 		type EndpointError = ruma::api::error::Error;
 		type OutgoingResponse = Response;
 
-		fn try_from_http_request<B, S>(
-			request: http::Request<B>,
-			_path_args: &[S],
-		) -> Result<Self, FromHttpRequestError>
-		where
-			B: AsRef<[u8]>,
-			S: AsRef<str>,
-		{
-			Self::check_request_method(request.method())?;
-
-			Ok(serde_json::from_slice(request.body().as_ref())?)
+		fn try_from_http_request_inner(
+			request: http::Request<&[u8]>,
+			_path_args: &[&str],
+		) -> Result<Self, DeserializationError> {
+			Ok(serde_json::from_slice(request.body())?)
 		}
 	}
 
 	impl OutgoingResponse for Response {
-		fn try_into_http_response<T: Default + BufMut>(
-			self,
-		) -> Result<http::Response<T>, IntoHttpError> {
-			let mut body = T::default();
-			body.put_slice(&serde_json::to_vec(&self)?);
+		type Body = BytesBody;
 
+		fn try_into_http_response_inner(
+			self,
+		) -> Result<http::Response<Self::Body>, IntoHttpError> {
 			Ok(http::Response::builder()
 				.header(http::header::CONTENT_TYPE, "application/json")
-				.body(body)?)
+				.body(BytesBody(serde_json::to_vec(&self)?))?)
 		}
 	}
 }

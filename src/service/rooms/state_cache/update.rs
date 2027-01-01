@@ -1,35 +1,69 @@
-use std::collections::HashSet;
+//! Membership-transition writes for the state cache.
+//!
+//! A transition is prepared, staged into a write, and finished after that write
+//! commits. Preparation reads the rows' inputs and plans what a join copies
+//! from its room's predecessor, then the copies are read under the user's
+//! account data lock. Staging queues the paired membership rows and the copies.
+//! If the update asks for it, staging then rebuilds the room's aggregates
+//! through the same write, so the counts include the transition. Finishing
+//! invalidates the room's cached appservice decisions after a rebuild, then runs
+//! a departure's in-memory work.
 
-use futures::StreamExt;
+mod prepare;
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use futures::{Stream, StreamExt, future::join3};
 use ruma::{
-	OwnedServerName, RoomId, UserId,
-	events::{
-		AnyStrippedStateEvent, AnySyncStateEvent, GlobalAccountDataEventType,
-		RoomAccountDataEventType, StateEventType,
-		direct::DirectEvent,
-		room::{
-			create::RoomCreateEventContent,
-			member::{MembershipState, RoomMemberEventContent},
-		},
-	},
+	EventId, OwnedServerName, RoomId, ServerName, UserId,
+	events::{AnyStrippedStateEvent, room::member::RoomMemberEventContent},
 	serde::Raw,
 };
 use tuwunel_core::{
-	Result, implement, is_not_empty,
-	matrix::PduCount,
-	utils::{ReadyExt, result::LogErr},
-	warn,
+	Result, implement,
+	smallvec::SmallVec,
+	utils::{
+		ReadyExt,
+		result::{LogErr, NotFound},
+		stream::TryIgnore,
+	},
 };
-use tuwunel_database::{Json, serialize_key, serialize_val};
+use tuwunel_database::{Ignore, Interfix, Map, Txn, keyval::KeyBuf, serialize_key};
+use tuwunel_matrix::PduCount;
+
+use super::{FORGOTTEN_STATE, copies::Copies};
+use crate::account_data::Updating;
 
 /// Optional stripped room state attached to invite and knock transitions.
+///
+/// `None` means the caller supplied no state, while `Some` can contain an empty
+/// event vector. Invite and knock handling preserve an existing nonempty row
+/// when no new state is supplied.
 pub type StrippedRoomState = Option<Vec<Raw<AnyStrippedStateEvent>>>;
+
+/// Servers a room's joined members are on.
+///
+/// The server scan removes each server already recorded for the room, leaving
+/// exactly the servers to add.
+type Servers = BTreeSet<OwnedServerName>;
+
+/// Recorded servers no joined member is on.
+///
+/// A transition usually leaves none, or the one server a departure empties,
+/// which the inline slot holds without allocating.
+type StaleServers = SmallVec<[OwnedServerName; 1]>;
+
+struct Invite<'a> {
+	last_state: StrippedRoomState,
+	invite_via: Option<Vec<OwnedServerName>>,
+	invite_event: Option<&'a EventId>,
+}
 
 /// Parameters for one membership cache transition.
 ///
 /// Borrowed identifiers remain valid only for the duration of the update. Owned
 /// event data is consumed by the selected transition.
-pub struct MembershipUpdate<'a> {
+pub struct MembershipUpdate<'a, Count = PduCount> {
 	/// Room whose membership changed.
 	///
 	/// Membership indexes and aggregate counts are updated for this room.
@@ -47,12 +81,14 @@ pub struct MembershipUpdate<'a> {
 
 	/// User who sent the membership event.
 	///
-	/// Invite handling uses the sender when applying the ignored-user policy.
+	/// The transition records it for trace attribution rather than reading it.
 	pub sender: &'a UserId,
 
 	/// Stripped room state associated with an invite or knock.
 	///
-	/// Other membership transitions leave this value unused.
+	/// Other membership transitions leave this value unused. An absent or empty
+	/// value preserves an invite's or knock's stored state rather than clearing
+	/// it.
 	pub last_state: StrippedRoomState,
 
 	/// Servers supplied as routing hints for an invite.
@@ -61,246 +97,622 @@ pub struct MembershipUpdate<'a> {
 	/// with the membership indexes.
 	pub invite_via: Option<Vec<OwnedServerName>>,
 
+	/// Event ID of the current invitation.
+	///
+	/// An absent ID clears any previously recorded ID on an invite transition.
+	pub invite_event: Option<&'a EventId>,
+
 	/// Whether to rebuild the room's aggregate membership counts.
 	///
 	/// Bulk state updates can defer this rebuild until all transitions are
 	/// applied.
 	pub update_joined_count: bool,
 
-	/// Stream position associated with the membership event.
+	/// Stream position of the user's own join this event replaces, set only for
+	/// a profile change.
+	///
+	/// Such a join keeps a recorded position no later than the one it replaces,
+	/// so it never reads as a fresh join. Any other join records its own
+	/// position, as does a profile change over a position a forced replay
+	/// recorded after the replaced join.
+	pub replaced_join: Option<PduCount>,
+
+	/// Whether a local user's join copies their push rule for the room's
+	/// predecessor.
+	///
+	/// An append sets it for a join that replaces no join of the user, so a
+	/// profile change, a replayed transition and an eventless one never copy;
+	/// the copy commits with the join's rows.
+	pub copy_push_rule: bool,
+
+	/// Stream position associated with the membership event, or `()` from an
+	/// append, which prepares its transition before the event takes its count
+	/// and gives the count at staging.
 	///
 	/// Count-indexed membership rows store its unsigned representation.
-	pub count: PduCount,
+	pub count: Count,
 }
 
-/// Update current membership data.
+/// A membership transition with its row changes selected.
+///
+/// [`super::Service::read_copies`] reads the copies it plans, after which staging
+/// writes what preparation decided and fails no more, so a write holding a
+/// transition holds all of it.
+pub(crate) struct Prepared<'a> {
+	room_id: &'a RoomId,
+	user_id: &'a UserId,
+	rows: Rows<'a>,
+	copies: Copies<'a>,
+	departure: bool,
+	update_joined_count: bool,
+}
+
+/// The membership rows a transition writes.
+///
+/// A join that keeps its position is a profile change over a recorded join,
+/// which leaves the join's row alone; a first join also marks the user as
+/// having joined the room once.
+pub(super) enum Rows<'a> {
+	Joined(Joined),
+	Invited(Invited<'a>),
+	Left(LeftState),
+	Knocked(Vec<u8>),
+	Unchanged,
+}
+
+pub(super) struct Joined {
+	pub(super) first: bool,
+	keep_position: bool,
+}
+
+/// The state a departure leaves for its room: an empty event array, or the
+/// forgotten marker.
+///
+/// Either way the departure's position stays for incremental sync.
+#[derive(Clone, Copy)]
+pub(super) enum LeftState {
+	Empty,
+	Forgotten,
+}
+
+pub(super) struct Invited<'a> {
+	state: Vec<u8>,
+	event: Option<&'a EventId>,
+	via: Option<Vec<u8>>,
+}
+
+/// What a staged transition leaves for after its write commits.
+///
+/// The account data lock its copies took stays held until the membership
+/// write commits.
+pub(crate) struct Staged<'a> {
+	room_id: &'a RoomId,
+	user_id: &'a UserId,
+	departure: bool,
+	update_joined_count: bool,
+	updating: Option<Updating>,
+}
+
+/// A room's aggregate membership as a write leaves it.
+///
+/// Its counts include the rows the write stages. Of the joined members'
+/// servers, those already recorded are dropped, leaving the servers to add;
+/// a recorded server no member is joined from is stale.
+struct Aggregate {
+	joined: u64,
+	invited: u64,
+	knocked: u64,
+	added: Servers,
+	stale: StaleServers,
+}
+
+/// Applies one membership transition to the derived cache indexes in one write.
+///
+/// Remote users are created before their transition is recorded, and paired
+/// forward and reverse rows change together. Joins can copy predecessor-room
+/// account data and keep the recorded join position across a profile change,
+/// while leaves can trigger push-badge refresh and configured forget behavior.
+/// Aggregate room counts are rebuilt only when requested by the update
+/// descriptor.
+///
+/// # Errors
+///
+/// Returns a failed read the transition depends on, with none of its rows
+/// written; a remote user's stub may already exist.
 #[implement(super::Service)]
-#[tracing::instrument(
-		level = "debug",
-		skip_all,
-		fields(
-			%room_id,
-			%user_id,
-			%sender,
-			%count,
-			?membership_event,
-		),
-	)]
-pub async fn update_membership(
-	&self,
-	MembershipUpdate {
-		room_id,
-		user_id,
-		membership_event,
-		sender,
-		last_state,
-		invite_via,
-		update_joined_count,
-		count,
-	}: MembershipUpdate<'_>,
-) -> Result {
-	let membership = membership_event.membership;
+pub async fn update_membership(&self, update: MembershipUpdate<'_>) -> Result {
+	let count = update.count;
+	let prepared = self.prepare_membership(update, None).await?;
+	let prepared = self.read_copies(prepared).await;
+	let (txn, staged) = self
+		.stage_membership(self.services.db.txn(), prepared, count)
+		.await;
 
-	self.ensure_remote_user(user_id).await?;
+	txn.execute();
 
-	match membership {
-		| MembershipState::Join => {
-			self.handle_join(room_id, user_id, count).await?;
-		},
-		| MembershipState::Invite => {
-			if self
-				.services
-				.users
-				.user_is_ignored(sender, user_id)
-				.await
-			{
-				return Ok(());
-			}
-
-			self.mark_as_invited(user_id, room_id, count, last_state, invite_via)
-				.await;
-		},
-		| MembershipState::Leave | MembershipState::Ban => {
-			self.handle_leave(room_id, user_id, count).await;
-
-			// A departure drops the room from the account-wide badge total.
-			if self.services.globals.user_is_local(user_id) {
-				self.services
-					.sending
-					.refresh_push_badge(user_id)
-					.await
-					.log_err()
-					.ok();
-			}
-		},
-		| MembershipState::Knock => {
-			self.mark_as_knocked(user_id, room_id, count, last_state);
-		},
-		| _ => {},
-	}
-
-	if update_joined_count {
-		self.update_joined_count(room_id).await;
+	// A departure drops the room from the account-wide badge total.
+	if let Some(departed) = self.finish_membership(staged).await {
+		self.services
+			.sending
+			.refresh_push_badge(departed)
+			.await
+			.log_err()
+			.ok();
 	}
 
 	Ok(())
 }
 
+impl<'a> MembershipUpdate<'a> {
+	/// A transition a user makes to their own membership.
+	///
+	/// The user is also the sender; the update carries no stripped state or
+	/// invite routing, is not a profile change, copies no push rule, and
+	/// rebuilds the room's aggregate counts. A caller changes any of these by
+	/// struct update.
+	#[must_use]
+	pub fn self_sent(
+		room_id: &'a RoomId,
+		user_id: &'a UserId,
+		membership_event: RoomMemberEventContent,
+		count: PduCount,
+	) -> Self {
+		Self {
+			room_id,
+			user_id,
+			membership_event,
+			sender: user_id,
+			last_state: None,
+			invite_via: None,
+			invite_event: None,
+			update_joined_count: true,
+			replaced_join: None,
+			copy_push_rule: false,
+			count,
+		}
+	}
+}
+
+/// The user the transition makes leave the room or bans, if any.
+///
+/// The user may be remote; the caller decides whether a local badge is owed.
+#[implement(Prepared, generics = "<'a>", params = "<'a>")]
+#[inline]
+pub(crate) fn departed(&self) -> Option<&'a UserId> { self.departure.then_some(self.user_id) }
+
+#[implement(Prepared, generics = "<'a>", params = "<'a>")]
+#[inline]
+pub(crate) fn user_id(&self) -> &'a UserId { self.user_id }
+
+/// The user the transition names and whether it leaves them joined; none for a
+/// transition writing no membership rows.
+///
+/// A replay reads it for push, which evaluates the event the replay goes with
+/// before the transition is staged.
+#[implement(Prepared, generics = "<'a>", params = "<'a>")]
+pub(crate) fn joins(&self) -> Option<(&'a UserId, bool)> {
+	let joins = match self.rows {
+		| Rows::Unchanged => return None,
+		| Rows::Joined(_) => true,
+		| Rows::Invited(_) | Rows::Knocked(_) | Rows::Left(_) => false,
+	};
+
+	Some((self.user_id, joins))
+}
+
+/// Whether the transition plans copies for [`super::Service::read_copies`] to
+/// read.
+///
+/// A transition planning none stages without taking the user's account data
+/// lock.
+#[implement(Prepared, generics = "<'a>", params = "<'a>")]
+#[inline]
+pub(crate) fn plans_copies(&self) -> bool { matches!(self.copies, Copies::Planned(_)) }
+
+/// Reads the account data a prepared join copies, under the user's account data
+/// lock.
+///
+/// The lock is held until the copies' write commits. A transition copying
+/// nothing passes through.
+#[implement(super::Service)]
+pub(crate) async fn read_copies<'a>(&self, prepared: Prepared<'a>) -> Prepared<'a> {
+	let Copies::Planned(plan) = prepared.copies else {
+		return prepared;
+	};
+
+	let copied = self
+		.copies(prepared.room_id, prepared.user_id, plan)
+		.await;
+
+	Prepared {
+		copies: Copies::Read(Box::new(copied)),
+		..prepared
+	}
+}
+
+/// Stages a prepared transition at `count` into a write the caller commits.
+///
+/// The aggregate scan runs after the membership rows, so the room's counts and
+/// servers include the transition. Each copied revision is keyed by `count`.
+#[implement(super::Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		%count,
+	),
+)]
+pub(crate) async fn stage_membership<'a>(
+	&self,
+	txn: Txn,
+	Prepared {
+		room_id,
+		user_id,
+		rows,
+		copies,
+		departure,
+		update_joined_count,
+	}: Prepared<'a>,
+	count: PduCount,
+) -> (Txn, Staged<'a>) {
+	debug_assert!(!matches!(copies, Copies::Planned(_)), "copies read before staging");
+
+	let txn = self.stage_rows(txn, room_id, user_id, count, rows);
+	let (txn, updating) = match copies {
+		| Copies::Read(copied) => self.stage_copies(txn, *copied, count).await,
+		| _ => (txn, None),
+	};
+
+	let txn = if update_joined_count {
+		self.stage_joined_count(txn, room_id).await
+	} else {
+		txn
+	};
+
+	let staged = Staged {
+		room_id,
+		user_id,
+		departure,
+		update_joined_count,
+		updating,
+	};
+
+	(txn, staged)
+}
+
+/// Finishes a transition after its write commits, returning a departed local
+/// user, whose badge no longer counts the room.
+///
+/// The account data lock is released and a rebuilt room drops its cached
+/// appservice decisions, right after the rebuilt aggregates became visible, as
+/// the standalone rebuild does. A departure then updates LiveKit. The caller
+/// refreshes the departed user's badge, or has staged it in the write.
+#[implement(super::Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		%room_id,
+		%user_id,
+	),
+)]
+pub(crate) async fn finish_membership<'a>(
+	&self,
+	Staged {
+		room_id,
+		user_id,
+		departure,
+		update_joined_count,
+		updating,
+	}: Staged<'a>,
+) -> Option<&'a UserId> {
+	drop(updating);
+
+	if update_joined_count {
+		self.forget_appservice_answers(room_id);
+	}
+
+	if !departure {
+		return None;
+	}
+
+	#[cfg(feature = "livekit")]
+	self.services
+		.livekit
+		.on_departure(room_id, user_id)
+		.await;
+
+	self.services
+		.globals
+		.user_is_local(user_id)
+		.then_some(user_id)
+}
+
+/// Rebuilds a room's aggregate membership and server indexes.
+///
+/// Current join, invite, and knock rows are counted, and participating servers
+/// are reconciled in one database transaction. Source-stream errors are
+/// skipped, and the room's appservice membership cache is invalidated after
+/// the transaction executes.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip(self))]
 pub async fn update_joined_count(&self, room_id: &RoomId) {
-	let mut joinedcount = 0_u64;
-	let mut invitedcount = 0_u64;
-	let mut knockedcount = 0_u64;
-	let mut joined_servers = HashSet::new();
+	self.stage_joined_count(self.services.db.txn(), room_id)
+		.await
+		.execute();
 
-	self.room_members(room_id)
-		.ready_for_each(|joined| {
-			joined_servers.insert(joined.server_name().to_owned());
-			joinedcount = joinedcount.saturating_add(1);
-		})
-		.await;
+	self.forget_appservice_answers(room_id);
+}
 
-	invitedcount = invitedcount.saturating_add(
-		self.room_members_invited(room_id)
-			.count()
-			.await
-			.try_into()
-			.unwrap_or(0),
-	);
+/// Rebuilds a room's membership counts and server indexes from a write's view.
+///
+/// The join, invite and knock rows and the recorded servers are read through
+/// the write, so a transition it stages is counted. Source-stream errors are
+/// skipped.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip(self, txn))]
+pub(crate) async fn stage_joined_count(&self, txn: Txn, room_id: &RoomId) -> Txn {
+	let joined = self.staged_joined(&txn, room_id);
+	let invited = staged_members(&txn, &self.db.roomuserid_invitecount, room_id).count();
+	let knocked = staged_members(&txn, &self.db.roomuserid_knockedcount, room_id).count();
 
-	knockedcount = knockedcount.saturating_add(
-		self.room_members_knocked(room_id)
-			.count()
-			.await
-			.try_into()
-			.unwrap_or(0),
-	);
+	// Overlap initial seeks; cursor traversal remains synchronous.
+	let ((joined, servers), invited, knocked) = join3(joined, invited, knocked).await;
+	let (added, stale) = self.server_changes(&txn, room_id, servers).await;
 
-	let joinedcount = joinedcount.to_be_bytes();
-	let invitedcount = invitedcount.to_be_bytes();
-	let knockedcount = knockedcount.to_be_bytes();
-	let mut txn = self.services.db.txn();
+	let aggregate = Aggregate {
+		joined,
+		invited: u64::try_from(invited).unwrap_or(0),
+		knocked: u64::try_from(knocked).unwrap_or(0),
+		added,
+		stale,
+	};
 
-	txn.insert_raw(&self.db.roomid_joinedcount, room_id, joinedcount);
-	txn.insert_raw(&self.db.roomid_invitedcount, room_id, invitedcount);
-	txn.insert_raw(&self.db.roomid_knockedcount, room_id, knockedcount);
+	self.stage_aggregate(txn, room_id, aggregate)
+}
 
-	self.room_servers(room_id)
-		.ready_for_each(|old_joined_server| {
-			if joined_servers.remove(old_joined_server) {
-				return;
-			}
+#[implement(super::Service)]
+fn staged_joined<'a>(
+	&'a self,
+	txn: &'a Txn,
+	room_id: &'a RoomId,
+) -> impl Future<Output = (u64, Servers)> + Send + 'a {
+	let tally = |(count, mut servers): (u64, Servers), joined: &UserId| {
+		let server = joined.server_name();
 
-			// Server not in room anymore
-			let roomserver_id = (room_id, old_joined_server);
-			let serverroom_id = (old_joined_server, room_id);
+		if !servers.contains(server) {
+			servers.insert(server.to_owned());
+		}
 
-			txn.del(&self.db.roomserverids, roomserver_id);
-			txn.del(&self.db.serverroomids, serverroom_id);
-		})
-		.await;
+		(count.saturating_add(1), servers)
+	};
 
-	// Now only new servers are in joined_servers anymore
-	for server in &joined_servers {
-		let roomserver_id = (room_id, server);
-		let serverroom_id = (server, room_id);
-		let roomserver_id =
-			serialize_key(roomserver_id).expect("failed to serialize roomserver_id");
+	staged_members(txn, &self.db.roomuserid_joinedcount, room_id)
+		.ready_fold((0_u64, Servers::new()), tally)
+}
 
-		let serverroom_id =
-			serialize_key(serverroom_id).expect("failed to serialize serverroom_id");
+/// Streams the users a membership index holds for a room, read through a
+/// write.
+///
+/// Each user ID borrows the cursor, so a caller consumes or owns it before
+/// the stream advances.
+fn staged_members<'a>(
+	txn: &'a Txn,
+	map: &'a Arc<Map>,
+	room_id: &'a RoomId,
+) -> impl Stream<Item = &'a UserId> + Send + 'a {
+	txn.keys_prefix(map, &(room_id, Interfix))
+		.ignore_err()
+		.map(|(_, user_id): (Ignore, &UserId)| user_id)
+}
 
-		txn.insert_raw(&self.db.roomserverids, roomserver_id, []);
-		txn.insert_raw(&self.db.serverroomids, serverroom_id, []);
-	}
+/// Splits a room's joined servers against the servers recorded for it, read
+/// through a write.
+///
+/// A joined server already recorded drops out, leaving the servers to add; a
+/// recorded server no member is joined from is stale.
+#[implement(super::Service)]
+fn server_changes<'a>(
+	&'a self,
+	txn: &'a Txn,
+	room_id: &'a RoomId,
+	servers: Servers,
+) -> impl Future<Output = (Servers, StaleServers)> + Send + 'a {
+	let split = |(mut added, mut stale): (Servers, StaleServers),
+	             (_, server): (Ignore, &ServerName)| {
+		if !added.remove(server) {
+			stale.push(server.to_owned());
+		}
 
-	txn.execute();
+		(added, stale)
+	};
 
+	txn.keys_prefix(&self.db.roomserverids, &(room_id, Interfix))
+		.ignore_err()
+		.ready_fold((servers, StaleServers::new()), split)
+}
+
+#[implement(super::Service)]
+fn stage_aggregate(
+	&self,
+	txn: Txn,
+	room_id: &RoomId,
+	Aggregate { joined, invited, knocked, added, stale }: Aggregate,
+) -> Txn {
+	let counts = [
+		(&self.db.roomid_joinedcount, joined),
+		(&self.db.roomid_invitedcount, invited),
+		(&self.db.roomid_knockedcount, knocked),
+	];
+
+	let txn = counts
+		.into_iter()
+		.fold(txn, |mut txn, (map, count)| {
+			txn.insert_raw(map, room_id, count.to_be_bytes());
+			txn
+		});
+
+	let txn = stale.into_iter().fold(txn, |mut txn, server| {
+		txn.del(&self.db.roomserverids, (room_id, &server));
+		txn.del(&self.db.serverroomids, (&server, room_id));
+		txn
+	});
+
+	added.into_iter().fold(txn, |mut txn, server| {
+		txn.put_raw(&self.db.roomserverids, (room_id, &server), []);
+		txn.put_raw(&self.db.serverroomids, (&server, room_id), []);
+		txn
+	})
+}
+
+/// Drops the room's cached appservice answers, once a write rebuilding its
+/// aggregates has committed.
+///
+/// Dropped before the commit, they could be cached again from the old
+/// membership by a reader in between.
+#[implement(super::Service)]
+pub(crate) fn forget_appservice_answers(&self, room_id: &RoomId) {
 	self.appservice_in_room_cache
 		.write()
 		.expect("locked")
+		.invalidated()
 		.remove(room_id);
 }
 
-/// Direct DB function to directly mark a user as joined. It is not
-/// recommended to use this directly. You most likely should use
-/// `update_membership` instead
+/// Writes the paired indexes for a current join transition.
+///
+/// Invite, leave, and knock rows for the same user and room are removed in the
+/// same transaction. This low-level helper skips once-joined bookkeeping,
+/// predecessor copying, and aggregate rebuilding performed by
+/// [`super::Service::update_membership`].
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub(crate) fn mark_as_joined(&self, user_id: &UserId, room_id: &RoomId, count: PduCount) {
-	let userroom_id = (user_id, room_id);
-	let userroom_id = serialize_key(userroom_id).expect("failed to serialize userroom_id");
-
-	let roomuser_id = (room_id, user_id);
-	let roomuser_id = serialize_key(roomuser_id).expect("failed to serialize roomuser_id");
-
-	let count = count.into_unsigned().to_be_bytes();
+	let joined = Joined { first: false, keep_position: false };
 	let mut txn = self.services.db.txn();
 
-	txn.insert_raw(&self.db.userroomid_joinedcount, &userroom_id, count);
-	txn.insert_raw(&self.db.roomuserid_joinedcount, &roomuser_id, count);
-	txn.del_raw(&self.db.userroomid_invitestate, &userroom_id);
-	txn.del_raw(&self.db.roomuserid_invitecount, &roomuser_id);
+	self.stage_join(&mut txn, user_id, room_id, count, joined);
+	txn.execute();
+}
+
+/// Writes the paired indexes for a current leave transition.
+///
+/// The leave state starts as an empty event array, and join, invite, and knock
+/// rows are removed in the same transaction. This low-level helper skips leave
+/// policy and aggregate rebuilding performed by
+/// [`super::Service::update_membership`].
+#[implement(super::Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub(crate) fn mark_as_left(&self, user_id: &UserId, room_id: &RoomId, count: PduCount) {
+	let mut txn = self.services.db.txn();
+
+	self.stage_left(&mut txn, user_id, room_id, count, LeftState::Empty);
+	txn.execute();
+}
+
+#[implement(super::Service)]
+fn stage_rows(
+	&self,
+	mut txn: Txn,
+	room_id: &RoomId,
+	user_id: &UserId,
+	count: PduCount,
+	rows: Rows<'_>,
+) -> Txn {
+	match rows {
+		| Rows::Unchanged => {},
+		| Rows::Joined(joined) => self.stage_join(&mut txn, user_id, room_id, count, joined),
+		| Rows::Invited(invited) =>
+			self.stage_invited(&mut txn, user_id, room_id, count, invited),
+		| Rows::Knocked(state) => self.stage_knocked(&mut txn, user_id, room_id, count, &state),
+		| Rows::Left(state) => self.stage_left(&mut txn, user_id, room_id, count, state),
+	}
+
+	txn
+}
+
+/// Queues a join's rows.
+///
+/// A first join marks the user as having joined the room once. A profile
+/// change that keeps the recorded join position leaves the joined rows as they
+/// are; any other join writes them at its own position.
+#[implement(super::Service)]
+fn stage_join(
+	&self,
+	txn: &mut Txn,
+	user_id: &UserId,
+	room_id: &RoomId,
+	count: PduCount,
+	Joined { first, keep_position }: Joined,
+) {
+	if keep_position && !first {
+		return;
+	}
+
+	let (userroom_id, roomuser_id) = membership_keys(user_id, room_id);
+
+	if first {
+		txn.insert_raw(&self.db.roomuseroncejoinedids, &userroom_id, []);
+	}
+
+	if !keep_position {
+		self.stage_joined(txn, &userroom_id, &roomuser_id, count);
+	}
+}
+
+/// Queues a current invite's paired indexes, removing the user's other
+/// membership rows for the room.
+///
+/// The room's merged routing hints, when the invite carried any, commit with
+/// them.
+#[implement(super::Service)]
+fn stage_invited(
+	&self,
+	txn: &mut Txn,
+	user_id: &UserId,
+	room_id: &RoomId,
+	count: PduCount,
+	Invited { state, event, via }: Invited<'_>,
+) {
+	let (userroom_id, roomuser_id) = membership_keys(user_id, room_id);
+
+	txn.insert_raw(&self.db.userroomid_invitestate, &userroom_id, state);
+	txn.raw_put(&self.db.roomuserid_invitecount, &roomuser_id, (count.into_unsigned(), event));
+	txn.del_raw(&self.db.userroomid_joinedcount, &userroom_id);
+	txn.del_raw(&self.db.roomuserid_joinedcount, &roomuser_id);
 	txn.del_raw(&self.db.userroomid_leftstate, &userroom_id);
 	txn.del_raw(&self.db.roomuserid_leftcount, &roomuser_id);
 	txn.del_raw(&self.db.userroomid_knockedstate, &userroom_id);
 	txn.del_raw(&self.db.roomuserid_knockedcount, &roomuser_id);
-	txn.execute();
+
+	if let Some(via) = via {
+		txn.insert_raw(&self.db.roomid_inviteviaservers, room_id.as_bytes(), via);
+	}
 }
 
-/// Direct DB function to directly mark a user as left. It is not
-/// recommended to use this directly. You most likely should use
-/// `update_membership` instead
-#[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-pub(crate) fn mark_as_left(&self, user_id: &UserId, room_id: &RoomId, count: PduCount) {
-	let userroom_id = (user_id, room_id);
-	let userroom_id = serialize_key(userroom_id).expect("failed to serialize userroom_id");
+/// Returns the user-room key, then the room-user key, of a user's membership
+/// in a room.
+///
+/// Each membership kind is indexed both ways, by user for the user's rooms and
+/// by room for its members, so every transition writes or clears both rows.
+fn membership_keys(user_id: &UserId, room_id: &RoomId) -> (KeyBuf, KeyBuf) {
+	let userroom_id = serialize_key((user_id, room_id)).expect("failed to serialize userroom_id");
+	let roomuser_id = serialize_key((room_id, user_id)).expect("failed to serialize roomuser_id");
 
-	let roomuser_id = (room_id, user_id);
-	let roomuser_id = serialize_key(roomuser_id).expect("failed to serialize roomuser_id");
-
-	let leftstate = serialize_val(Json(Vec::<Raw<AnySyncStateEvent>>::new()))
-		.expect("failed to serialize left state");
-
-	let count = count.into_unsigned().to_be_bytes();
-	let mut txn = self.services.db.txn();
-
-	txn.insert_raw(&self.db.userroomid_leftstate, &userroom_id, leftstate);
-	txn.insert_raw(&self.db.roomuserid_leftcount, &roomuser_id, count);
-	txn.del_raw(&self.db.userroomid_joinedcount, &userroom_id);
-	txn.del_raw(&self.db.roomuserid_joinedcount, &roomuser_id);
-	txn.del_raw(&self.db.userroomid_invitestate, &userroom_id);
-	txn.del_raw(&self.db.roomuserid_invitecount, &roomuser_id);
-	txn.del_raw(&self.db.userroomid_knockedstate, &userroom_id);
-	txn.del_raw(&self.db.roomuserid_knockedcount, &roomuser_id);
-	txn.execute();
+	(userroom_id, roomuser_id)
 }
 
-/// Direct DB function to directly mark a user as knocked. It is not
-/// recommended to use this directly. You most likely should use
-/// `update_membership` instead
 #[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-pub(crate) fn mark_as_knocked(
+fn stage_knocked(
 	&self,
+	txn: &mut Txn,
 	user_id: &UserId,
 	room_id: &RoomId,
 	count: PduCount,
-	knocked_state: StrippedRoomState,
+	knocked_state: &[u8],
 ) {
-	let userroom_id = (user_id, room_id);
-	let userroom_id = serialize_key(userroom_id).expect("failed to serialize userroom_id");
-
-	let roomuser_id = (room_id, user_id);
-	let roomuser_id = serialize_key(roomuser_id).expect("failed to serialize roomuser_id");
-
-	let knocked_state = serialize_val(Json(knocked_state.unwrap_or_default()))
-		.expect("failed to serialize knocked state");
-
+	let (userroom_id, roomuser_id) = membership_keys(user_id, room_id);
 	let count = count.into_unsigned().to_be_bytes();
-	let mut txn = self.services.db.txn();
 
 	txn.insert_raw(&self.db.userroomid_knockedstate, &userroom_id, knocked_state);
 	txn.insert_raw(&self.db.roomuserid_knockedcount, &roomuser_id, count);
@@ -310,198 +722,90 @@ pub(crate) fn mark_as_knocked(
 	txn.del_raw(&self.db.roomuserid_invitecount, &roomuser_id);
 	txn.del_raw(&self.db.userroomid_leftstate, &userroom_id);
 	txn.del_raw(&self.db.roomuserid_leftcount, &roomuser_id);
-	txn.execute();
 }
 
-/// Makes a user forget a room.
+/// Queues a current leave's paired indexes, removing the user's other
+/// membership rows for the room.
+///
+/// The departure's position stays for incremental sync whichever state it
+/// leaves.
 #[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-pub fn forget(&self, room_id: &RoomId, user_id: &UserId) {
-	let userroom_id = (user_id, room_id);
-	let roomuser_id = (room_id, user_id);
-	let mut txn = self.services.db.txn();
-
-	txn.del(&self.db.userroomid_leftstate, userroom_id);
-	txn.del(&self.db.roomuserid_leftcount, roomuser_id);
-	txn.execute();
-}
-
-#[implement(super::Service)]
-#[tracing::instrument(level = "debug", skip(self))]
-fn mark_as_once_joined(&self, user_id: &UserId, room_id: &RoomId) {
-	let key = (user_id, room_id);
-	let key = serialize_key(key).expect("failed to serialize roomuseroncejoinedid");
-	let mut txn = self.services.db.txn();
-
-	txn.insert_raw(&self.db.roomuseroncejoinedids, key, []);
-	txn.execute();
-}
-
-#[implement(super::Service)]
-#[tracing::instrument(level = "debug", skip(self, last_state, invite_via))]
-pub(crate) async fn mark_as_invited(
+fn stage_left(
 	&self,
+	txn: &mut Txn,
 	user_id: &UserId,
 	room_id: &RoomId,
 	count: PduCount,
-	last_state: StrippedRoomState,
-	invite_via: Option<Vec<OwnedServerName>>,
+	state: LeftState,
 ) {
-	let userroom_id = (user_id, room_id);
-	let userroom_id = serialize_key(userroom_id).expect("failed to serialize userroom_id");
-
-	let roomuser_id = (room_id, user_id);
-	let roomuser_id = serialize_key(roomuser_id).expect("failed to serialize roomuser_id");
-
-	let invite_state = serialize_val(Json(last_state.unwrap_or_default()))
-		.expect("failed to serialize invite state");
-
+	let (userroom_id, roomuser_id) = membership_keys(user_id, room_id);
 	let count = count.into_unsigned().to_be_bytes();
-	let mut txn = self.services.db.txn();
+	let state = match state {
+		| LeftState::Empty => EMPTY_LEFT_STATE,
+		| LeftState::Forgotten => FORGOTTEN_STATE,
+	};
 
-	txn.insert_raw(&self.db.userroomid_invitestate, &userroom_id, invite_state);
-	txn.insert_raw(&self.db.roomuserid_invitecount, &roomuser_id, count);
+	txn.insert_raw(&self.db.userroomid_leftstate, &userroom_id, state);
+	txn.insert_raw(&self.db.roomuserid_leftcount, &roomuser_id, count);
 	txn.del_raw(&self.db.userroomid_joinedcount, &userroom_id);
 	txn.del_raw(&self.db.roomuserid_joinedcount, &roomuser_id);
-	txn.del_raw(&self.db.userroomid_leftstate, &userroom_id);
-	txn.del_raw(&self.db.roomuserid_leftcount, &roomuser_id);
+	txn.del_raw(&self.db.userroomid_invitestate, &userroom_id);
+	txn.del_raw(&self.db.roomuserid_invitecount, &roomuser_id);
 	txn.del_raw(&self.db.userroomid_knockedstate, &userroom_id);
 	txn.del_raw(&self.db.roomuserid_knockedcount, &roomuser_id);
-
-	if let Some(servers) = invite_via.filter(is_not_empty!()) {
-		self.add_servers_invite_via(&mut txn, room_id, servers)
-			.await;
-	}
-
-	txn.execute();
 }
 
 #[implement(super::Service)]
+fn stage_joined(&self, txn: &mut Txn, userroom_id: &[u8], roomuser_id: &[u8], count: PduCount) {
+	let count = count.into_unsigned().to_be_bytes();
+
+	txn.insert_raw(&self.db.userroomid_joinedcount, userroom_id, count);
+	txn.insert_raw(&self.db.roomuserid_joinedcount, roomuser_id, count);
+	txn.del_raw(&self.db.userroomid_invitestate, userroom_id);
+	txn.del_raw(&self.db.roomuserid_invitecount, roomuser_id);
+	txn.del_raw(&self.db.userroomid_leftstate, userroom_id);
+	txn.del_raw(&self.db.roomuserid_leftcount, roomuser_id);
+	txn.del_raw(&self.db.userroomid_knockedstate, userroom_id);
+	txn.del_raw(&self.db.roomuserid_knockedcount, roomuser_id);
+}
+
+/// Forgets a user's retained leave state for a room.
+///
+/// The state value becomes a tombstone while its departure position remains
+/// available to incremental sync. Callers hold the room state lock so a rejoin
+/// cannot race this write; a room without a recorded departure stays absent.
+#[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
-async fn ensure_remote_user(&self, user_id: &UserId) -> Result {
-	if self.services.globals.user_is_local(user_id) || self.services.users.exists(user_id).await {
+pub async fn forget(&self, room_id: &RoomId, user_id: &UserId) -> Result {
+	let userroom_id = (user_id, room_id);
+
+	if self
+		.get_departure_count(room_id, user_id)
+		.await
+		.optional()?
+		.is_none()
+	{
+		self.db.userroomid_leftstate.del(userroom_id);
+
 		return Ok(());
 	}
 
-	self.services
-		.users
-		.create(user_id, None, None)
-		.await
-}
-
-#[implement(super::Service)]
-async fn handle_join(&self, room_id: &RoomId, user_id: &UserId, count: PduCount) -> Result {
-	if !self.once_joined(user_id, room_id).await {
-		self.mark_as_once_joined(user_id, room_id);
-		self.copy_predecessor_data(room_id, user_id)
-			.await?;
-	}
-
-	self.mark_as_joined(user_id, room_id, count);
+	self.db
+		.userroomid_leftstate
+		.put_raw(userroom_id, FORGOTTEN_STATE);
 
 	Ok(())
 }
 
-#[implement(super::Service)]
-async fn copy_predecessor_data(&self, room_id: &RoomId, user_id: &UserId) -> Result {
-	let predecessor = self
-		.services
-		.state_accessor
-		.room_state_get_content(room_id, &StateEventType::RoomCreate, "")
-		.await
-		.map(|content: RoomCreateEventContent| content.predecessor);
+/// Length floor for an invite whose stripped state holds no events.
+///
+/// The invite writer encodes an empty state as exactly these bytes, and
+/// `has_invite_state` relies on that encoding: a longer row carries at least
+/// one event. A change to the value codec moves the floor.
+pub(super) const EMPTY_INVITE_STATE: &[u8] = b"[]";
 
-	let Ok(Some(predecessor)) = predecessor else {
-		return Ok(());
-	};
-
-	self.copy_predecessor_tags(room_id, user_id, &predecessor.room_id)
-		.await;
-
-	self.copy_predecessor_direct(room_id, user_id, &predecessor.room_id)
-		.await
-}
-
-#[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-async fn copy_predecessor_tags(&self, room_id: &RoomId, user_id: &UserId, predecessor: &RoomId) {
-	let Ok(tag_event) = self
-		.services
-		.account_data
-		.get_room(predecessor, user_id, RoomAccountDataEventType::Tag)
-		.await
-	else {
-		return;
-	};
-
-	self.services
-		.account_data
-		.update(Some(room_id), user_id, RoomAccountDataEventType::Tag, &tag_event)
-		.await
-		.ok();
-}
-
-#[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-async fn copy_predecessor_direct(
-	&self,
-	room_id: &RoomId,
-	user_id: &UserId,
-	predecessor: &RoomId,
-) -> Result {
-	let Ok(mut direct_event) = self
-		.services
-		.account_data
-		.get_global::<DirectEvent>(user_id, GlobalAccountDataEventType::Direct)
-		.await
-	else {
-		return Ok(());
-	};
-
-	let room_ids_updated =
-		direct_event
-			.content
-			.0
-			.values_mut()
-			.fold(false, |updated, room_ids| {
-				if !room_ids
-					.iter()
-					.any(|direct_room_id| direct_room_id == predecessor)
-				{
-					return updated;
-				}
-
-				room_ids.push(room_id.to_owned());
-
-				true
-			});
-
-	if !room_ids_updated {
-		return Ok(());
-	}
-
-	let event_type = GlobalAccountDataEventType::Direct
-		.to_string()
-		.into();
-
-	let direct_event = serde_json::to_value(&direct_event).expect("to json always works");
-
-	self.services
-		.account_data
-		.update(None, user_id, event_type, &direct_event)
-		.await
-}
-
-#[implement(super::Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-async fn handle_leave(&self, room_id: &RoomId, user_id: &UserId, count: PduCount) {
-	self.mark_as_left(user_id, room_id, count);
-
-	if self.services.globals.user_is_local(user_id)
-		&& (self.services.config.forget_forced_upon_leave
-			|| self.services.metadata.is_banned(room_id).await
-			|| self.services.metadata.is_disabled(room_id).await)
-	{
-		self.forget(room_id, user_id);
-	}
-}
+/// A departure's empty left state, an event array as the value codec writes it.
+///
+/// Readers decode these bytes as an empty event array, as they did the
+/// serialized empty vector this constant replaces.
+const EMPTY_LEFT_STATE: &[u8] = b"[]";

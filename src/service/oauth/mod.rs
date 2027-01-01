@@ -1,3 +1,4 @@
+mod id_token;
 pub mod providers;
 pub mod server;
 pub mod sessions;
@@ -19,27 +20,44 @@ use reqwest::{
 	header::{ACCEPT, CONTENT_TYPE},
 };
 use ruma::{
-	UserId,
+	OwnedUserId, UserId,
 	api::error::{ErrorKind, LimitExceededErrorData},
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tuwunel_core::{
 	Err, Error, Result, err, implement,
-	utils::{hash::sha256, result::LogErr, stream::ReadyExt},
+	smallstr::SmallString,
+	utils::{
+		hash::sha256,
+		result::{LogErr, NotFound},
+		stream::{ReadyExt, TryReadyExt},
+		string::truncate_deterministic,
+		time::now,
+	},
 	warn,
 };
 use url::Url;
 
-use self::{providers::Providers, sessions::Sessions};
+use self::{
+	id_token::{Expected, check_claims},
+	providers::{Providers, configured_issuer},
+	sessions::Sessions,
+};
 pub use self::{
 	providers::{Provider, ProviderId},
 	server::Server,
-	sessions::{CODE_VERIFIER_LENGTH, SESSION_ID_LENGTH, Session, SessionId},
+	sessions::{
+		CODE_VERIFIER_LENGTH, Deleted, Deletions, SESSION_ID_LENGTH, Session, SessionId,
+		SyncedAvatar, SyncedDisplayname,
+	},
 	token_response::TokenResponse,
 	user_info::UserInfo,
 };
 use crate::{SelfServices, client::read_response_capped};
+
+/// Fallback localpart derived from an identity's unique-id string.
+pub type Localpart = SmallString<[u8; 23]>;
 
 /// Per-client-IP token-bucket table: last-refill instant and remaining tokens.
 type Ratelimiter = Mutex<HashMap<IpAddr, (Instant, f64)>>;
@@ -80,23 +98,71 @@ pub fn get_server(&self) -> Result<&Server> {
 		.ok_or_else(|| err!(Request(Unrecognized("OIDC server not configured"))))
 }
 
+/// Parse a username an identity provider claims and check it against local policy.
+///
+/// The claim is a localpart or a user ID on this server. The policy is strict
+/// syntax, `forbidden_usernames` against the localpart and every appservice's
+/// exclusive user namespace. Existing identity bindings do not go through
+/// candidate selection.
+#[implement(Service)]
+pub async fn candidate_user_id(&self, username: &str) -> Result<OwnedUserId> {
+	let server = self.services.globals.server_name();
+	let user_id = UserId::parse_with_server_name(username, server)
+		.map_err(|e| err!(Request(InvalidUsername("Invalid username: {e}"))))?;
+
+	if user_id.server_name() != server {
+		return Err!(Request(InvalidUsername("Username names another server.")));
+	}
+
+	user_id
+		.validate_strict()
+		.map_err(|e| err!(Request(InvalidUsername("Invalid username: {e}"))))?;
+
+	if self
+		.services
+		.config
+		.registration
+		.forbidden_usernames
+		.is_match(user_id.localpart())
+	{
+		return Err!(Request(Forbidden("Username forbidden.")));
+	}
+
+	if self
+		.services
+		.appservice
+		.is_exclusive_user_id(&user_id)
+		.await
+	{
+		return Err!(Request(Exclusive("Username reserved by an appservice.")));
+	}
+
+	Ok(user_id)
+}
+
 /// Cap on the rate-limit table; fully refilled buckets are pruned past it.
 const RATELIMIT_MAP_CAP: usize = 1 << 16;
+
+#[cfg(test)]
+mod tests;
 
 /// Always-on throttle for the RFC 8628 device user-code endpoints. The
 /// `user_code` is low-entropy by design (§6.1), so §5.1 requires bounding
 /// guesses regardless of the optional `oidc_rc_*` knobs; the burst stays
 /// generous for the one code a real user enters.
 const DEVICE_RC_PER_SECOND: f64 = 1.0;
+/// Generous allowance for the one code a real user enters.
 const DEVICE_RC_BURST: f64 = 60.0;
 
-/// Shared per-client-IP token-bucket throttle for the OIDC endpoints. A no-op
-/// unless both `oidc_rc_per_second` and `oidc_rc_burst_count` are configured.
+/// Shared per-client-IP token-bucket throttle for the OIDC endpoints.
+///
+/// A no-op unless both `authentication.oidc.rc_per_second` and
+/// `authentication.oidc.rc_burst_count` are configured.
 #[implement(Service)]
 pub fn check_rate_limit(&self, client: IpAddr) -> Result {
 	let config = &self.services.config;
-	let rate = f64::from(config.oidc_rc_per_second);
-	let burst = f64::from(config.oidc_rc_burst_count);
+	let rate = f64::from(config.authentication.oidc.rc_per_second);
+	let burst = f64::from(config.authentication.oidc.rc_burst_count);
 
 	if rate <= 0.0 || burst <= 0.0 {
 		return Ok(());
@@ -113,19 +179,45 @@ pub fn check_device_rate_limit(&self, client: IpAddr) -> Result {
 }
 
 fn check_bucket(table: &Ratelimiter, client: IpAddr, rate: f64, burst: f64) -> Result {
-	let now = Instant::now();
-	let mut buckets = table.lock()?;
+	check_bucket_at(table, client, rate, burst, Instant::now(), RATELIMIT_MAP_CAP)
+}
 
-	// A fully refilled bucket equals an absent one; prune those past the cap so
-	// a source-address spray cannot grow the table without bound.
-	if buckets.len() >= RATELIMIT_MAP_CAP {
-		buckets.retain(|_, bucket| {
-			let (last, toks) = *bucket;
-			now.duration_since(last)
+fn check_bucket_at(
+	table: &Ratelimiter,
+	client: IpAddr,
+	rate: f64,
+	burst: f64,
+	now: Instant,
+	cap: usize,
+) -> Result {
+	let mut buckets = table.lock()?;
+	debug_assert!(cap > 0, "rate-limit table cap must be positive");
+	debug_assert!(buckets.len() <= cap, "rate-limit table exceeded its cap");
+
+	if buckets.len() >= cap && !buckets.contains_key(&client) {
+		let mut oldest = None;
+
+		buckets.retain(|client, bucket| {
+			let (last_time, tokens) = *bucket;
+			let refilled = now
+				.duration_since(last_time)
 				.as_secs_f64()
-				.mul_add(rate, toks)
-				< burst
+				.mul_add(rate, tokens);
+
+			let retain = refilled < burst;
+
+			if retain && oldest.is_none_or(|(_, oldest_at)| last_time < oldest_at) {
+				oldest = Some((*client, last_time));
+			}
+
+			retain
 		});
+
+		if buckets.len() >= cap
+			&& let Some((oldest, _)) = oldest
+		{
+			buckets.remove(&oldest);
+		}
 	}
 
 	let (last_time, tokens) = buckets
@@ -152,19 +244,24 @@ fn check_bucket(table: &Ratelimiter, client: IpAddr, rate: f64, burst: f64) -> R
 	Ok(())
 }
 
-/// Remove all session state for a user. For debug and developer use only;
-/// deleting state can cause registration conflicts and unintended
-/// re-registrations.
+/// Remove every session listed under a user.
+///
+/// Each listed session is deleted whether or not its provider still resolves,
+/// and one that cannot be read is kept; the result counts each outcome, and an
+/// unreadable list is an error. For debug and developer use only; deleting
+/// state can cause registration conflicts and unintended re-registrations.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip(self))]
-pub async fn delete_user_sessions(&self, user_id: &UserId) {
-	self.user_sessions(user_id)
-		.ready_filter_map(Result::ok)
-		.ready_filter_map(|(_, session)| session.sess_id)
-		.for_each(async |sess_id| {
-			self.sessions.delete(&sess_id).await;
+pub async fn delete_user_sessions(&self, user_id: &UserId) -> Result<Deletions> {
+	self.sessions
+		.get_sess_id_by_user(user_id)
+		// A user with no sessions has no index row to list them.
+		.ready_filter(|listed| !listed.is_missing())
+		.and_then(async |sess_id| Ok((self.sessions.delete(&sess_id).await, sess_id)))
+		.ready_try_fold_default(|deletions: Deletions, (deleted, sess_id)| {
+			Ok(deletions.tally(deleted, &sess_id))
 		})
-		.await;
+		.await
 }
 
 /// Revoke all session tokens for a user.
@@ -306,7 +403,38 @@ pub async fn request_token(
 	self.request((Some(provider), Some(session)), Method::POST, url, Some(query))
 		.await
 		.and_then(|value| serde_json::from_value(value).map_err(Into::into))
+		.and_then(|response| check_id_token(provider, session, &response).map(|()| response))
 		.log_err()
+}
+
+/// Refuse a token response whose ID token is not this provider's answer to
+/// this sign-in.
+///
+/// A response without an ID token passes, as does any response from a provider
+/// with `check_id_token` turned off.
+fn check_id_token(provider: &Provider, session: &Session, response: &TokenResponse) -> Result {
+	let Some(id_token) = response
+		.id_token
+		.as_deref()
+		.filter(|_| provider.check_id_token)
+	else {
+		return Ok(());
+	};
+
+	let expected = Expected {
+		issuer: configured_issuer(provider),
+		client_id: &provider.client_id,
+		nonce: session.query_nonce.as_deref(),
+		now: now(),
+	};
+
+	check_claims(id_token, &expected).map_err(|claim| {
+		let id = provider.id();
+
+		err!(Request(Unauthorized(
+			"Provider {id:?} returned an ID token with an unacceptable {claim}."
+		)))
+	})
 }
 
 /// Send a request to a provider; this is somewhat abstract since URL's are
@@ -314,12 +442,7 @@ pub async fn request_token(
 /// uses the oauth-specific http client and is configured for JSON with special
 /// casing for an `error` property in the response.
 #[implement(Service)]
-#[tracing::instrument(
-	name = "request",
-	level = "debug",
-	ret(level = "trace"),
-	skip(self, body)
-)]
+#[tracing::instrument(name = "request", level = "debug", skip(self, body))]
 pub async fn request<Body>(
 	&self,
 	(provider, session): (Option<&Provider>, Option<&Session>),
@@ -349,7 +472,13 @@ where
 		request = request.bearer_auth(access_token);
 	}
 
-	let limit = self.services.config.max_response_size;
+	let limit = self
+		.services
+		.config
+		.network
+		.http
+		.max_response_size;
+
 	let http_response = request.send().await?.error_for_status()?;
 
 	let body = read_response_capped(http_response, limit).await?;
@@ -397,6 +526,19 @@ pub fn unique_id_iss_sub((iss, sub): (&str, &str)) -> Result<String> {
 	let b64 = b64encode.encode(hash);
 
 	Ok(b64)
+}
+
+/// Derive the fallback localpart of an identity from its unique-id string.
+///
+/// The localpart is a lowercase prefix of 15 to 23 characters selected from the
+/// string's contents. An identity whose claimed usernames are unavailable
+/// therefore falls back to the same localpart on every sign-in.
+#[must_use]
+pub fn fallback_localpart(unique_id: &str) -> Localpart {
+	truncate_deterministic(unique_id, Some(15..23))
+		.chars()
+		.flat_map(char::to_lowercase)
+		.collect()
 }
 
 fn unique_id_parts<'a>(

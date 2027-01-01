@@ -1,10 +1,14 @@
 #![cfg(test)]
 
-use std::{env, sync::Arc};
+use std::env::var;
 
-use tuwunel::{Args, Runtime, Server};
 use tuwunel_core::{Err, Result};
 use tuwunel_service::{Services, oauth::Session};
+
+use self::maintain::maintain;
+
+#[path = "fixture/maintain.rs"]
+mod maintain;
 
 const TOML_KEY: &str = "test";
 
@@ -22,7 +26,7 @@ const ENV_CODE_VERIFIER: &str = "TUWUNEL_TEST_OAUTH_CODE_VERIFIER";
 
 #[test]
 fn oauth_request_token() -> Result {
-	let env_var = |name: &str| env::var(name).ok().filter(|s| !s.is_empty());
+	let env_var = |name: &str| var(name).ok().filter(|s| !s.is_empty());
 
 	let (Some(client_id), Some(code), Some(options)) =
 		(env_var(ENV_CLIENT_ID), env_var(ENV_CODE), collect_options())
@@ -35,33 +39,15 @@ fn oauth_request_token() -> Result {
 		return Ok(());
 	};
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-	args.maintenance = true;
-	args.option.extend(options);
+	let options: Vec<_> = options.collect();
 
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-
-	let result: Result = runtime.block_on(async {
-		let services = tuwunel::async_start(&server).await?;
-
-		let outcome = exchange(&services, &client_id, &code).await;
-
-		server.server.shutdown()?;
-		drop(services);
-
-		tuwunel::async_run(&server).await?;
-		tuwunel::async_stop(&server).await?;
-
-		outcome
-	});
-
-	drop(runtime);
-	result
+	maintain("oauth-request-token", options.iter().map(String::as_str), async |services| {
+		exchange(services, &client_id, &code).await
+	})
 }
 
-async fn exchange(services: &Arc<Services>, client_id: &str, code: &str) -> Result {
-	let env_var = |name: &str| env::var(name).ok().filter(|s| !s.is_empty());
+async fn exchange(services: &Services, client_id: &str, code: &str) -> Result {
+	let env_var = |name: &str| var(name).ok().filter(|s| !s.is_empty());
 
 	let provider = services.oauth.providers.get(client_id).await?;
 
@@ -82,8 +68,8 @@ async fn exchange(services: &Arc<Services>, client_id: &str, code: &str) -> Resu
 	Ok(())
 }
 
-fn collect_options() -> Option<Vec<String>> {
-	let env_var = |name: &str| env::var(name).ok().filter(|s| !s.is_empty());
+fn collect_options() -> Option<impl Iterator<Item = String>> {
+	let env_var = |name: &str| var(name).ok().filter(|s| !s.is_empty());
 
 	env_var(ENV_BRAND)?;
 	env_var(ENV_CLIENT_ID)?;
@@ -113,7 +99,6 @@ fn collect_options() -> Option<Vec<String>> {
 	]
 	.into_iter()
 	.flatten()
-	.collect::<Vec<_>>()
 	.into()
 }
 

@@ -16,7 +16,7 @@ default_sys_target="x86_64-v1-linux-gnu"
 default_sys_version="testing-slim"
 
 default_playwright_run=".*"
-default_playwright_skip="Read.receipts|oidc-native|backups-mas|login-sso|soft_logout_oauth|register/email|forgot-password"
+default_playwright_skip="oidc-native|backups-mas|login-sso|soft_logout_oauth|register/email|forgot-password"
 default_playwright_shard="1/1"
 default_playwright_count=1
 default_playwright_workers=1
@@ -27,10 +27,7 @@ run="${1:-$default_playwright_run}"
 # Skip-list: alternation of regexes matched against each test id (its file path
 # and title). Mirrors the equivalent block in docker/complement.sh, and like it
 # stays space-free so the value survives the unquoted docker arg below.
-#   "Read.receipts" holds out the entire read-receipts directory (every spec
-# there nests under the "Read receipts" describe; the dot matches that space)
-# pending a fix for position-blind notification counts.
-#   The trailing stems hold out specs that need a MAS, OAuth, or SMTP sidecar
+#   These stems hold out specs that need a MAS, OAuth, or SMTP sidecar
 # the harness does not provision (no-ops in docker/lib/playwright.tuwunel.ts):
 # element-web builds those fixtures before its own homeserver-type skip, so
 # against tuwunel they error in setup instead of skipping themselves.
@@ -66,11 +63,11 @@ envs="$envs -e SERVE_PORT=${base_port}"
 
 # The known-failures acceptlist steers run.sh's two-pass split (each known
 # failure runs once, dealt round-robin across shards); mounted from the
-# checkout so a baseline edit needs no tester rebuild. Without the file the
-# tester falls back to a single pass.
+# checkout so a baseline edit needs no tester rebuild. Without the file, or
+# with an empty one, the tester falls back to a single pass.
 vols=""
 acceptlist="$(cd "$BASEDIR/.." && pwd)/tests/playwright/known-failures.txt"
-if test -f "$acceptlist"; then
+if test -s "$acceptlist"; then
 	vols="-v $acceptlist:/playwright/known-failures.txt:ro"
 fi
 
@@ -99,6 +96,15 @@ docker rm -f "$name" 2>/dev/null || true
 docker network rm "$net" 2>/dev/null || true
 docker network create "$net" >/dev/null 2>&1 || true
 
+result_dst="tests/playwright/results.json"
+output_dst="tests/playwright/output.log"
+artifacts_dst="tests/playwright/test-results"
+mkdir -p tests/playwright "$artifacts_dst"
+
+# A run that dies before writing its report must not leave the previous run's
+# report to be judged in its place.
+rm -f "$result_dst"
+
 arg="-d $arg"
 cid=$(docker run $arg)
 
@@ -107,15 +113,11 @@ if test "$CI" = "true"; then
 fi
 
 result_src="$cid:/playwright/out/results.json"
-result_dst="tests/playwright/results.json"
 output_src="$cid:/playwright/out/output.log"
-output_dst="tests/playwright/output.log"
 # Per-failure traces, videos, and error-context.md, which Playwright writes to
 # the config outputDir. Only populated when a test fails, so the upload step
 # ignores an empty result.
 artifacts_src="$cid:/usr/src/element-web/apps/web/playwright/test-results/."
-artifacts_dst="tests/playwright/test-results"
-mkdir -p tests/playwright "$artifacts_dst"
 
 extract_output() {
 	docker cp "$output_src" "$output_dst" 2>/dev/null || true
@@ -130,10 +132,28 @@ extract_artifacts() {
 trap 'extract_output; extract_results; extract_artifacts; set +x; date; echo -e "\033[1;41;37mERROR\033[0m"' ERR
 trap 'docker container stop $cid; extract_output; extract_results; extract_artifacts' INT
 docker logs -f "$cid"
-docker wait "$cid" >/dev/null 2>&1 || true
+
+# docker wait prints the tester's exit status and exits 0 itself. In the
+# two-pass shape run.sh absorbs test failures for the gate to judge, so a
+# nonzero status means the harness broke; in the single-pass shape it is
+# Playwright's own status.
+rc=$(docker wait "$cid")
 
 extract_results
 extract_output
 extract_artifacts
+
+# The copies above swallow their own errors, so the report on disk is what says
+# the tester is no longer needed; without it the container stays for recovery.
+if test -f "$result_dst"; then
+	docker rm -f "$cid" >/dev/null 2>&1 || true
+	docker network rm "$net" >/dev/null 2>&1 || true
+fi
+
+if test "$rc" != 0; then
+	date
+	echo -e "\033[1;41;37mERROR\033[0m"
+	exit "$rc"
+fi
 
 echo -e "\033[1;42;30mACCEPT\033[0m"

@@ -107,7 +107,9 @@ enum Sender {
 }
 
 async fn resolve_sender(services: &Services, token: &str) -> Result<Sender> {
-	if let Ok((user_id, _device_id, expires_at)) = services.users.find_from_token(token).await {
+	if let Ok((user_id, _device_id, expires_at)) =
+		services.users.find_from_access_token(token).await
+	{
 		// Standard router auth path rejects expired tokens after lookup;
 		// mirror that here so this custom endpoint isn't a bypass.
 		if let Some(deadline) = expires_at

@@ -1,14 +1,21 @@
+//! Resolves, signs, sends, and decodes one outbound federation request.
+//!
+//! Entry points select an HTTP client plus peer-status posture. Destination
+//! validation and resolver-cache eviction remain shared across those postures.
+
 use std::{fmt::Debug, mem, time::Duration};
 
 use bytes::Bytes;
-use ipaddress::IPAddress;
-use reqwest::{Client, Method, Request, Response, Url};
+use http::{Request as HttpRequest, StatusCode, header::CONTENT_TYPE};
+use reqwest::{Method, Request, Response, Url};
 use ruma::{
 	ServerName,
 	api::{
-		EndpointError, IncomingResponse, MatrixVersion, OutgoingRequest, OutgoingRequestExt,
+		EndpointError, IncomingResponseExt, MatrixVersion, OutgoingRequest, OutgoingRequestExt,
 		SupportedVersions,
-		error::{Error as RumaError, ErrorBody},
+		auth_scheme::AuthScheme,
+		error::{Error as RumaError, ErrorBody, ErrorKind},
+		federation::authentication::{ServerSignatures, XMatrixSigningInput},
 	},
 };
 use tokio::time::timeout;
@@ -22,9 +29,21 @@ use super::{
 	peer::classify_error,
 	scheme::{FedAuth, FedPath},
 };
-use crate::{client::read_response_capped, resolver::actual::ActualDest};
+use crate::{
+	client::{Federation, read_response_capped},
+	resolver::{actual::ActualDest, fed::FedDest},
+};
 
-/// Sends a request to a federation server
+type RawRequest = HttpRequest<Vec<u8>>;
+
+/// Sends a federation request with the standard federation client.
+///
+/// The destination is validated and resolved before the request is signed and
+/// sent. Success clears peer failures; a failed resolution or send records a
+/// classified failure, and a request this server refuses before contacting the
+/// peer records nothing. Interrupted errors and errors observed during shutdown
+/// record nothing either. This entry point does not itself consult peer
+/// backoff.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, name = "request", level = "debug")]
 pub async fn execute<T>(&self, dest: &ServerName, request: T) -> Result<T::IncomingResponse>
@@ -37,11 +56,35 @@ where
 	self.execute_on(client, dest, request).await
 }
 
-/// Client-initiated key lookup (`/keys/query`, `/keys/claim`) over federation:
-/// skips servers already in backoff and bounds the request by
-/// `federation_keys_timeout` so a waiting client is not held past its own send
-/// deadline. Honors peer-status but does not record into it; a slow key lookup
-/// must not suppress unrelated outbound traffic to the server.
+/// Sends a federation request that may name this server as its destination.
+///
+/// Any other destination is served exactly as by [`super::Service::execute`].
+/// A room's policy server may share this server's name, so its requests have
+/// to reach us whether or not federation loopback is configured.
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, name = "request", level = "debug")]
+pub async fn execute_allow_self<T>(
+	&self,
+	dest: &ServerName,
+	request: T,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Debug + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	let client = &self.services.client.federation;
+
+	self.execute_on_allow_self(client, dest, request)
+		.await
+}
+
+/// Sends a bounded, backoff-aware client key lookup over federation.
+///
+/// `/keys/query` and `/keys/claim` requests skip servers already in backoff and
+/// are limited by `federation_keys_timeout`. The uncounted send path
+/// deliberately records neither success, failure, nor timeout, so a slow key
+/// lookup does not suppress unrelated outbound traffic to the server.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, name = "keys", level = "debug")]
 pub async fn execute_keys<T>(&self, dest: &ServerName, request: T) -> Result<T::IncomingResponse>
@@ -54,12 +97,15 @@ where
 		return Err!("{dest} is in federation backoff; skipping key lookup");
 	}
 
-	let timeout_dur = Duration::from_secs(
-		self.services
-			.server
-			.config
-			.federation_keys_timeout,
-	);
+	let timeout_secs = self
+		.services
+		.server
+		.config
+		.federation
+		.transport
+		.keys_timeout;
+
+	let timeout_dur = Duration::from_secs(timeout_secs);
 
 	let client = &self.services.client.federation;
 
@@ -69,7 +115,10 @@ where
 	}
 }
 
-/// Like execute() but with a very large timeout
+/// Sends a federation request with the long-timeout Synapse client.
+///
+/// Resolution, signing, response decoding, and peer-status recording match
+/// [`super::Service::execute`]; only the selected HTTP client differs.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, name = "synapse", level = "debug")]
 pub async fn execute_synapse<T>(
@@ -86,44 +135,24 @@ where
 	self.execute_on(client, dest, request).await
 }
 
-#[implement(super::Service)]
-pub async fn execute_on<T>(
-	&self,
-	client: &Client,
-	dest: &ServerName,
-	request: T,
-) -> Result<T::IncomingResponse>
-where
-	T: OutgoingRequest + Send,
-	T::Authentication: FedAuth,
-	T::PathBuilder: FedPath,
-{
-	let result = self
-		.execute_uncounted(client, dest, request)
-		.await;
-
-	match &result {
-		| Ok(_) => self.record_success(dest).await,
-		| Err(error) =>
-			if let Some(class) = classify_error(error) {
-				self.record_failure(dest, class);
-			},
-	}
-
-	result
-}
-
-/// Like [`execute_on`] but leaves peer-status untouched, for callers that
-/// must honor backoff without contributing to it.
+/// Sends through a supplied client and records the peer outcome.
+///
+/// The destination's resolved route picks the direct or SRV half of the client.
+/// A successful response clears every stored failure row for the destination.
+/// Only a failed resolution or send is recorded, and only when classified as a
+/// peer failure; a request this server refuses before contacting the peer
+/// records nothing, and no backoff gate is consulted before sending.
+/// Interrupted errors and errors observed during shutdown record nothing
+/// either.
 #[implement(super::Service)]
 #[tracing::instrument(
 	name = "fed",
 	level = INFO_SPAN_LEVEL,
 	skip(self, client, request),
 )]
-async fn execute_uncounted<T>(
+pub async fn execute_on<T>(
 	&self,
-	client: &Client,
+	client: &Federation,
 	dest: &ServerName,
 	request: T,
 ) -> Result<T::IncomingResponse>
@@ -132,19 +161,129 @@ where
 	T::Authentication: FedAuth,
 	T::PathBuilder: FedPath,
 {
-	if !self.services.server.config.allow_federation {
-		return Err!(Config("allow_federation", "Federation is disabled."));
-	}
+	self.execute_counted(client, dest, request, false)
+		.await
+}
 
-	if self
+/// Executes one Feds or policy-server request while permitting only this
+/// server as a self-destination and preserving ordinary peer-status recording.
+///
+/// Other federation entry points retain the configured loopback gate. A request
+/// this server refuses before contacting the peer records nothing.
+#[implement(super::Service)]
+#[tracing::instrument(name = "fed", level = "debug", skip(self, client, request))]
+pub(super) async fn execute_on_allow_self<T>(
+	&self,
+	client: &Federation,
+	dest: &ServerName,
+	request: T,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	self.execute_counted(client, dest, request, true)
+		.await
+}
+
+/// Sends one request, recording only the failures the peer can explain.
+///
+/// The destination checks run before resolution so that they, like request
+/// preparation, refuse with no record. A failed resolution or send records a
+/// failure only when classified as a peer failure, and a successful send
+/// records success. Interrupted errors and errors observed during shutdown
+/// record nothing.
+#[implement(super::Service)]
+async fn execute_counted<T>(
+	&self,
+	client: &Federation,
+	dest: &ServerName,
+	request: T,
+	allow_self: bool,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	self.validate_request_destination(dest)?;
+	self.services
+		.resolver
+		.validate_dest(dest, allow_self)?;
+
+	// The checks above decide self-destination once, so a loopback reload
+	// cannot turn the resolver's own check into a recorded refusal.
+	let actual = self
 		.services
-		.server
-		.config
-		.is_forbidden_remote_server_name(dest)
-	{
-		return Err!(Request(Forbidden(debug_warn!("Federation with {dest} is not allowed."))));
+		.resolver
+		.get_actual_dest_allow_self(dest)
+		.await
+		.inspect_err(|error| self.record_error(dest, error))?;
+
+	let request = self.prepare(&actual, dest, request)?;
+	let result = self
+		.perform::<T>(&actual, dest, request, client)
+		.await;
+
+	self.record_outcome(dest, result.as_ref().err())
+		.await;
+
+	result
+}
+
+#[implement(super::Service)]
+async fn record_outcome(&self, dest: &ServerName, error: Option<&Error>) {
+	match error {
+		| None => self.record_success(dest).await,
+		| Some(error) => self.record_error(dest, error),
+	}
+}
+
+#[implement(super::Service)]
+pub(super) fn record_error(&self, dest: &ServerName, error: &Error) {
+	// A shutdown interrupts requests on this side; the peer did nothing.
+	if error.is_interrupted() || self.services.server.is_stopping() {
+		return;
 	}
 
+	if let Some(class) = classify_error(error) {
+		self.record_failure(dest, class);
+	}
+}
+
+/// Whether a request failed because this server's configuration refused it.
+///
+/// Only `require_remote_permitted` raises this on the send path, when
+/// federation is disabled or the destination is forbidden; a peer's 403 arrives
+/// as `Federation`.
+#[must_use]
+pub fn is_local_refusal(error: &Error) -> bool {
+	matches!(error, Error::Request(ErrorKind::Forbidden, ..))
+}
+
+/// Sends through a supplied client without changing peer status.
+///
+/// Callers that gate separately can honor existing backoff without adding
+/// success or failure records.
+#[implement(super::Service)]
+#[tracing::instrument(
+	name = "fed",
+	level = INFO_SPAN_LEVEL,
+	skip(self, client, request),
+)]
+pub(super) async fn execute_uncounted<T>(
+	&self,
+	client: &Federation,
+	dest: &ServerName,
+	request: T,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	self.validate_request_destination(dest)?;
 	let actual = self
 		.services
 		.resolver
@@ -157,13 +296,142 @@ where
 		.await
 }
 
+/// Executes one Feds request while permitting only this server as a
+/// self-destination and leaving peer status untouched.
+///
+/// Other federation entry points retain the configured loopback gate.
+#[implement(super::Service)]
+#[tracing::instrument(name = "fed", level = "debug", skip(self, client, request))]
+pub(super) async fn execute_uncounted_allow_self<T>(
+	&self,
+	client: &Federation,
+	dest: &ServerName,
+	request: T,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	self.validate_request_destination(dest)?;
+	let actual = self
+		.services
+		.resolver
+		.get_actual_dest_allow_self(dest)
+		.await?;
+
+	let request = self.prepare(&actual, dest, request)?;
+
+	self.perform::<T>(&actual, dest, request, client)
+		.await
+}
+
+/// MSC4512: sends a signed federation request built from a raw method, path
+/// and body.
+///
+/// The destination is validated and resolved as for a typed request, and the
+/// request signed as this server. The remote's status and body come back
+/// whatever the status, the body read up to the response size limit. No
+/// backoff is consulted and no outcome recorded, as for an appservice's
+/// request no peer state should rest on.
+#[implement(super::Service)]
+#[tracing::instrument(name = "fed_raw", level = "debug", skip(self, body))]
+pub async fn execute_raw(
+	&self,
+	dest: &ServerName,
+	method: Method,
+	path_and_query: &str,
+	body: Option<Vec<u8>>,
+) -> Result<(StatusCode, Bytes)> {
+	self.validate_request_destination(dest)?;
+	let actual = self
+		.services
+		.resolver
+		.get_actual_dest(dest)
+		.await?;
+
+	let request = self.raw_request(&actual, dest, method, path_and_query, body)?;
+	let request = Request::try_from(request)?;
+
+	self.validate_url(request.url())?;
+	self.services.server.check_running()?;
+
+	let url = request.url().clone();
+	let method = request.method().clone();
+	let client = &self.services.client.federation;
+	let response = match client.for_srv(actual.srv).execute(request).await {
+		| Ok(response) => response,
+		| Err(error) =>
+			return Err(self
+				.handle_error(dest, &actual, &method, &url, error)
+				.expect_err("always returns error")),
+	};
+
+	let limit = self
+		.services
+		.server
+		.config
+		.network
+		.http
+		.max_response_size;
+
+	let status = response.status();
+	let body = read_response_capped(response, limit).await?;
+
+	Ok((status, body))
+}
+
+#[implement(super::Service)]
+fn raw_request(
+	&self,
+	actual: &ActualDest,
+	dest: &ServerName,
+	method: Method,
+	path_and_query: &str,
+	body: Option<Vec<u8>>,
+) -> Result<RawRequest> {
+	let builder = HttpRequest::builder()
+		.method(method)
+		.uri(format!("{}{path_and_query}", actual.to_string()));
+
+	let request = match body {
+		| None => builder.body(Vec::new())?,
+		| Some(body) => builder
+			.header(CONTENT_TYPE, "application/json")
+			.body(body)?,
+	};
+
+	let input = XMatrixSigningInput::new(
+		self.services.server.name.clone(),
+		dest.to_owned(),
+		self.services.server_keys.keypair(),
+	);
+
+	signed(request, input)
+}
+
+fn signed(mut request: RawRequest, input: XMatrixSigningInput<'_>) -> Result<RawRequest> {
+	ServerSignatures::add_authentication(&mut request, input)
+		.map_err(|e| err!(BadServerResponse("Failed to sign the federation request: {e}")))?;
+
+	Ok(request)
+}
+
+#[implement(super::Service)]
+fn validate_request_destination(&self, dest: &ServerName) -> Result {
+	self.services
+		.server
+		.config
+		.require_remote_permitted(dest)
+}
+
 #[implement(super::Service)]
 async fn perform<T>(
 	&self,
 	actual: &ActualDest,
 	dest: &ServerName,
 	request: Request,
-	client: &Client,
+	client: &Federation,
 ) -> Result<T::IncomingResponse>
 where
 	T: OutgoingRequest + Send,
@@ -174,9 +442,15 @@ where
 	let method = request.method().clone();
 
 	debug!(?method, ?url, "Sending request");
-	let limit = self.services.server.config.max_response_size;
+	let limit = self
+		.services
+		.server
+		.config
+		.network
+		.http
+		.max_response_size;
 
-	match client.execute(request).await {
+	match client.for_srv(actual.srv).execute(request).await {
 		| Ok(response) => handle_response::<T>(actual, dest, &method, &url, response, limit)
 			.await
 			.inspect_err(|error| self.evict_misrouted(dest, actual, error)),
@@ -187,7 +461,12 @@ where
 }
 
 #[implement(super::Service)]
-fn prepare<T>(&self, actual: &ActualDest, dest: &ServerName, request: T) -> Result<Request>
+pub(super) fn prepare<T>(
+	&self,
+	actual: &ActualDest,
+	dest: &ServerName,
+	request: T,
+) -> Result<Request>
 where
 	T: OutgoingRequest + Send,
 	T::Authentication: FedAuth,
@@ -202,15 +481,40 @@ where
 }
 
 #[implement(super::Service)]
-fn validate_url(&self, url: &Url) -> Result {
-	if let Some(url_host) = url.host_str()
-		&& let Ok(ip) = IPAddress::parse(url_host)
-	{
-		trace!("Checking request URL IP {ip:?}");
-		self.services.resolver.validate_ip(&ip)?;
+pub(super) fn validate_url(&self, url: &Url) -> Result {
+	if !self.services.client.valid_cidr_range_url(url) {
+		return Err!(DeniedDestination("Not allowed to send requests to this IP"));
 	}
 
 	Ok(())
+}
+
+/// Determines whether the IP range denylist refuses a destination before any
+/// request reaches it.
+///
+/// Covers the server name when it is an IP literal and the cached route, the
+/// two refusals a send raises without contacting the peer; a route not yet
+/// cached passes until resolution caches it. A named route's host is read as
+/// the request URL reads it, so a numeric form such as `127.1` is an address.
+#[implement(super::Service)]
+pub async fn denies_route(&self, dest: &ServerName) -> bool {
+	let resolver = &self.services.resolver;
+
+	if resolver.denies_dest_address(dest) {
+		return true;
+	}
+
+	let Ok(cached) = resolver.cache.get_destination(dest).await else {
+		return false;
+	};
+
+	let client = &self.services.client;
+
+	if let FedDest::Literal(addr) = &cached.dest {
+		return !client.valid_cidr_range_ip(addr.ip());
+	}
+
+	Url::parse(&cached.dest.https_string()).is_ok_and(|url| !client.valid_cidr_range_url(&url))
 }
 
 async fn handle_response<T>(
@@ -228,7 +532,9 @@ where
 {
 	let response = into_http_response(dest, actual, method, url, response, limit).await?;
 
-	T::IncomingResponse::try_from_http_response(response)
+	let (parts, body) = response.into_parts();
+
+	T::IncomingResponse::try_from_http_response(http::Response::from_parts(parts, body.as_ref()))
 		.map_err(|e| err!(BadServerResponse("Server returned bad 200 response: {e:?}")))
 }
 
@@ -270,9 +576,11 @@ async fn into_http_response(
 
 	debug!("Got {status:?} for {method} {url}");
 	if !status.is_success() {
+		let (parts, body) = http_response.into_parts();
+
 		return Err(Error::Federation(
 			dest.to_owned(),
-			RumaError::from_http_response(http_response),
+			RumaError::from_http_response(http::Response::from_parts(parts, body.as_ref())),
 		));
 	}
 
@@ -322,15 +630,16 @@ fn evict_misrouted(&self, dest: &ServerName, actual: &ActualDest, error: &Error)
 	}
 }
 
-// Overrides are keyed by the resolved (delegated/SRV) hostname, so evict under
-// the key resolution wrote (`actual.dest.hostname()`), not the origin name.
+// Only an SRV route resolves through an override, keyed by the hostname it was
+// written under (`actual.dest.hostname()`), not the origin name.
 #[implement(super::Service)]
 fn evict_route(&self, dest: &ServerName, actual: &ActualDest) {
-	self.services.resolver.cache.del_destination(dest);
-	self.services
-		.resolver
-		.cache
-		.del_override(&actual.dest.hostname());
+	let cache = &self.services.resolver.cache;
+
+	cache.del_destination(dest);
+	if actual.srv {
+		cache.del_override(&actual.dest.hostname());
+	}
 }
 
 #[implement(super::Service)]

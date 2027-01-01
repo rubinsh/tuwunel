@@ -1,0 +1,559 @@
+#![cfg(test)]
+
+use std::{
+	convert::identity,
+	net::TcpListener,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering::SeqCst},
+	},
+	time::Duration,
+};
+
+use axum::{
+	Json, Router,
+	extract::State,
+	http::{StatusCode, Uri},
+	response::{IntoResponse, Response},
+	routing::any,
+};
+use serde_json::{Value, json, value::RawValue as RawJsonValue};
+use serde_urlencoded::from_str;
+use tuwunel_core::{
+	Result,
+	ruma::{
+		MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId,
+		RoomVersionId, UInt, UserId,
+		events::room::{member::MembershipState, message::RoomMessageEventContent},
+	},
+	utils::future::within,
+};
+use tuwunel_matrix::pdu::PduBuilder;
+use tuwunel_service::{
+	Services,
+	users::{NewDevice, Register},
+};
+
+use self::{
+	client::Client,
+	finish_stub::finish,
+	fixture::boot,
+	sign::sign,
+	state_cache::membership_update,
+	stub::{Stub, serve, server_name},
+};
+
+#[expect(dead_code)] // Only room creation and the readiness probe are used from the harness.
+mod client;
+mod fixture;
+
+#[path = "fixture/finish_stub.rs"]
+mod finish_stub;
+
+#[path = "fixture/sign.rs"]
+mod sign;
+
+#[path = "fixture/state_cache.rs"]
+mod state_cache;
+
+#[path = "fixture/stub.rs"]
+mod stub;
+
+const EDGE_TS: u64 = 100;
+const MISMATCH_TS: u64 = 120;
+const CLIENT_MISMATCH_QUERY_TS: u64 = 10;
+const ADMIN_MISMATCH_QUERY_TS: u64 = 20;
+const DIRECTION_QUERY_TS: u64 = 50;
+const CLIENT_OMISSION_QUERY_TS: u64 = 75;
+const CLIENT_DECOY_TS: u64 = 80;
+const ADMIN_OMISSION_QUERY_TS: u64 = 65;
+const ADMIN_DECOY_TS: u64 = 70;
+const REMOTE_QUERY_TS: u64 = 55;
+const REMOTE_TS: u64 = 60;
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct PeerState {
+	origin: OwnedServerName,
+	existing: OwnedEventId,
+	existing_ts: u64,
+	mismatch: OwnedEventId,
+	client_missing: OwnedEventId,
+	admin_missing: OwnedEventId,
+	client_decoy: OwnedEventId,
+	remote: OwnedEventId,
+	remote_ts: u64,
+	foreign: OwnedEventId,
+	foreign_ts: u64,
+	pdu: Box<RawJsonValue>,
+	client_decoy_pdu: Box<RawJsonValue>,
+	admin_decoy_pdu: Box<RawJsonValue>,
+	remote_pdu: Box<RawJsonValue>,
+	timestamps: AtomicUsize,
+	backfills: AtomicUsize,
+}
+
+enum Expected {
+	NotFound,
+	Local,
+	ClientDecoy,
+	Remote,
+}
+
+struct Case<'a> {
+	token: &'a str,
+	path: &'a str,
+	ts: u64,
+	dir: &'a str,
+	requests: usize,
+	label: &'a str,
+	expected: Expected,
+}
+
+#[test]
+fn timestamp_fallback_confirms_the_requested_event() -> Result {
+	let peer_listener = TcpListener::bind(("127.0.0.1", 0))?;
+	let peer = server_name(&peer_listener)?;
+
+	let trusted = format!("federation.keys.trusted_servers=[\"{peer}\"]");
+
+	let options = stub::OPTIONS.into_iter().chain([
+		"federation.loopback=true",
+		trusted.as_str(),
+		"logging.filter=\"error\"",
+	]);
+
+	boot("timestamp-confirmation", options, async move |services, base| {
+		exercise(services, base, peer, peer_listener).await
+	})
+}
+
+async fn exercise(
+	services: &Services,
+	base: &str,
+	peer: OwnedServerName,
+	peer_listener: TcpListener,
+) -> Result {
+	let user_id =
+		UserId::parse_with_server_name("timestamp-confirmation", services.globals.server_name())?;
+
+	let token = "timestamp-confirmation-token-000000000001";
+	let admin_token = "timestamp-confirmation-admin-token-00000001";
+
+	services
+		.users
+		.full_register(Register {
+			user_id: Some(&user_id),
+			password: Some("timestamp-confirmation-password"),
+			..Default::default()
+		})
+		.await?;
+
+	let new_device = NewDevice {
+		access_token: Some(token),
+		..Default::default()
+	};
+
+	services
+		.users
+		.create_device(&user_id, new_device)
+		.await?;
+
+	let new_device = NewDevice {
+		access_token: Some(admin_token),
+		..Default::default()
+	};
+
+	services
+		.users
+		.create_device(&services.globals.server_user, new_device)
+		.await?;
+
+	let room_id = create_room(services, base, token).await?;
+	let room_version = services.state.get_room_version(&room_id).await?;
+	let (existing, pdu) =
+		make_pdu(services, &user_id, &room_id, &room_version, EDGE_TS, "edge").await?;
+
+	services
+		.timeline
+		.backfill_pdu(&room_id, services.globals.server_name(), pdu.clone())
+		.await?;
+
+	let mismatch_ts = UInt::try_from(MISMATCH_TS).expect("test timestamp fits Matrix UInt");
+	let mismatch_builder = PduBuilder {
+		timestamp: Some(MilliSecondsSinceUnixEpoch(mismatch_ts)),
+		..PduBuilder::timeline(&RoomMessageEventContent::text_plain("mismatch"))
+	};
+
+	let state_lock = services.state.mutex.lock(&room_id).await;
+	let mismatch = services
+		.timeline
+		.build_and_append_pdu(mismatch_builder, &user_id, &room_id, &state_lock)
+		.await?;
+
+	drop(state_lock);
+
+	let (client_decoy, client_decoy_pdu) =
+		make_pdu(services, &user_id, &room_id, &room_version, CLIENT_DECOY_TS, "client decoy")
+			.await?;
+
+	let (_, admin_decoy_pdu) =
+		make_pdu(services, &user_id, &room_id, &room_version, ADMIN_DECOY_TS, "admin decoy")
+			.await?;
+
+	let (remote, remote_pdu) =
+		make_pdu(services, &user_id, &room_id, &room_version, REMOTE_TS, "remote").await?;
+
+	let foreign_room_id = create_room(services, base, token).await?;
+	let foreign_ts = 8_000_000_000_000_u64
+		.try_into()
+		.expect("foreign timestamp fits Matrix UInt");
+
+	let foreign_ts = MilliSecondsSinceUnixEpoch(foreign_ts);
+
+	let foreign_builder = PduBuilder {
+		timestamp: Some(foreign_ts),
+		..PduBuilder::timeline(&RoomMessageEventContent::text_plain("foreign"))
+	};
+
+	let state_lock = services.state.mutex.lock(&foreign_room_id).await;
+	let foreign = services
+		.timeline
+		.build_and_append_pdu(foreign_builder, &user_id, &foreign_room_id, &state_lock)
+		.await?;
+
+	drop(state_lock);
+
+	let client_missing = format!("$timestamp-client-missing:{peer}").try_into()?;
+	let admin_missing = format!("$timestamp-admin-missing:{peer}").try_into()?;
+	let counter = || AtomicUsize::new(0);
+	let state = PeerState {
+		origin: peer.clone(),
+		existing,
+		existing_ts: EDGE_TS,
+		mismatch,
+		client_missing,
+		admin_missing,
+		client_decoy,
+		remote,
+		remote_ts: REMOTE_TS,
+		foreign,
+		foreign_ts: u64::from(foreign_ts.0),
+		pdu,
+		client_decoy_pdu,
+		admin_decoy_pdu,
+		remote_pdu,
+		timestamps: counter(),
+		backfills: counter(),
+	};
+
+	let state = Arc::new(state);
+
+	let stub = serve_peer(services, peer_listener, state.clone()).await?;
+
+	let remote_user = UserId::parse_with_server_name("timestamp", &peer)?;
+
+	services
+		.state_cache
+		.update_membership(membership_update(
+			&room_id,
+			&remote_user,
+			MembershipState::Join,
+			*services.globals.next_count(),
+		))
+		.await?;
+
+	let outcome = within(
+		TIMEOUT,
+		exercise_routes(services, base, &room_id, token, admin_token, &state),
+		"timestamp route exercise timed out",
+	)
+	.await
+	.and_then(identity);
+
+	finish(stub, outcome)
+}
+
+async fn create_room(services: &Services, base: &str, token: &str) -> Result<OwnedRoomId> {
+	Client { services, base, token }
+		.create_room(&json!({}))
+		.await
+}
+
+async fn make_pdu(
+	services: &Services,
+	user_id: &UserId,
+	room_id: &RoomId,
+	room_version: &RoomVersionId,
+	ts: u64,
+	body: &str,
+) -> Result<(OwnedEventId, Box<RawJsonValue>)> {
+	let ts = UInt::try_from(ts).expect("test timestamp fits Matrix UInt");
+	let builder = PduBuilder {
+		timestamp: Some(MilliSecondsSinceUnixEpoch(ts)),
+		..PduBuilder::timeline(&RoomMessageEventContent::text_plain(body))
+	};
+
+	let (event, event_json) = sign(services, user_id, room_id, builder).await?;
+
+	let pdu = services
+		.federation
+		.format_pdu_into(event_json, Some(room_version))
+		.await;
+
+	Ok((event.event_id, pdu))
+}
+
+async fn serve_peer(
+	services: &Services,
+	listener: TcpListener,
+	state: Arc<PeerState>,
+) -> Result<Stub> {
+	let app = Router::new()
+		.route("/_matrix/federation/{*rest}", any(answer_peer))
+		.with_state(state);
+
+	serve(services, listener, app).await
+}
+
+async fn answer_peer(uri: Uri, State(state): State<Arc<PeerState>>) -> Response {
+	if uri.path().contains("/timestamp_to_event/") {
+		let Some(query_ts) = query_value(&uri, "ts").and_then(|ts| ts.parse::<u64>().ok()) else {
+			return (StatusCode::BAD_REQUEST, "timestamp query omitted ts").into_response();
+		};
+
+		let Some(dir) = query_value(&uri, "dir") else {
+			return (StatusCode::BAD_REQUEST, "timestamp query omitted dir").into_response();
+		};
+
+		let expected_dir = if query_ts == DIRECTION_QUERY_TS { "b" } else { "f" };
+
+		if dir != expected_dir {
+			return (StatusCode::BAD_REQUEST, "timestamp query used an unexpected dir")
+				.into_response();
+		}
+
+		state.timestamps.fetch_add(1, SeqCst);
+
+		let event_id = match query_ts {
+			| ts if ts == state.foreign_ts => &state.foreign,
+			| CLIENT_MISMATCH_QUERY_TS | ADMIN_MISMATCH_QUERY_TS | DIRECTION_QUERY_TS =>
+				&state.mismatch,
+			| CLIENT_OMISSION_QUERY_TS => &state.client_missing,
+			| ADMIN_OMISSION_QUERY_TS => &state.admin_missing,
+			| REMOTE_QUERY_TS => &state.remote,
+			| _ =>
+				return (StatusCode::BAD_REQUEST, "unexpected timestamp query").into_response(),
+		};
+
+		let origin_server_ts = match query_ts {
+			| DIRECTION_QUERY_TS => MISMATCH_TS,
+			| CLIENT_OMISSION_QUERY_TS => CLIENT_DECOY_TS,
+			| ADMIN_OMISSION_QUERY_TS => ADMIN_DECOY_TS,
+			| REMOTE_QUERY_TS => state.remote_ts,
+			| _ => query_ts,
+		};
+
+		let payload = json!({
+			"event_id": event_id,
+			"origin_server_ts": origin_server_ts,
+		});
+
+		return Json(payload).into_response();
+	}
+
+	if uri.path().contains("/backfill/") {
+		let Some(anchor) = query_value(&uri, "v") else {
+			return (StatusCode::BAD_REQUEST, "backfill query omitted v").into_response();
+		};
+
+		if anchor != state.mismatch.as_str()
+			&& anchor != state.client_missing.as_str()
+			&& anchor != state.admin_missing.as_str()
+			&& anchor != state.remote.as_str()
+			&& anchor != state.foreign.as_str()
+		{
+			return (StatusCode::BAD_REQUEST, "backfill query used an unexpected anchor")
+				.into_response();
+		}
+
+		state.backfills.fetch_add(1, SeqCst);
+		let pdus = match anchor.as_str() {
+			| anchor if anchor == state.client_missing.as_str() =>
+				json!([&state.client_decoy_pdu]),
+			| anchor if anchor == state.admin_missing.as_str() => json!([&state.admin_decoy_pdu]),
+			| anchor if anchor == state.remote.as_str() => json!([{}, &state.remote_pdu]),
+			| _ => json!([&state.pdu]),
+		};
+
+		let payload = json!({
+			"origin": state.origin.as_str(),
+			"origin_server_ts": 0,
+			"pdus": pdus,
+		});
+
+		return Json(payload).into_response();
+	}
+
+	(StatusCode::NOT_FOUND, "unexpected federation request").into_response()
+}
+
+fn query_value(uri: &Uri, name: &str) -> Option<String> {
+	from_str::<Vec<(String, String)>>(uri.query()?)
+		.ok()?
+		.into_iter()
+		.find_map(|(key, value)| (key == name).then_some(value))
+}
+
+async fn exercise_routes(
+	services: &Services,
+	base: &str,
+	room_id: &RoomId,
+	token: &str,
+	admin_token: &str,
+	peer: &PeerState,
+) -> Result {
+	let client_path = format!("/_matrix/client/v1/rooms/{room_id}/timestamp_to_event");
+	let admin_path = format!("/_synapse/admin/v1/rooms/{room_id}/timestamp_to_event");
+
+	assert_case(services, base, peer, Case {
+		token,
+		path: &client_path,
+		ts: CLIENT_MISMATCH_QUERY_TS,
+		dir: "f",
+		requests: 1,
+		label: "client mismatch preserves local",
+		expected: Expected::Local,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token: admin_token,
+		path: &admin_path,
+		ts: ADMIN_MISMATCH_QUERY_TS,
+		dir: "f",
+		requests: 2,
+		label: "admin mismatch preserves local",
+		expected: Expected::Local,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token,
+		path: &client_path,
+		ts: DIRECTION_QUERY_TS,
+		dir: "b",
+		requests: 3,
+		label: "client direction mismatch",
+		expected: Expected::NotFound,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token,
+		path: &client_path,
+		ts: CLIENT_OMISSION_QUERY_TS,
+		dir: "f",
+		requests: 4,
+		label: "client omission preserves local",
+		expected: Expected::Local,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token: admin_token,
+		path: &admin_path,
+		ts: ADMIN_OMISSION_QUERY_TS,
+		dir: "f",
+		requests: 5,
+		label: "admin omission preserves local",
+		expected: Expected::ClientDecoy,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token: admin_token,
+		path: &admin_path,
+		ts: peer.foreign_ts,
+		dir: "f",
+		requests: 6,
+		label: "admin cross-room target",
+		expected: Expected::NotFound,
+	})
+	.await?;
+
+	assert_case(services, base, peer, Case {
+		token,
+		path: &client_path,
+		ts: REMOTE_QUERY_TS,
+		dir: "f",
+		requests: 7,
+		label: "client confirmed remote target",
+		expected: Expected::Remote,
+	})
+	.await?;
+
+	Ok(())
+}
+
+async fn assert_case(
+	services: &Services,
+	base: &str,
+	peer: &PeerState,
+	case: Case<'_>,
+) -> Result {
+	let (status, body) =
+		timestamp(services, base, case.token, case.path, case.ts, case.dir).await?;
+
+	match case.expected {
+		| Expected::NotFound => assert_not_found(status, &body, case.label),
+		| Expected::Local =>
+			assert_hit(status, &body, &peer.existing, peer.existing_ts, case.label),
+		| Expected::ClientDecoy =>
+			assert_hit(status, &body, &peer.client_decoy, CLIENT_DECOY_TS, case.label),
+		| Expected::Remote => assert_hit(status, &body, &peer.remote, peer.remote_ts, case.label),
+	}
+
+	assert_eq!(peer.timestamps.load(SeqCst), case.requests, "{}", case.label);
+	assert_eq!(peer.backfills.load(SeqCst), case.requests, "{}", case.label);
+
+	Ok(())
+}
+
+async fn timestamp(
+	services: &Services,
+	base: &str,
+	token: &str,
+	path: &str,
+	ts: u64,
+	dir: &str,
+) -> Result<(u16, Value)> {
+	let response = services
+		.client
+		.clients
+		.default
+		.get(format!("{base}{path}?ts={ts}&dir={dir}"))
+		.bearer_auth(token)
+		.send()
+		.await?;
+
+	let status = response.status().as_u16();
+	let body = response.json().await?;
+
+	Ok((status, body))
+}
+
+fn assert_not_found(status: u16, body: &Value, label: &str) {
+	assert_eq!(status, 404, "{label}: {body}");
+	assert_eq!(body["errcode"], "M_NOT_FOUND", "{label}: {body}");
+}
+
+fn assert_hit(status: u16, body: &Value, event_id: &OwnedEventId, ts: u64, label: &str) {
+	assert_eq!(status, StatusCode::OK.as_u16(), "{label}");
+	assert_eq!(body.get("event_id").and_then(Value::as_str), Some(event_id.as_str()), "{label}");
+	assert_eq!(
+		body.get("origin_server_ts")
+			.and_then(Value::as_u64),
+		Some(ts),
+		"{label}"
+	);
+}

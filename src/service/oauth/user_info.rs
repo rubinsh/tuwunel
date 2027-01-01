@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use tuwunel_core::utils::deserialize_lenient_bool;
 
 /// Selection of userinfo response claims.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -34,9 +35,53 @@ pub struct UserInfo {
 	/// Email address (`email` scope).
 	pub email: Option<String>,
 
+	/// Whether the provider verified `email`, false for any claim other than a
+	/// boolean or its string spelling.
+	#[serde(default, deserialize_with = "deserialize_lenient_bool")]
+	pub email_verified: Option<bool>,
+
 	/// URL to pfp (github/gitlab)
 	pub avatar_url: Option<String>,
 
 	/// URL to pfp (google)
 	pub picture: Option<String>,
+
+	/// Whether `preferred_username` and `username` are copies of the `email`
+	/// localpart rather than claims the provider sent.
+	///
+	/// They are then vouched for exactly as the address is. Never serialized, so
+	/// no approval can name it.
+	#[serde(skip)]
+	pub names_from_email: bool,
+}
+
+impl UserInfo {
+	/// The claims serialized as strings, the only ones an approval can match.
+	///
+	/// `login` is just an alias read into `sub`, and `email_verified` is no
+	/// string, so an approval naming either could never match a sign-in.
+	pub const STRING_CLAIMS: [&'static str; 10] = [
+		"sub",
+		"preferred_username",
+		"username",
+		"nickname",
+		"name",
+		"given_name",
+		"family_name",
+		"email",
+		"avatar_url",
+		"picture",
+	];
+
+	/// The email address the provider vouches for.
+	///
+	/// An `email_verified` claim decides when present. Without one, only a
+	/// trusted provider vouches for the address it reports.
+	#[inline]
+	#[must_use]
+	pub fn verified_email(&self, trusted: bool) -> Option<&str> {
+		self.email
+			.as_deref()
+			.filter(|_| self.email_verified.unwrap_or(trusted))
+	}
 }

@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 
+#[expect(deprecated)]
 use ruma::api::{
 	client::{
 		discovery::discover_support::Contact,
-		rtc::RtcTransport,
+		rtc::{LegacyLiveKitRtcTransport, RtcTransport},
 		uiaa::{LoginTermsParams, PolicyDefinition, PolicyTranslation},
 	},
 	identity_service::tos::get_terms_of_service::v2::{LocalizedPolicy, Policies},
@@ -96,11 +97,22 @@ pub fn login_terms_params(&self) -> Option<LoginTermsParams> {
 	(!policies.is_empty()).then(|| LoginTermsParams::new(policies))
 }
 
-/// Build the configured RTC transports as `RtcTransport` values, the typed
-/// form shared between `.well-known/matrix/client.rtc_foci` and the
-/// `/rtc/transports` endpoint.
+/// Builds the MatrixRTC transports advertised to clients.
+///
+/// The operator's `rtc_transports` entries come first, in their order, then
+/// the native LiveKit transport when `[global.livekit]` is set, then the legacy
+/// `livekit_url` one; MSC4143 reads the list as the server's order of
+/// preference. `.well-known/matrix/client`, `/rtc/transports` and the startup
+/// check all read this one list.
+#[implement(super::Config)]
+#[inline]
+pub fn rtc_transports(&self) -> Result<Vec<RtcTransport>> {
+	self.well_known
+		.get_transports(self.livekit.transport())
+}
+
 #[implement(super::WellKnownConfig)]
-pub fn get_transports(&self) -> Result<Vec<RtcTransport>> {
+fn get_transports(&self, native: Option<RtcTransport>) -> Result<Vec<RtcTransport>> {
 	let custom = self.rtc_transports.iter().map(|item| {
 		let mut data = item
 			.as_object()
@@ -117,14 +129,41 @@ pub fn get_transports(&self) -> Result<Vec<RtcTransport>> {
 		})
 	});
 
-	let livekit_url = self
-		.livekit_url
-		.iter()
-		.cloned()
-		.map(|url| Ok(RtcTransport::livekit(url)));
+	#[expect(deprecated)]
+	let livekit_url = self.livekit_url.iter().cloned().map(|url| {
+		Ok(RtcTransport::LegacyLiveKit(LegacyLiveKitRtcTransport::with_service_url(url)))
+	});
 
 	custom
+		.chain(native.map(Ok))
 		.chain(livekit_url)
 		.collect::<Result<Vec<_>>>()
 		.inspect_err(inspect_log)
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{json, to_value};
+
+	use crate::{Result, config::WellKnownConfig};
+
+	#[test]
+	fn livekit_transport_keeps_service_url_wire() -> Result {
+		let url = "https://livekit.example.org";
+		let config = WellKnownConfig {
+			livekit_url: Some(url.into()),
+			..Default::default()
+		};
+
+		let transports = config.get_transports(None)?;
+
+		assert_eq!(
+			to_value(&transports[0])?,
+			json!({
+				"type": "livekit",
+				"livekit_service_url": url,
+			})
+		);
+		Ok(())
+	}
 }

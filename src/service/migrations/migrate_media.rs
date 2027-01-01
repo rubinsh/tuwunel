@@ -1,6 +1,8 @@
-use tuwunel_core::{Result, result::NotFound};
+use tuwunel_core::Result;
 
-use super::conduit::migrate_conduit_media;
+use super::{
+	SHA256_MEDIA, conduit::migrate_conduit_media, marker_present, markers::stamp as stamp_marker,
+};
 use crate::{
 	Services,
 	media::migrations::{checkup_sha256_media, migrate_sha256_media},
@@ -11,13 +13,13 @@ use crate::{
 ///
 /// Otherwise runs the key-addressed media migrations.
 pub(super) async fn migrate_media(services: &Services) -> Result {
+	services.server.check_running()?;
+
 	let db = &services.db;
 	let config = &services.server.config;
+	let progress = &services.server.progress;
 
-	let sha256_done = !db["global"]
-		.get(b"feat_sha256_media")
-		.await
-		.is_not_found();
+	let sha256_done = marker_present(services, SHA256_MEDIA).await?;
 
 	// The foreign CF persists, so the marker (not its presence) is the latch.
 	if !sha256_done
@@ -25,15 +27,23 @@ pub(super) async fn migrate_media(services: &Services) -> Result {
 			.open_cf("servernamemediaid_metadata")?
 			.is_some()
 	{
+		progress.begin("migrate_conduit_media");
 		migrate_conduit_media(services).await?;
-		db["global"].insert(b"feat_sha256_media", []);
+		stamp_marker(db, SHA256_MEDIA).await?;
 		return Ok(());
 	}
 
-	if !sha256_done {
-		migrate_sha256_media(services).await?;
-	} else if config.media_startup_check {
-		checkup_sha256_media(services).await?;
+	match () {
+		| () if !sha256_done => {
+			progress.begin("migrate_sha256_media");
+			migrate_sha256_media(services).await?;
+			stamp_marker(db, SHA256_MEDIA).await?;
+		},
+		| () if config.media.startup_check => {
+			progress.begin("checkup_sha256_media");
+			checkup_sha256_media(services).await?;
+		},
+		| () => {},
 	}
 
 	Ok(())

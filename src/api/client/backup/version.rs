@@ -1,9 +1,12 @@
 use axum::extract::State;
-use ruma::api::client::backup::{create_backup_version, get_latest_backup_info};
+use ruma::api::client::backup::{
+	create_backup_version::{self, v3::Response as CreateResponse},
+	get_latest_backup_info::{self, v3::Response as GetLatestResponse},
+};
 use tuwunel_core::{Result, err};
 
 use super::{get_count_etag, validate_algorithm_shape};
-use crate::Ruma;
+use crate::{Ruma, RumaInline};
 
 /// # `POST /_matrix/client/r0/room_keys/version`
 ///
@@ -17,9 +20,10 @@ pub(crate) async fn create_backup_version_route(
 
 	let version = services
 		.key_backups
-		.create_backup(body.sender_user(), &body.algorithm)?;
+		.create_backup(body.sender_user(), &body.algorithm)
+		.await?;
 
-	Ok(create_backup_version::v3::Response { version })
+	Ok(CreateResponse { version })
 }
 
 /// # `GET /_matrix/client/r0/room_keys/version`
@@ -27,18 +31,24 @@ pub(crate) async fn create_backup_version_route(
 /// Get information about the latest backup version.
 pub(crate) async fn get_latest_backup_info_route(
 	State(services): State<crate::State>,
-	body: Ruma<get_latest_backup_info::v3::Request>,
+	body: RumaInline<get_latest_backup_info::v3::Request>,
 ) -> Result<get_latest_backup_info::v3::Response> {
 	let (version, algorithm) = services
 		.key_backups
 		.get_latest_backup(body.sender_user())
 		.await
-		.map_err(|_| err!(Request(NotFound("Key backup does not exist."))))?;
+		.map_err(|e| {
+			if e.is_missing() {
+				err!(Request(NotFound("Key backup does not exist.")))
+			} else {
+				e
+			}
+		})?;
 
 	validate_algorithm_shape(&algorithm)
 		.map_err(|e| err!(Request(NotFound("Key backup does not exist: {e}"))))?;
 
 	let (count, etag) = get_count_etag(&services, body.sender_user(), &version).await?;
 
-	Ok(get_latest_backup_info::v3::Response { algorithm, count, etag, version })
+	Ok(GetLatestResponse { algorithm, count, etag, version })
 }

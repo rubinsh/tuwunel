@@ -1,53 +1,89 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::try_join5};
+use futures::{FutureExt, TryFutureExt, TryStreamExt, future::try_join4};
 use ruma::{
-	api::client::room::initial_sync::v3::{PaginationChunk, Request, Response},
-	events::AnyRawAccountDataEvent,
+	api::{
+		Direction,
+		client::room::initial_sync::v3::{PaginationChunk, Request, Response},
+	},
+	events::{
+		AnyRawAccountDataEvent, StateEventType::RoomMember, room::member::RoomMemberEventContent,
+	},
 };
 use tuwunel_core::{
-	Err, Event, Result, at, extract_variant,
-	matrix::PduCount,
-	utils::stream::{ReadyExt, TryTools},
+	Result, at, err, extract_variant,
+	utils::{
+		BoolExt, TryReadyExt,
+		result::NotFound,
+		stream::{TryTools, TryWidebandExt},
+	},
 };
+use tuwunel_matrix::{Event, PduCount, PduEvent};
 
-use crate::Ruma;
+use crate::{RumaInline, visibility_filter};
 
 const LIMIT_MAX: usize = 50;
 
 /// GET `/_matrix/client/v3/rooms/{roomId}/initialSync`
 pub(crate) async fn room_initial_sync_route(
 	State(services): State<crate::State>,
-	body: Ruma<Request>,
+	body: RumaInline<Request>,
 ) -> Result<Response> {
 	let room_id = &body.room_id;
+	let requester = body.requester();
+	let sender_user = requester.user_id;
 
-	if !services
+	services
 		.state_accessor
-		.user_can_see_state_events(body.sender_user(), room_id)
+		.user_can_see_state_events(sender_user, room_id)
 		.await
-	{
-		return Err!(Request(Forbidden("No room preview available.")));
-	}
+		.into_option()
+		.ok_or_else(|| err!(Request(Forbidden("No room preview available."))))?;
 
-	let next_batch = services.globals.current_count();
-
-	let visibility = services.directory.visibility(room_id).map(Ok);
+	let current_shortstatehash = services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await?;
 
 	let membership = services
-		.state_cache
-		.user_membership(body.sender_user(), room_id)
-		.map(Ok);
+		.state_accessor
+		.state_get(current_shortstatehash, &RoomMember, sender_user.as_str())
+		.await
+		.optional()?
+		.as_ref()
+		.map(Event::get_content)
+		.transpose()?
+		.map(|content: RoomMemberEventContent| content.membership);
 
+	let departure = services
+		.state_accessor
+		.departure_count(sender_user, room_id)
+		.await?;
+
+	let next_batch = services.globals.current_count();
+	let timeline_end = departure.unwrap_or(PduCount::Normal(next_batch));
+	let visible = services
+		.state_accessor
+		.user_visible_state(sender_user, room_id, None)
+		.map(|result| {
+			result?.ok_or_else(|| err!(Request(Forbidden("No room preview available."))))
+		})
+		.await?;
+
+	let visibility = services.directory.visibility(room_id).map(Ok);
+	let limit = body.limit.unwrap_or(LIMIT_MAX).min(LIMIT_MAX);
 	let state = services
 		.state_accessor
-		.room_state_full_pdus(room_id)
+		.view_full_pdus_strict(visible)
+		.map_ok(Event::into_pdu)
+		.map_ok(|pdu| pdu.served_unfolded_to(Some(requester)))
 		.map_ok(Event::into_format)
 		.try_collect::<Vec<_>>();
 
-	let limit = LIMIT_MAX;
 	let events = services
 		.timeline
-		.pdus_rev(None, room_id, Some(PduCount::Normal(next_batch).saturating_add(1)))
+		.pdus_rev(Some(requester), room_id, Some(timeline_end.saturating_add(1)))
+		.wide_and_then(|item| visibility_filter(&services, item, sender_user).map(Ok))
+		.ready_try_filter_map(Ok)
 		.try_take(limit)
 		.try_collect()
 		.map_ok(|mut vec: Vec<_>| {
@@ -57,15 +93,23 @@ pub(crate) async fn room_initial_sync_route(
 
 	let account_data = services
 		.account_data
-		.changes_since(Some(room_id), body.sender_user(), 0, Some(next_batch))
-		.ready_filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
-		.collect::<Vec<_>>()
-		.map(Ok);
+		.changes_since_fallible(
+			Some(room_id),
+			sender_user,
+			0,
+			Some(timeline_end.into_normal().into_unsigned()),
+		)
+		.ready_try_filter_map(|e| Ok(extract_variant!(e, AnyRawAccountDataEvent::Room)))
+		.try_collect::<Vec<_>>();
 
-	let (membership, visibility, state, events, account_data) =
-		try_join5(membership, visibility, state, events, account_data)
-			.boxed()
+	let (visibility, state, events, account_data) =
+		try_join4(visibility, state, events, account_data)
+			.boxed() // erase the state stream's higher-ranked event lifetime
 			.await?;
+
+	let start = events
+		.first()
+		.map(|(count, _)| count.token_past(Direction::Backward).to_string());
 
 	Ok(Response {
 		room_id: room_id.to_owned(),
@@ -74,22 +118,18 @@ pub(crate) async fn room_initial_sync_route(
 		account_data: Some(account_data),
 		state: state.into(),
 		messages: PaginationChunk {
-			start: events
-				.first()
-				.map(at!(0))
-				.as_ref()
-				.map(ToString::to_string),
+			start,
 
 			end: events
 				.last()
 				.map(at!(0))
 				.as_ref()
-				.map(ToString::to_string)
-				.unwrap_or_default(),
+				.map_or_else(|| timeline_end.to_string(), ToString::to_string),
 
 			chunk: events
 				.into_iter()
 				.map(at!(1))
+				.map(PduEvent::without_aggregations)
 				.map(Event::into_format)
 				.collect(),
 		}

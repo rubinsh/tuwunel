@@ -3,7 +3,7 @@ use ruma::api::client::typing::create_typing_event;
 use tuwunel_core::{Err, Result, utils, utils::math::Tried};
 use tuwunel_service::presence::Ping;
 
-use crate::{ClientIp, Ruma};
+use crate::{ClientIp, RumaInline};
 
 /// # `PUT /_matrix/client/r0/rooms/{roomId}/typing/{userId}`
 ///
@@ -11,7 +11,7 @@ use crate::{ClientIp, Ruma};
 pub(crate) async fn create_typing_event_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<create_typing_event::v3::Request>,
+	body: RumaInline<create_typing_event::v3::Request>,
 ) -> Result<create_typing_event::v3::Response> {
 	use create_typing_event::v3::Typing;
 	let sender_user = body.sender_user();
@@ -30,22 +30,28 @@ pub(crate) async fn create_typing_event_route(
 
 	match body.state {
 		| Typing::Yes(info) => {
-			let duration = Ord::clamp(
-				info.timeout
-					.as_millis()
-					.try_into()
-					.unwrap_or(u64::MAX),
-				services
-					.server
-					.config
-					.typing_client_timeout_min_s
-					.try_mul(1000)?,
-				services
-					.server
-					.config
-					.typing_client_timeout_max_s
-					.try_mul(1000)?,
-			);
+			let timeout = info
+				.timeout
+				.as_millis()
+				.try_into()
+				.unwrap_or(u64::MAX);
+
+			let minimum = services
+				.server
+				.config
+				.typing
+				.client_timeout_min_s
+				.try_mul(1000)?;
+
+			let maximum = services
+				.server
+				.config
+				.typing
+				.client_timeout_max_s
+				.try_mul(1000)?;
+
+			let duration = Ord::clamp(timeout, minimum, maximum);
+
 			services
 				.typing
 				.typing_add(

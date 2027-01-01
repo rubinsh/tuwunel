@@ -1,35 +1,66 @@
+//! Persistent indexes derived from room membership state.
+//!
+//! The service maintains paired user-to-room and room-to-user membership rows,
+//! aggregate counts, participating-server indexes, and cached stripped state.
+//! Read helpers expose point queries and cursor-backed streams over those
+//! derived indexes.
+
+mod copies;
+mod share;
+#[cfg(test)]
+mod tests;
 mod update;
 mod via;
 
 use std::{
-	collections::HashMap,
+	collections::{BTreeMap, HashMap},
 	convert::identity,
 	sync::{Arc, RwLock},
 };
 
-use futures::{Stream, StreamExt, future::join5, pin_mut};
+use futures::{
+	Stream, StreamExt, TryStreamExt,
+	future::{join5, ready},
+	pin_mut,
+	stream::{empty, select},
+};
 use ruma::{
-	OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId,
+	OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId,
 	events::{AnyStrippedStateEvent, AnySyncStateEvent, room::member::MembershipState},
 	serde::Raw,
 };
 use serde::de::DeserializeOwned;
 use tuwunel_core::{
-	Result, debug_warn, implement,
-	matrix::{Event, Pdu, event::Owned},
-	trace,
+	Err, Result, at, debug_warn, err, implement, trace,
 	utils::{
 		self, BoolExt,
-		future::OptionStream,
-		stream::{BroadbandExt, ReadyExt, TryIgnore},
+		result::NotFound,
+		stream::{BroadbandExt, IterStream, ReadyExt, TryIgnore},
 	},
 	warn,
 };
-use tuwunel_database::{Deserialized, Ignore, Interfix, Map};
+use tuwunel_database::{
+	Deserialized, Ignore, IgnoreAll, Interfix, Map, SEP, deserialize_from_slice,
+};
+use tuwunel_matrix::{Event, Pdu, event::Owned};
+use update::EMPTY_INVITE_STATE;
+/// Input types for applying membership-cache transitions.
+///
+/// The update descriptor owns event data while borrowing the affected user and
+/// room identifiers. Optional stripped state accompanies invite and knock
+/// transitions.
 pub use update::{MembershipUpdate, StrippedRoomState};
+pub(crate) use update::{Prepared, Staged};
 
+/// Reads the sender of a stored invite from the invitee's own member event.
+pub use self::share::invite_sender;
 use crate::appservice::RegistrationInfo;
 
+/// Persistent room-membership cache and derived-index service.
+///
+/// Paired indexes answer membership queries in either direction, while room
+/// aggregates track counts and participating servers. A process-local cache
+/// memoizes appservice membership decisions.
 pub struct Service {
 	appservice_in_room_cache: AppServiceInRoomCache,
 	services: Arc<crate::services::OnceServices>,
@@ -54,14 +85,31 @@ struct Data {
 	userroomid_knockedstate: Arc<Map>,
 }
 
-type AppServiceInRoomCache = RwLock<HashMap<OwnedRoomId, HashMap<String, bool>>>;
-type StrippedStateEventItem = (OwnedRoomId, Vec<Raw<AnyStrippedStateEvent>>);
+type AppServiceInRoomCache = RwLock<AppServiceMemo>;
+type AppServiceRooms = HashMap<OwnedRoomId, BTreeMap<String, bool>>;
+type StrippedState = Vec<Raw<AnyStrippedStateEvent>>;
+type StrippedStateEventItem = (OwnedRoomId, StrippedState);
 type SyncStateEventItem = (OwnedRoomId, Vec<Raw<AnySyncStateEvent>>);
+
+/// Caches appservice participation answers by room and then registration.
+///
+/// A lookup records the generation before it reads membership, and caches its
+/// answer only if the generation still matches. Every invalidation advances
+/// the generation, so an answer read before a membership change cannot outlive
+/// that change's invalidation.
+#[derive(Default)]
+struct AppServiceMemo {
+	rooms: AppServiceRooms,
+	generation: u64,
+}
+
+// CBOR tag 10 enclosing null, reserved for forgotten membership by this codec.
+const FORGOTTEN_STATE: &[u8] = b"\xCA\xF6";
 
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
-			appservice_in_room_cache: RwLock::new(HashMap::new()),
+			appservice_in_room_cache: RwLock::default(),
 			services: args.services.clone(),
 			db: Data {
 				roomid_knockedcount: args.db["roomid_knockedcount"].clone(),
@@ -86,80 +134,291 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
+/// Tests whether an appservice participates in a room.
+///
+/// As [`Service::try_appservice_in_room`], so a caller that may run alongside
+/// a re-registration holds the registry's read guard across the call. Where
+/// its read fails, the answer comes from the lenient
+/// [`Service::appservice_in_room_uncached`] and is not memoized, so the memo
+/// holds only answers read whole.
 #[implement(Service)]
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn appservice_in_room(&self, room_id: &RoomId, appservice: &RegistrationInfo) -> bool {
-	let cached = self
-		.appservice_in_room_cache
-		.read()
-		.expect("locked")
-		.get(room_id)
-		.and_then(|map| map.get(&appservice.registration.id))
-		.copied();
-
-	if let Some(cached) = cached {
-		return cached;
+	match self
+		.try_appservice_in_room(room_id, appservice)
+		.await
+	{
+		| Ok(in_room) => in_room,
+		| Err(_) =>
+			self.appservice_in_room_uncached(room_id, appservice)
+				.await,
 	}
+}
 
-	let in_room = self.is_joined(&appservice.sender, room_id).await
+/// Tests whether an appservice participates in a room, bypassing the memo.
+///
+/// A registration participates when its sender or a namespace-matching user is
+/// joined, read from current membership. The memo is neither read nor filled,
+/// so the call needs no registry guard. The read is lenient: a failed read of
+/// the sender's membership counts as not joined, and a member that cannot be
+/// read is skipped.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn appservice_in_room_uncached(
+	&self,
+	room_id: &RoomId,
+	appservice: &RegistrationInfo,
+) -> bool {
+	self.is_joined(&appservice.sender, room_id).await
 		|| self
 			.room_members(room_id)
 			.ready_any(|user_id| appservice.is_user_match(user_id))
-			.await;
-
-	self.appservice_in_room_cache
-		.write()
-		.expect("locked")
-		.entry(room_id.into())
-		.or_default()
-		.insert(appservice.registration.id.clone(), in_room);
-
-	in_room
+			.await
 }
 
+/// Tests whether an appservice participates in a room, returning a failed
+/// read.
+///
+/// A registration participates when its sender or a namespace-matching user is
+/// joined. Answers are memoized by room and registration, and a membership
+/// change's invalidation fences every lookup that read before it, so no stale
+/// answer outlives the change. Deleting a room's membership indexes does not
+/// invalidate the memo.
+///
+/// A caller that may run alongside a re-registration must hold the appservice
+/// registry's read guard across the call, since the re-registration's clear
+/// relies on it; one holding a copied registration and no guard takes
+/// `appservice_in_room_uncached` instead.
 #[implement(Service)]
-pub fn get_appservice_in_room_cache_usage(&self) -> (usize, usize) {
-	let cache = self
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn try_appservice_in_room(
+	&self,
+	room_id: &RoomId,
+	appservice: &RegistrationInfo,
+) -> Result<bool> {
+	let id = &appservice.registration.id;
+	let (cached, generation) = self.memoized(room_id, id);
+
+	if let Some(cached) = cached {
+		return Ok(cached);
+	}
+
+	let in_room = self
+		.try_appservice_in_room_uncached(room_id, appservice)
+		.await?;
+
+	self.memoize(room_id, id, generation, in_room);
+
+	Ok(in_room)
+}
+
+/// Reads a memoized answer, with the generation a fresh one publishes under.
+///
+/// Both come from one read of the memo, so an invalidation after it, however
+/// soon, changes the generation the fresh answer must still match.
+#[implement(Service)]
+fn memoized(&self, room_id: &RoomId, id: &str) -> (Option<bool>, u64) {
+	let memo = self
 		.appservice_in_room_cache
 		.read()
 		.expect("locked");
 
-	(cache.len(), cache.capacity())
+	let cached = memo
+		.rooms
+		.get(room_id)
+		.and_then(|ids| ids.get(id))
+		.copied();
+
+	(cached, memo.generation)
 }
 
+#[implement(Service)]
+async fn try_appservice_in_room_uncached(
+	&self,
+	room_id: &RoomId,
+	appservice: &RegistrationInfo,
+) -> Result<bool> {
+	if self
+		.try_is_joined(&appservice.sender, room_id)
+		.await?
+	{
+		return Ok(true);
+	}
+
+	if appservice.users.is_empty() {
+		return Ok(false);
+	}
+
+	self.room_members_checked(room_id)
+		.try_any(|user_id| ready(appservice.is_user_match(user_id)))
+		.await
+}
+
+/// Publishes a lookup's answer, unless an invalidation has passed since the
+/// lookup read `generation`.
+///
+/// Checking the generation and inserting under the one write guard every
+/// invalidation takes keeps a lookup from repopulating an entry an
+/// invalidation cleared after the lookup began.
+#[implement(Service)]
+fn memoize(&self, room_id: &RoomId, id: &str, generation: u64, in_room: bool) {
+	let mut memo = self
+		.appservice_in_room_cache
+		.write()
+		.expect("locked");
+
+	if memo.generation == generation {
+		memo.rooms
+			.entry(room_id.into())
+			.or_default()
+			.insert(id.to_owned(), in_room);
+	}
+}
+
+/// Returns the appservice membership cache's room count and capacity.
+///
+/// The first value counts room-level map entries rather than individual
+/// registrations. The second reports the backing map's current allocation
+/// capacity.
+#[implement(Service)]
+pub fn get_appservice_in_room_cache_usage(&self) -> (usize, usize) {
+	let memo = self
+		.appservice_in_room_cache
+		.read()
+		.expect("locked");
+
+	(memo.rooms.len(), memo.rooms.capacity())
+}
+
+/// Clears every memoized appservice membership decision.
+///
+/// Persistent membership indexes are not changed. Later lookups that miss the
+/// memo recompute and cache their answers from current joined membership, and
+/// a lookup already in flight does not publish its older one.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn clear_appservice_in_room_cache(&self) {
 	self.appservice_in_room_cache
 		.write()
 		.expect("locked")
+		.invalidated()
 		.clear();
 }
 
-/// Returns an iterator of all servers participating in this room.
+/// Clears the memoized membership decisions of one appservice.
+///
+/// Its cached answers may not hold once its registration's namespaces change;
+/// every other registration keeps its own. A lookup already in flight does not
+/// publish its older answer.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+pub fn clear_appservice_in_room_cache_for(&self, appservice_id: &str) {
+	self.appservice_in_room_cache
+		.write()
+		.expect("locked")
+		.invalidated()
+		.retain(|_, appservices| {
+			appservices.remove(appservice_id);
+			!appservices.is_empty()
+		});
+}
+
+impl AppServiceMemo {
+	/// Advances the generation, then lends the answers for an invalidation to
+	/// forget some of them.
+	///
+	/// A lookup that read the old generation then publishes nothing, so what
+	/// the invalidation forgets stays forgotten until a lookup reads afresh.
+	fn invalidated(&mut self) -> &mut AppServiceRooms {
+		self.generation = self.generation.wrapping_add(1);
+		&mut self.rooms
+	}
+}
+
+/// Returns a stream of the remote servers participating in this room.
+///
+/// Our own server is filtered out, so the result is the federation fan-out
+/// set for the room. Items borrow the database cursor and are invalid after the
+/// next poll; consume or own each item before advancing. Storage errors are
+/// skipped as in [`Self::room_servers`].
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub fn remote_room_servers<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+) -> impl Stream<Item = &ServerName> + Send + 'a {
+	self.room_servers(room_id)
+		.ready_filter(|server| !self.services.globals.server_is_ours(server))
+}
+
+/// Streams all servers recorded as participating in a room.
+///
+/// Storage and key-decoding failures are skipped. Each server name borrows the
+/// cursor and must be consumed or owned before the stream advances.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_servers<'a>(
 	&'a self,
 	room_id: &'a RoomId,
 ) -> impl Stream<Item = &ServerName> + Send + 'a {
+	self.try_room_servers(room_id).ignore_err()
+}
+
+/// Streams all servers recorded as participating in a room, yielding each
+/// failed read.
+///
+/// A caller that must reach every server, not most of them, stops at the first
+/// error instead of acting on a partial list. Each server name borrows the
+/// cursor and must be consumed or owned before the stream advances.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub fn try_room_servers<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+) -> impl Stream<Item = Result<&'a ServerName>> + Send + 'a {
 	let prefix = (room_id, Interfix);
 	self.db
 		.roomserverids
 		.keys_prefix(&prefix)
-		.ignore_err()
-		.map(|(_, server): (Ignore, &ServerName)| server)
+		.map_ok(|(_, server): (Ignore, &ServerName)| server)
 }
 
+/// Tests whether a server is recorded as participating in a room.
+///
+/// The reverse server-to-room index supplies the answer. Missing rows and
+/// storage failures both return `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn server_in_room<'a>(&'a self, server: &'a ServerName, room_id: &'a RoomId) -> bool {
-	let key = (server, room_id);
-	self.db.serverroomids.qry(&key).await.is_ok()
+	self.server_in_room_result(server, room_id)
+		.await
+		.unwrap_or(false)
 }
 
-/// Returns an iterator of all rooms a server participates in (as far as we
-/// know).
+/// Tests whether a server is recorded as participating in a room.
+///
+/// Missing rows return `false`; storage failures are preserved for callers
+/// whose authority decision depends on the result.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn server_in_room_result<'a>(
+	&'a self,
+	server: &'a ServerName,
+	room_id: &'a RoomId,
+) -> Result<bool> {
+	let key = (server, room_id);
+
+	match self.db.serverroomids.qry(&key).await {
+		| Ok(_) => Ok(true),
+		| Err(error) if error.is_not_found() => Ok(false),
+		| Err(error) => Err(error),
+	}
+}
+
+/// Streams all rooms recorded for a participating server.
+///
+/// Storage and key-decoding failures are skipped. Each room identifier borrows
+/// the cursor and must be consumed or owned before the stream advances.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn server_rooms<'a>(
@@ -174,8 +433,11 @@ pub fn server_rooms<'a>(
 		.map(|(_, room_id): (Ignore, &RoomId)| room_id)
 }
 
-/// Yields every server participating in at least one known room, each name
-/// once, in ascending order.
+/// Streams each server participating in at least one known room.
+///
+/// Adjacent duplicate prefixes are collapsed, yielding server names in
+/// ascending key order. Storage and decoding failures are skipped, and each
+/// item borrows the cursor until its next poll.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn servers(&self) -> impl Stream<Item = &ServerName> + Send + '_ {
@@ -198,7 +460,10 @@ pub fn servers(&self) -> impl Stream<Item = &ServerName> + Send + '_ {
 		.ready_filter_map(identity)
 }
 
-/// Returns true if the server participates in at least one room we know of.
+/// Tests whether a server participates in any known room.
+///
+/// The check stops at the first reverse-index row. Errors skipped by
+/// [`Self::server_rooms`] are indistinguishable from absence.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn server_shares_room(&self, server: &ServerName) -> bool {
@@ -207,7 +472,10 @@ pub async fn server_shares_room(&self, server: &ServerName) -> bool {
 		.await
 }
 
-/// Returns true if server can see user by sharing at least one room.
+/// Tests whether a server shares a joined room with a user.
+///
+/// The check searches rooms recorded for the server for any current user
+/// join. Index errors are treated as absent rows by the underlying helpers.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn server_sees_user(&self, server: &ServerName, user_id: &UserId) -> bool {
@@ -217,7 +485,10 @@ pub async fn server_sees_user(&self, server: &ServerName, user_id: &UserId) -> b
 		.await
 }
 
-/// Returns true if user_a and user_b share at least one room.
+/// Tests whether two users share a currently joined room.
+///
+/// The check consumes only the first intersection result. Storage or decoding
+/// failures skipped by the joined-room streams can produce `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn user_sees_user(&self, user_a: &UserId, user_b: &UserId) -> bool {
@@ -227,7 +498,12 @@ pub async fn user_sees_user(&self, user_a: &UserId, user_b: &UserId) -> bool {
 	get_shared_rooms.next().await.is_some()
 }
 
-/// List the rooms common between two users
+/// Streams rooms in which both users are currently joined.
+///
+/// The two key-ordered joined-room streams are intersected without
+/// materializing either set. Items borrow their source database cursor and are
+/// invalid after the next poll; consume or own each item before advancing. Read
+/// failures are skipped by the source streams.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn get_shared_rooms<'a>(
@@ -241,22 +517,43 @@ pub fn get_shared_rooms<'a>(
 	utils::set::intersection_sorted_stream2(a, b)
 }
 
-/// Returns an iterator of all joined members of a room.
+/// Streams all users currently indexed as joined to a room.
+///
+/// Storage and key-decoding failures are skipped. Each user identifier borrows
+/// the cursor and must be consumed or owned before the stream advances.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_members<'a>(
 	&'a self,
 	room_id: &'a RoomId,
 ) -> impl Stream<Item = &UserId> + Send + 'a {
+	self.room_members_checked(room_id).ignore_err()
+}
+
+/// Streams joined users within the room's exact encoded prefix.
+///
+/// Storage and user-key decoding failures are surfaced as error items rather
+/// than dropped. User IDs borrow the cursor and must be consumed or owned
+/// before advancing it.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub fn room_members_checked<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+) -> impl Stream<Item = Result<&'a UserId>> + Send + 'a {
 	let prefix = (room_id, Interfix);
+
 	self.db
 		.roomuserid_joinedcount
 		.keys_prefix(&prefix)
-		.ignore_err()
-		.map(|(_, user_id): (Ignore, &UserId)| user_id)
+		.map_ok(|(_, user_id): (Ignore, &UserId)| user_id)
 }
 
-/// Returns the number of users which are currently in a room
+/// Returns the stored number of users currently joined to a room.
+///
+/// The aggregate is rebuilt from membership indexes by
+/// [`Self::update_joined_count`]. Missing or malformed count rows return an
+/// error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn room_joined_count(&self, room_id: &RoomId) -> Result<u64> {
@@ -267,7 +564,11 @@ pub async fn room_joined_count(&self, room_id: &RoomId) -> Result<u64> {
 		.deserialized()
 }
 
-/// Returns the number of users which are currently invited to a room
+/// Returns the stored number of users currently invited to a room.
+///
+/// The aggregate is rebuilt from membership indexes by
+/// [`Self::update_joined_count`]. Missing or malformed count rows return an
+/// error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn room_invited_count(&self, room_id: &RoomId) -> Result<u64> {
@@ -278,7 +579,11 @@ pub async fn room_invited_count(&self, room_id: &RoomId) -> Result<u64> {
 		.deserialized()
 }
 
-/// Returns the number of users which are currently knocking upon a room
+/// Returns the stored number of users currently knocking on a room.
+///
+/// The aggregate is rebuilt from membership indexes by
+/// [`Self::update_joined_count`]. Missing or malformed count rows return an
+/// error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn room_knocked_count(&self, room_id: &RoomId) -> Result<u64> {
@@ -289,8 +594,11 @@ pub async fn room_knocked_count(&self, room_id: &RoomId) -> Result<u64> {
 		.deserialized()
 }
 
-/// Returns an iterator of all our local joined users in a room who are
-/// active (not deactivated, not guest)
+/// Streams active local users currently joined to a room.
+///
+/// Local joined users are filtered through the user service, excluding guests
+/// and deactivated accounts. The stream otherwise inherits
+/// [`Self::room_members`]'s cursor lifetime and error policy.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn active_local_users_in_room<'a>(
@@ -301,8 +609,10 @@ pub fn active_local_users_in_room<'a>(
 		.filter(|user| self.services.users.is_active(user))
 }
 
-/// Returns an iterator of all our local users in the room, even if they're
-/// deactivated/guests
+/// Streams all local users currently joined to a room.
+///
+/// Guest and deactivated accounts remain included. The stream otherwise
+/// inherits [`Self::room_members`]'s cursor lifetime and error policy.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn local_users_in_room<'a>(
@@ -313,7 +623,10 @@ pub fn local_users_in_room<'a>(
 		.ready_filter(|user| self.services.globals.user_is_local(user))
 }
 
-/// Returns an iterator of only our users invited to this room.
+/// Streams local users currently invited to a room.
+///
+/// Remote invitees are filtered out by server name. The stream otherwise
+/// inherits [`Self::room_members_invited`]'s cursor lifetime and error policy.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn local_users_invited_to_room<'a>(
@@ -324,7 +637,48 @@ pub fn local_users_invited_to_room<'a>(
 		.ready_filter(|user| self.services.globals.user_is_local(user))
 }
 
-/// Returns an iterator over all User IDs who ever joined a room.
+/// Tests whether local memberships permit pruning a room.
+///
+/// Joins, invites, and knocks always protect the room. When required,
+/// departures protect it until forgotten; read failures propagate.
+/// Callers must hold the room state lock through this check and deletion.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub async fn can_prune_room(&self, room_id: &RoomId, require_forgotten: bool) -> Result<bool> {
+	let prefix = (room_id, Interfix);
+	let occupied = [
+		&self.db.roomuserid_joinedcount,
+		&self.db.roomuserid_invitecount,
+		&self.db.roomuserid_knockedcount,
+	]
+	.into_iter()
+	.stream()
+	.flat_map(|map| map.keys_prefix(&prefix))
+	.try_any(|(_, user): (Ignore, &UserId)| ready(self.services.globals.user_is_local(user)))
+	.await?;
+
+	if occupied || !require_forgotten {
+		return Ok(!occupied);
+	}
+
+	self.db
+		.roomuserid_leftcount
+		.keys_prefix(&prefix)
+		.try_filter(|(_, user): &(Ignore, &UserId)| {
+			ready(self.services.globals.user_is_local(user))
+		})
+		.and_then(async |(_, user)| self.is_forgotten(user, room_id).await)
+		.try_all(ready)
+		.await
+}
+
+/// Streams user identifiers from the once-joined index under a room prefix.
+///
+/// Once-joined rows are currently written with user-first keys, while this
+/// accessor probes a room-first prefix, so the stored layout can yield no
+/// matches. Yielded user identifiers borrow the database cursor and are invalid
+/// after the next poll; consume or own each item before advancing. Storage and
+/// decoding failures are skipped.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_useroncejoined<'a>(
@@ -339,7 +693,10 @@ pub fn room_useroncejoined<'a>(
 		.map(|(_, user_id): (Ignore, &UserId)| user_id)
 }
 
-/// Returns an iterator over all invited members of a room.
+/// Streams all users currently indexed as invited to a room.
+///
+/// Storage and key-decoding failures are skipped. Each user identifier borrows
+/// the cursor and must be consumed or owned before the stream advances.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_members_invited<'a>(
@@ -354,7 +711,10 @@ pub fn room_members_invited<'a>(
 		.map(|(_, user_id): (Ignore, &UserId)| user_id)
 }
 
-/// Returns an iterator over all knocked members of a room.
+/// Streams all users currently indexed as knocking on a room.
+///
+/// Storage and key-decoding failures are skipped. Each user identifier borrows
+/// the cursor and must be consumed or owned before the stream advances.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_members_knocked<'a>(
@@ -369,6 +729,10 @@ pub fn room_members_knocked<'a>(
 		.map(|(_, user_id): (Ignore, &UserId)| user_id)
 }
 
+/// Returns the stream position last recorded for a user's current invite.
+///
+/// Each invite event or forced replay rewrites it. Missing rows and malformed
+/// counts return an error; the optional event ID tail is ignored.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn get_invite_count(&self, room_id: &RoomId, user_id: &UserId) -> Result<u64> {
@@ -378,8 +742,42 @@ pub async fn get_invite_count(&self, room_id: &RoomId, user_id: &UserId) -> Resu
 		.qry(&key)
 		.await
 		.deserialized()
+		.map(|(count, _): (u64, IgnoreAll)| count)
 }
 
+/// Returns the event ID recorded for a user's current invite.
+///
+/// Legacy rows have no ID. Missing rows and malformed values return an error.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn get_invite_event(
+	&self,
+	room_id: &RoomId,
+	user_id: &UserId,
+) -> Result<Option<OwnedEventId>> {
+	let key = (room_id, user_id);
+	let value = self.db.roomuserid_invitecount.qry(&key).await?;
+	let tail = value
+		.get(size_of::<u64>()..)
+		.ok_or_else(|| err!(Database("Invalid invite count prefix")))?;
+
+	// The generic codec checks framing and full consumption only in debug.
+	if let Some((&separator, event_id)) = tail.split_first()
+		&& (separator != SEP || event_id.contains(&SEP))
+	{
+		return Err!(Database("Invalid invite event tail framing"));
+	}
+
+	value
+		.deserialized()
+		.map(|(_, event_id): (u64, Option<OwnedEventId>)| event_id)
+}
+
+/// Returns the stream position last recorded for a user's current knock.
+///
+/// Each knock event for the user rewrites it, as does a forced state replay,
+/// so it neither counts knocks nor marks the first. Missing or malformed index
+/// rows return an error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn get_knock_count(&self, room_id: &RoomId, user_id: &UserId) -> Result<u64> {
@@ -391,10 +789,33 @@ pub async fn get_knock_count(&self, room_id: &RoomId, user_id: &UserId) -> Resul
 		.deserialized()
 }
 
+/// Returns the stream position of a retained leave or ban.
+///
+/// Forgotten rooms return a missing-row error even though their departure
+/// position survives for incremental sync. Storage and decoding failures are
+/// propagated.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn get_left_count(&self, room_id: &RoomId, user_id: &UserId) -> Result<u64> {
+	let count = self.get_departure_count(room_id, user_id).await?;
+
+	if self.is_forgotten(user_id, room_id).await? {
+		return Err!(Request(NotFound("Room has been forgotten")));
+	}
+
+	Ok(count)
+}
+
+/// Returns the stream position of a current departure, including forgotten rooms.
+///
+/// Incremental sync uses this position to deliver pending departures.
+/// Forgotten departures retain their original position across state replay;
+/// missing or malformed count rows return an error.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn get_departure_count(&self, room_id: &RoomId, user_id: &UserId) -> Result<u64> {
 	let key = (room_id, user_id);
+
 	self.db
 		.roomuserid_leftcount
 		.qry(&key)
@@ -402,18 +823,54 @@ pub async fn get_left_count(&self, room_id: &RoomId, user_id: &UserId) -> Result
 		.deserialized()
 }
 
+/// Tests whether a user's departure carries the forgotten marker.
+///
+/// Only the complete canonical marker matches; legacy state values do not.
+/// Missing rows return false and storage failures propagate.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn is_forgotten(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+	let key = (user_id, room_id);
+
+	self.db
+		.userroomid_leftstate
+		.qry(&key)
+		.await
+		.optional()
+		.map(|state| state.is_some_and(|state| state.as_ref().eq(FORGOTTEN_STATE)))
+}
+
+/// Returns the stream position last recorded for a user's current join.
+///
+/// Every join and every forced state replay records it, except an appended
+/// profile change over a position no later than the join it replaces, which
+/// keeps that position. Federation ingest replays each accepted member event
+/// before appending it, so a remote user's accepted profile change still moves
+/// their position. A join recorded before positions were stored holds an empty value
+/// that reads as zero, and the next join rewrites it, as it does a malformed
+/// row. Missing or malformed rows return an error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn get_joined_count(&self, room_id: &RoomId, user_id: &UserId) -> Result<u64> {
 	let key = (room_id, user_id);
+
 	self.db
 		.roomuserid_joinedcount
 		.qry(&key)
 		.await
-		.deserialized()
+		.and_then(|value| {
+			value
+				.is_empty()
+				.map_or_else(|| value.deserialized(), || Ok(0))
+		})
 }
 
-/// Returns an iterator over all memberships for a user.
+/// Streams every cached membership category for a user.
+///
+/// Join, leave, invite, and knock indexes are combined without a global
+/// ordering guarantee. Yielded room identifiers borrow their source database
+/// cursor and are invalid after the next poll; consume or own each item before
+/// advancing. Source-stream errors are skipped.
 #[implement(Service)]
 #[inline]
 pub fn all_user_memberships<'a>(
@@ -423,7 +880,13 @@ pub fn all_user_memberships<'a>(
 	self.user_memberships(user_id, None)
 }
 
-/// Returns an iterator over all specified memberships for a user.
+/// Streams selected cached membership categories for a user.
+///
+/// A missing mask selects join, leave, invite, and knock; an empty mask selects
+/// none. Category streams are interleaved without a global ordering guarantee,
+/// and their storage errors are skipped. Yielded room identifiers borrow their
+/// source database cursor and are invalid after the next poll; consume or own
+/// each item before advancing.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn user_memberships<'a>(
@@ -431,105 +894,173 @@ pub fn user_memberships<'a>(
 	user_id: &'a UserId,
 	mask: Option<&[MembershipState]>,
 ) -> impl Stream<Item = (MembershipState, &RoomId)> + Send + 'a {
-	use MembershipState::*;
-	use futures::stream::select;
-
 	let joined = mask
-		.is_none_or(|mask| mask.contains(&Join))
-		.then_async(|| {
+		.is_none_or(|mask| mask.contains(&MembershipState::Join))
+		.then(|| {
 			self.rooms_joined(user_id)
-				.map(|room_id| (Join, room_id))
-				.boxed()
-				.into_future()
-		});
+				.map(|room_id| (MembershipState::Join, room_id))
+				.left_stream()
+		})
+		.unwrap_or_else(|| empty().right_stream());
 
 	let invited = mask
-		.is_none_or(|mask| mask.contains(&Invite))
-		.then_async(|| {
+		.is_none_or(|mask| mask.contains(&MembershipState::Invite))
+		.then(|| {
 			self.rooms_invited(user_id)
-				.map(|room_id| (Invite, room_id))
-				.boxed()
-				.into_future()
-		});
+				.map(|room_id| (MembershipState::Invite, room_id))
+				.left_stream()
+		})
+		.unwrap_or_else(|| empty().right_stream());
 
 	let knocked = mask
-		.is_none_or(|mask| mask.contains(&Knock))
-		.then_async(|| {
+		.is_none_or(|mask| mask.contains(&MembershipState::Knock))
+		.then(|| {
 			self.rooms_knocked(user_id)
-				.map(|room_id| (Knock, room_id))
-				.boxed()
-				.into_future()
-		});
+				.map(|room_id| (MembershipState::Knock, room_id))
+				.left_stream()
+		})
+		.unwrap_or_else(|| empty().right_stream());
 
 	let left = mask
-		.is_none_or(|mask| mask.contains(&Leave))
-		.then_async(|| {
+		.is_none_or(|mask| mask.contains(&MembershipState::Leave))
+		.then(|| {
 			self.rooms_left(user_id)
-				.map(|room_id| (Leave, room_id))
-				.boxed()
-				.into_future()
-		});
+				.map(|room_id| (MembershipState::Leave, room_id))
+				.left_stream()
+		})
+		.unwrap_or_else(|| empty().right_stream());
 
-	select(
-		select(joined.stream(), left.stream()),
-		select(invited.stream(), knocked.stream()),
-	)
+	select(select(joined, left), select(invited, knocked))
 }
 
-/// Returns an iterator over all rooms this user joined.
+/// Streams rooms in which a user is currently indexed as joined.
+///
+/// Only the user's exact encoded prefix is scanned. Storage and
+/// decoding failures are skipped, and each room identifier borrows the cursor
+/// until its next poll.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_joined<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = &RoomId> + Send + 'a {
+	let prefix = (user_id, Interfix);
 	self.db
 		.userroomid_joinedcount
-		.keys_raw_prefix(user_id)
+		.keys_prefix(&prefix)
 		.ignore_err()
 		.map(|(_, room_id): (Ignore, &RoomId)| room_id)
 }
 
-/// Returns an iterator over all rooms a user was invited to.
+/// Streams joined rooms within the user's exact encoded prefix.
+///
+/// Storage and room-key decoding failures are surfaced as error items rather
+/// than dropped. Room IDs borrow the cursor and must be consumed or owned
+/// before advancing it.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub fn rooms_joined_checked<'a>(
+	&'a self,
+	user_id: &'a UserId,
+) -> impl Stream<Item = Result<&'a RoomId>> + Send + 'a {
+	let prefix = (user_id, Interfix);
+
+	self.db
+		.userroomid_joinedcount
+		.keys_prefix(&prefix)
+		.map_ok(|(_, room_id): (Ignore, &RoomId)| room_id)
+}
+
+/// Streams rooms in which a user is currently indexed as invited.
+///
+/// Only the user's exact encoded prefix is scanned. Storage and
+/// decoding failures are skipped, and each room identifier borrows the cursor
+/// until its next poll.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_invited<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = &RoomId> + Send + 'a {
+	let prefix = (user_id, Interfix);
 	self.db
 		.userroomid_invitestate
-		.keys_raw_prefix(user_id)
+		.keys_prefix(&prefix)
 		.ignore_err()
 		.map(|(_, room_id): (Ignore, &RoomId)| room_id)
 }
 
-/// Returns an iterator over all rooms a user is currently knocking.
+/// Streams rooms in which a user is currently indexed as knocking.
+///
+/// Only the user's exact encoded prefix is scanned. Storage and
+/// decoding failures are skipped, and each room identifier borrows the cursor
+/// until its next poll.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_knocked<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = &RoomId> + Send + 'a {
+	let prefix = (user_id, Interfix);
 	self.db
 		.userroomid_knockedstate
-		.keys_raw_prefix(user_id)
+		.keys_prefix(&prefix)
 		.ignore_err()
 		.map(|(_, room_id): (Ignore, &RoomId)| room_id)
 }
 
-/// Returns an iterator over all rooms a user left.
+/// Streams rooms for which a user's leave state is retained.
+///
+/// Forgotten rooms are filtered by their marker value. Storage and
+/// decoding failures are skipped, and each room identifier borrows the cursor
+/// until its next poll.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_left<'a>(&'a self, user_id: &'a UserId) -> impl Stream<Item = &RoomId> + Send + 'a {
+	self.retained_left_rows(user_id).map(at!(0))
+}
+
+#[implement(Service)]
+fn retained_left_rows<'a>(
+	&'a self,
+	user_id: &'a UserId,
+) -> impl Stream<Item = (&RoomId, &[u8])> + Send + 'a {
+	let prefix = (user_id, Interfix);
+
 	self.db
 		.userroomid_leftstate
-		.keys_raw_prefix(user_id)
+		.stream_prefix_raw(&prefix)
+		.ignore_err()
+		.ready_filter(|(_, state)| *state != FORGOTTEN_STATE)
+		.map(|(key, state)| {
+			deserialize_from_slice(key).map(|(_, room_id): (Ignore, &RoomId)| (room_id, state))
+		})
+		.ignore_err()
+}
+
+/// Streams rooms with departure evidence, including forgotten rooms.
+///
+/// Incremental sync checks each room's departure position before emitting it.
+/// Identifiers borrow the cursor until its next poll; storage and key-decoding
+/// failures are skipped.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub fn rooms_departed<'a>(
+	&'a self,
+	user_id: &'a UserId,
+) -> impl Stream<Item = &RoomId> + Send + 'a {
+	let prefix = (user_id, Interfix);
+	self.db
+		.userroomid_leftstate
+		.keys_prefix(&prefix)
 		.ignore_err()
 		.map(|(_, room_id): (Ignore, &RoomId)| room_id)
 }
 
-/// Returns an iterator over all rooms a user was invited to.
+/// Streams stored stripped state for a user's current invitations.
+///
+/// Each item owns its room identifier and decoded state vector. Storage,
+/// key-decoding, and state-deserialization failures are skipped.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_invited_state<'a>(
@@ -549,7 +1080,11 @@ pub fn rooms_invited_state<'a>(
 		.ignore_err()
 }
 
-/// Returns an iterator over all rooms a user is currently knocking.
+/// Streams stored stripped state for a user's current knocks.
+///
+/// Each item owns its room identifier and decoded state vector, read as
+/// [`Self::knock_state`] reads it. Storage, key-decoding, and
+/// state-deserialization failures are skipped.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub fn rooms_knocked_state<'a>(
@@ -567,24 +1102,26 @@ pub fn rooms_knocked_state<'a>(
 		.map(|((_, room_id), state): KeyVal<'_>| (room_id.to_owned(), state))
 		.map(|(room_id, state)| Ok((room_id, state.deserialize_as_unchecked()?)))
 		.ignore_err()
+		.map(move |(room_id, state)| (room_id, without_superseded_membership(state, user_id)))
 }
 
-/// Returns an iterator over all rooms a user left.
+/// Streams stored state for rooms a user has left but not forgotten.
+///
+/// Both native state arrays and compatible single-event rows are accepted.
+/// Storage and key-decoding failures are skipped, while unusable state values
+/// yield an empty event vector for their room.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn rooms_left_state<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = SyncStateEventItem> + Send + 'a {
-	type KeyVal<'a> = (Key<'a>, Raw<Vec<Raw<AnySyncStateEvent>>>);
-	type Key<'a> = (&'a UserId, &'a RoomId);
-
-	let prefix = (user_id, Interfix);
-	self.db
-		.userroomid_leftstate
-		.stream_prefix(&prefix)
+	self.retained_left_rows(user_id)
+		.map(|(room_id, state)| {
+			deserialize_from_slice(state)
+				.map(|state: Raw<Vec<AnySyncStateEvent>>| (room_id.to_owned(), state))
+		})
 		.ignore_err()
-		.map(|((_, room_id), state): KeyVal<'_>| (room_id.to_owned(), state))
 		.map(|(room_id, state)| {
 			let state = state_events(&room_id, &state);
 
@@ -592,6 +1129,10 @@ pub fn rooms_left_state<'a>(
 		})
 }
 
+/// Returns the stripped state stored for a user's current invitation.
+///
+/// The value is decoded as an array of stripped state events. Missing rows,
+/// storage failures, and malformed state return an error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn invite_state(
@@ -610,6 +1151,29 @@ pub async fn invite_state(
 		})
 }
 
+/// Whether the user's stored invite carries any stripped state.
+///
+/// The row is probed raw rather than decoded through [`Self::invite_state`], so
+/// no stripped state is materialized to answer it. A failed read is an error
+/// rather than an absent row.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn has_invite_state(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+	let key = (user_id, room_id);
+
+	self.db
+		.userroomid_invitestate
+		.qry(&key)
+		.await
+		.optional()
+		.map(|state| state.is_some_and(|state| state.len() > EMPTY_INVITE_STATE.len()))
+}
+
+/// Returns the stripped state stored for a user's current knock.
+///
+/// The value is decoded as an array of stripped state events, keeping only the
+/// last of the user's own member events, which is the knock. Missing rows,
+/// storage failures, and malformed state return an error.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn knock_state(
@@ -618,6 +1182,7 @@ pub async fn knock_state(
 	room_id: &RoomId,
 ) -> Result<Vec<Raw<AnyStrippedStateEvent>>> {
 	let key = (user_id, room_id);
+
 	self.db
 		.userroomid_knockedstate
 		.qry(&key)
@@ -626,8 +1191,35 @@ pub async fn knock_state(
 		.and_then(|val: Raw<Vec<AnyStrippedStateEvent>>| {
 			val.deserialize_as_unchecked().map_err(Into::into)
 		})
+		.map(|state| without_superseded_membership(state, user_id))
 }
 
+/// Drops all but the last of the user's member events from a knock summary.
+///
+/// A summary stored by an earlier version can carry the user's superseded
+/// membership ahead of the knock, and a client reads the first one it finds.
+fn without_superseded_membership(state: StrippedState, user_id: &UserId) -> StrippedState {
+	let own_member = |event: &Raw<AnyStrippedStateEvent>| {
+		let field = |key| event.get_field::<&str>(key).ok().flatten();
+
+		field("type") == Some("m.room.member") && field("state_key") == Some(user_id.as_str())
+	};
+
+	let last = state.iter().rposition(own_member);
+
+	state
+		.into_iter()
+		.enumerate()
+		.filter(|(i, event)| Some(*i) == last || !own_member(event))
+		.map(at!(1))
+		.collect()
+}
+
+/// Returns the cached state for a room a user has left.
+///
+/// Native state arrays and compatible single-event rows are normalized into
+/// one vector. Forgotten, missing or unreadable rows return an error. An
+/// unusable stored JSON shape is logged and becomes an empty vector.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn left_state(
@@ -640,10 +1232,23 @@ pub async fn left_state(
 		.userroomid_leftstate
 		.qry(&key)
 		.await
+		.and_then(|state| {
+			if state.as_ref().eq(FORGOTTEN_STATE) {
+				return Err!(Request(NotFound("Room has been forgotten")));
+			}
+
+			Ok(state)
+		})
 		.deserialized()
 		.map(|state: Raw<Vec<AnyStrippedStateEvent>>| state_events(room_id, &state))
 }
 
+/// Infers a user's cached membership state for one room.
+///
+/// Current indexes take precedence in join, leave, knock, then invite order.
+/// When none exists, a once-joined marker is reported as `Ban`; no marker
+/// returns `None`. Read failures from the boolean probes are treated as
+/// absence.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn user_membership(
@@ -670,6 +1275,10 @@ pub async fn user_membership(
 	}
 }
 
+/// Tests whether a user has ever been marked as joined to a room.
+///
+/// The durable marker survives later membership transitions and explicit
+/// forget operations. Missing rows and storage failures both return `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub async fn once_joined(&self, user_id: &UserId, room_id: &RoomId) -> bool {
@@ -677,16 +1286,73 @@ pub async fn once_joined(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 	self.db.roomuseroncejoinedids.contains(&key).await
 }
 
+/// Tests whether a user has ever been marked as joined to a room.
+///
+/// A missing row returns `false`; any other read error propagates.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn try_once_joined(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+	let key = (user_id, room_id);
+
+	self.db
+		.roomuseroncejoinedids
+		.try_contains(&key)
+		.await
+}
+
+/// Tests whether a user is currently joined to any of the given rooms.
+///
+/// The rooms are probed concurrently and the first joined room decides the
+/// answer; an empty set of rooms answers `false`. A probe that fails counts
+/// as not joined, as it does for [`Self::is_joined`].
+#[implement(Service)]
+#[tracing::instrument(skip(self, room_ids), level = "trace")]
+pub async fn is_joined_any<'a, Rooms>(&self, user_id: &UserId, room_ids: Rooms) -> bool
+where
+	Rooms: IntoIterator<Item = &'a RoomId> + Send,
+	Rooms::IntoIter: Send,
+{
+	room_ids
+		.into_iter()
+		.stream()
+		.broad_any(|room_id| self.is_joined(user_id, room_id))
+		.await
+}
+
+/// Tests whether a user is currently indexed as joined to a room.
+///
+/// The user-to-room join index supplies the answer. Missing rows and storage
+/// failures both return `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn is_joined<'a>(&'a self, user_id: &'a UserId, room_id: &'a RoomId) -> bool {
 	let key = (user_id, room_id);
+
 	self.db
 		.userroomid_joinedcount
 		.contains(&key)
 		.await
 }
 
+/// Tests whether a user is indexed as joined to a room, returning a failed read
+/// as an error.
+///
+/// Only a missing row returns `false`.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn try_is_joined(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+	let key = (user_id, room_id);
+
+	self.db
+		.userroomid_joinedcount
+		.try_contains(&key)
+		.await
+}
+
+/// Tests whether a user is currently indexed as knocking on a room.
+///
+/// The stored knock-state row supplies the answer. Missing rows and storage
+/// failures both return `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn is_knocked<'a>(&'a self, user_id: &'a UserId, room_id: &'a RoomId) -> bool {
@@ -697,23 +1363,60 @@ pub async fn is_knocked<'a>(&'a self, user_id: &'a UserId, room_id: &'a RoomId) 
 		.await
 }
 
+/// Tests whether a user is currently indexed as invited to a room.
+///
+/// The stored invite-state row supplies the answer. Missing rows and storage
+/// failures both return `false`.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn is_invited(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 	let key = (user_id, room_id);
+
 	self.db
 		.userroomid_invitestate
 		.contains(&key)
 		.await
 }
 
+/// Tests whether a user is indexed as invited to a room, returning a failed read
+/// as an error.
+///
+/// Only a missing row returns `false`.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+pub async fn try_is_invited(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+	let key = (user_id, room_id);
+
+	self.db
+		.userroomid_invitestate
+		.try_contains(&key)
+		.await
+}
+
+/// Tests whether a user's leave state is currently retained for a room.
+///
+/// Explicitly forgotten rooms carry a marker and return `false`. Missing rows and
+/// storage failures are otherwise indistinguishable.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn is_left(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 	let key = (user_id, room_id);
-	self.db.userroomid_leftstate.contains(&key).await
+
+	self.db
+		.userroomid_leftstate
+		.qry(&key)
+		.await
+		.is_ok_and(|state| state.as_ref().ne(FORGOTTEN_STATE))
 }
 
+/// Deletes a room's aggregate and paired membership indexes.
+///
+/// Aggregate rows and every paired index row found during enumeration are
+/// deleted in one database transaction. Local users' leave rows survive unless
+/// `force` is true, while remote leave rows are always removed. Once-joined
+/// markers and appservice membership-cache entries are untouched. Storage
+/// errors encountered during enumeration are skipped and can leave index rows
+/// behind.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "trace")]
 pub async fn delete_room_join_counts(&self, room_id: &RoomId, force: bool) -> Result {
@@ -811,11 +1514,11 @@ pub async fn delete_room_join_counts(&self, room_id: &RoomId, force: bool) -> Re
 	Ok(())
 }
 
-/// A sibling conduwuit-lineage server writes the leave event itself into this
-/// column rather than the array of state events written here, and a database
-/// imported from one keeps those rows as it wrote them. Both shapes are read,
-/// neither is rewritten, and the origin writes its own shape again on a swap
-/// back, so this column is not guaranteed to hold one format on disk.
+/// Normalizes either supported cached leave-state representation.
+///
+/// Imported databases can contain one leave event where this service writes an
+/// array of state events. Both shapes are read without rewriting the row, and
+/// malformed values are logged before producing an empty vector.
 fn state_events<T, U>(room_id: &RoomId, state: &Raw<T>) -> Vec<U>
 where
 	U: DeserializeOwned + From<Owned<Pdu>>,

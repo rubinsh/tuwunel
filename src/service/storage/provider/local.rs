@@ -1,3 +1,9 @@
+//! Local-filesystem storage-provider construction.
+//!
+//! A configured directory is wrapped by the common provider interface. Empty
+//! base paths disable the provider, while optional directory creation happens
+//! before the backend is initialized.
+
 use std::{fs, sync::Arc};
 
 use object_store::local::LocalFileSystem;
@@ -9,14 +15,17 @@ use tuwunel_core::{
 
 use super::Provider;
 
+/// Builds an enabled local-filesystem provider.
+///
+/// An empty base path returns `None`. When requested, the directory is created
+/// before the backend is configured with its cleanup policy.
 #[tracing::instrument(name = "new", level = "info", skip_all, err)]
 pub(in super::super) fn new(
-	args: &crate::Args<'_>,
+	_args: &crate::Args<'_>,
 	name: &str,
 	config: &StorageProviderLocal,
 ) -> Result<Option<(String, Arc<Provider>)>> {
-	// Fail successfully if this provider is disabled by the configuration..
-	if config.base_path.is_empty() {
+	if !config.is_enabled() {
 		debug!(?name, "'base_path' is not set. This configuration will be skipped");
 		return Ok(None);
 	}
@@ -48,8 +57,8 @@ pub(in super::super) fn new(
 		base_path: None, // LocalFileSystem computes base_path internally
 		config: StorageProvider::local(config.clone()),
 		startup_check: config.startup_check,
-		services: args.services.clone(),
 		provider: Box::new(provider),
+		#[cfg(any(feature = "gcs_storage", feature = "s3_storage"))]
 		signer: None,
 	};
 

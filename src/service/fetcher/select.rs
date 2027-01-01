@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, future::Either, stream::empty};
+use futures::{Stream, StreamExt, stream::empty};
 use ruma::{EventId, OwnedServerName, RoomId, ServerName};
 use tuwunel_core::{
 	arrayvec::ArrayVec,
@@ -25,14 +25,24 @@ use crate::{
 /// fan-out per missing event.
 const ROUTE_FANOUT: usize = 5;
 
-/// Candidate enumeration seam. The production impl derives the server pool from
-/// room state; tests substitute a fixed list.
+/// Abstracts candidate enumeration for a federation fetch.
+///
+/// The production implementation derives the server pool from room state while
+/// tests substitute a fixed list.
 #[async_trait]
 pub(super) trait Select: Send + Sync {
+	/// Returns ranked, eligible servers for the supplied fetch options.
+	///
+	/// Implementations may use an explicit override or derive candidates from
+	/// room membership and routing hints.
 	async fn candidates(&self, opts: &Opts) -> Candidates;
 }
 
+/// Selects candidate servers from room state and federation routing data.
+///
+/// Self and explicitly forbidden servers are removed before peer-status ranking.
 pub(super) struct RoomCandidates {
+	/// Services used for room membership and federation ranking queries.
 	pub(super) services: Arc<OnceServices>,
 }
 
@@ -65,8 +75,11 @@ impl Select for RoomCandidates {
 		.map(ToOwned::to_owned);
 
 		let popular = match opts.room_id.as_deref() {
-			| None => Either::Right(empty::<OwnedServerName>()),
-			| Some(room_id) => Either::Left(self.route_by_popularity(room_id).await),
+			| None => empty::<OwnedServerName>().right_stream(),
+			| Some(room_id) => self
+				.route_by_popularity(room_id)
+				.await
+				.left_stream(),
 		};
 
 		let eligible = opts
@@ -162,15 +175,15 @@ async fn route_by_popularity<'a>(
 		.await;
 
 	if sampled.is_empty() {
-		return Either::Right(
-			self.services
-				.state_cache
-				.room_servers(room_id)
-				.map(ToOwned::to_owned),
-		);
+		return self
+			.services
+			.state_cache
+			.room_servers(room_id)
+			.map(ToOwned::to_owned)
+			.right_stream();
 	}
 
-	Either::Left(sampled.into_iter().stream())
+	sampled.into_iter().stream().left_stream()
 }
 
 /// Uniform-random window over the participating-server cursor: count, skip

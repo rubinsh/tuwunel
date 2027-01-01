@@ -1,54 +1,22 @@
 #![cfg(test)]
 
-use std::{env::var, fs::remove_dir_all, path::PathBuf, process::id as process_id};
-
-use futures::{StreamExt, pin_mut};
-use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
+use futures::TryStreamExt;
 use tuwunel_core::{
 	Err, Result,
 	ruma::{OwnedEventId, event_id},
-	utils::stream::ReadyExt,
 };
 use tuwunel_service::Services;
 
+use self::maintain::maintain;
+
+#[path = "fixture/maintain.rs"]
+mod maintain;
+
 const OCCURRENCES: usize = 8;
-
-struct DatabasePath(PathBuf);
-
-impl Drop for DatabasePath {
-	fn drop(&mut self) { remove_dir_all(&self.0).ok(); }
-}
 
 #[test]
 fn batch_duplicates_share_one_shorteventid() -> Result {
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path = DatabasePath(
-		PathBuf::from(root).join(format!("tuwunel-short-id-allocation-{}", process_id())),
-	);
-
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-	args.maintenance = true;
-	args.option
-		.push(format!("database_path={:?}", db_path.0));
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-	let result = runtime.block_on(async {
-		let services = async_start(&server).await?;
-		let outcome = exercise(&services).await;
-		let shutdown = server.server.shutdown();
-
-		drop(services);
-
-		let run = async_run(&server).await;
-		let stop = async_stop(&server).await;
-
-		outcome.and(shutdown).and(run).and(stop)
-	});
-
-	drop(runtime);
-
-	result
+	maintain("short-id-allocation", [], exercise)
 }
 
 async fn exercise(services: &Services) -> Result {
@@ -56,23 +24,23 @@ async fn exercise(services: &Services) -> Result {
 	// a repeated event misses the batched lookup on every occurrence
 	let batch = [event_id; OCCURRENCES];
 
-	let shorts = services
+	let shorts: Vec<_> = services
 		.short
-		.multi_get_or_create_shorteventid(batch.iter().copied());
+		.multi_get_or_create_shorteventid(batch.iter().copied())
+		.try_collect()
+		.await?;
 
-	pin_mut!(shorts);
-
-	let Some(first) = shorts.next().await else {
+	let Some(first) = shorts.first() else {
 		return Err!("batch yielded no short ids");
 	};
 
-	if shorts.ready_any(|short| short.ne(&first)).await {
+	if shorts.iter().any(|short| short != first) {
 		return Err!("one event id took more than one short id within a batch");
 	}
 
 	let resolved: OwnedEventId = services
 		.short
-		.get_eventid_from_short(first)
+		.get_eventid_from_short(*first)
 		.await?;
 
 	if resolved != event_id {

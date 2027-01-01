@@ -21,18 +21,18 @@ use tuwunel_core::{
 };
 use tuwunel_service::{
 	Services,
-	media::{CACHE_CONTROL_IMMUTABLE, CORP_CROSS_ORIGIN, Dim, MXC_LENGTH, Media},
+	media::{Animate, CACHE_CONTROL_IMMUTABLE, CORP_CROSS_ORIGIN, Dim, MXC_LENGTH, Media},
 };
 
-use crate::{ClientIp, Ruma};
+use crate::{ClientIp, Ruma, RumaInline};
 
 /// # `GET /_matrix/client/v1/media/config`
 pub(crate) async fn get_media_config_route(
 	State(services): State<crate::State>,
-	_body: Ruma<get_media_config::v1::Request>,
+	_body: RumaInline<get_media_config::v1::Request>,
 ) -> Result<get_media_config::v1::Response> {
 	Ok(get_media_config::v1::Response {
-		upload_size: ruma_from_usize(services.server.config.max_request_size),
+		upload_size: Some(ruma_from_usize(services.server.config.http.max_request_size)),
 	})
 }
 
@@ -54,6 +54,8 @@ pub(crate) async fn create_content_route(
 	body: Ruma<create_content::v3::Request>,
 ) -> Result<create_content::v3::Response> {
 	let user = body.sender_user();
+
+	services.media.check_upload_space().await?;
 
 	let filename = body.filename.as_deref();
 	let content_type = body.content_type.as_deref();
@@ -100,9 +102,11 @@ pub(crate) async fn create_mxc_uri_route(
 		services
 			.server
 			.config
-			.media_create_unused_expiration_time
+			.media
+			.create_unused_expiration_time
 			.saturating_mul(1000),
 	);
+
 	services
 		.media
 		.create_pending(&mxc, user, unused_expires_at)
@@ -129,6 +133,9 @@ pub(crate) async fn create_content_async_route(
 	body: Ruma<create_content_async::v3::Request>,
 ) -> Result<create_content_async::v3::Response> {
 	let user = body.sender_user();
+
+	services.media.check_upload_space().await?;
+
 	let mxc = Mxc {
 		server_name: &body.server_name,
 		media_id: &body.media_id,
@@ -158,11 +165,12 @@ pub(crate) async fn create_content_async_route(
 pub(crate) async fn get_content_thumbnail_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_content_thumbnail::v1::Request>,
+	body: RumaInline<get_content_thumbnail::v1::Request>,
 ) -> Result<get_content_thumbnail::v1::Response> {
 	let user = body.sender_user();
 
 	let dim = Dim::from_ruma(body.width, body.height, body.method.clone())?;
+	let animate = Animate::from(body.animated);
 	let mxc = Mxc {
 		server_name: &body.server_name,
 		media_id: &body.media_id,
@@ -172,7 +180,7 @@ pub(crate) async fn get_content_thumbnail_route(
 		content,
 		content_type,
 		content_disposition,
-	} = fetch_thumbnail(&services, &mxc, user, body.timeout_ms, &dim).await?;
+	} = fetch_thumbnail(&services, &mxc, user, body.timeout_ms, &dim, animate).await?;
 
 	Ok(get_content_thumbnail::v1::Response {
 		file: content,
@@ -195,7 +203,7 @@ pub(crate) async fn get_content_thumbnail_route(
 pub(crate) async fn get_content_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_content::v1::Request>,
+	body: RumaInline<get_content::v1::Request>,
 ) -> Result<get_content::v1::Response> {
 	let mxc = Mxc {
 		server_name: &body.server_name,
@@ -229,7 +237,7 @@ pub(crate) async fn get_content_route(
 pub(crate) async fn get_content_as_filename_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_content_as_filename::v1::Request>,
+	body: RumaInline<get_content_as_filename::v1::Request>,
 ) -> Result<get_content_as_filename::v1::Response> {
 	let mxc = Mxc {
 		server_name: &body.server_name,
@@ -263,7 +271,7 @@ pub(crate) async fn get_content_as_filename_route(
 pub(crate) async fn get_media_preview_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<get_media_preview::v1::Request>,
+	body: RumaInline<get_media_preview::v1::Request>,
 ) -> Result<get_media_preview::v1::Response> {
 	let sender_user = body.sender_user();
 
@@ -305,6 +313,7 @@ async fn fetch_thumbnail(
 	user: &UserId,
 	timeout_ms: Duration,
 	dim: &Dim,
+	animate: Animate,
 ) -> Result<Media> {
 	let Media {
 		content,
@@ -312,7 +321,7 @@ async fn fetch_thumbnail(
 		content_disposition,
 	} = services
 		.media
-		.get_or_fetch_thumbnail(mxc, dim, timeout_ms, user)
+		.get_or_fetch_thumbnail(mxc, dim, animate, timeout_ms, user)
 		.await?;
 
 	let content_disposition = Some(make_content_disposition(

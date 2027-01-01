@@ -6,8 +6,10 @@
 
 pub mod arrayvec;
 pub mod bool;
+pub mod budget;
 pub mod bytes;
 pub mod content_disposition;
+pub mod cookie;
 pub mod debug;
 pub mod defer;
 pub mod future;
@@ -15,6 +17,7 @@ pub mod hash;
 pub mod html;
 pub mod json;
 pub mod math;
+pub mod mutex;
 pub mod mutex_map;
 pub mod option;
 pub mod rand;
@@ -30,19 +33,22 @@ pub mod time;
 pub mod two_phase_counter;
 pub mod unhandled;
 pub mod url;
+pub mod webpush;
 
 pub use ::ctor::ctor;
 pub use ::dtor::dtor;
-pub use ::tuwunel_macros::{async_noinline, implement};
+pub use ::tuwunel_macros::{boxed, implement};
 
 pub use self::{
 	arrayvec::ArrayVecExt,
 	bool::BoolExt,
+	budget::budget,
 	bytes::{increment, u64_from_bytes, u64_from_u8},
 	debug::slice_truncated as debug_slice_truncated,
 	future::{BoolExt as FutureBoolExt, OptionStream, TryExtExt as TryFutureExtExt},
 	hash::sha256::delimited as calculate_hash,
-	json::{deserialize_from_str, serialized_len, to_canonical_object},
+	json::{deserialize_from_str, deserialize_lenient_bool, serialized_len, to_canonical_object},
+	mutex::MutexExt,
 	mutex_map::{Guard as MutexMapGuard, MutexMap},
 	option::OptionExt,
 	rand::{shuffle, string as random_string, string_from as random_string_from},
@@ -51,14 +57,17 @@ pub use self::{
 	string::{str_from_bytes, string_from_bytes},
 	sys::compute::available_parallelism,
 	time::{
+		deadline_has_passed,
 		exponential_backoff::{
 			continue_exponential_backoff, continue_exponential_backoff_secs,
-			exponential_backoff_remaining, exponential_backoff_remaining_secs,
+			exponential_backoff_remaining, exponential_backoff_remaining_held,
+			exponential_backoff_remaining_held_secs, exponential_backoff_remaining_secs,
 			exponential_backoff_streak_cap,
 		},
 		now_millis as millis_since_unix_epoch, timepoint_ago, timepoint_from_now,
 		timepoint_has_passed,
 	},
+	url::SanitizedUri,
 };
 
 /// Asserts at compile time that `T` implements `Send`.
@@ -102,6 +111,14 @@ pub const fn assert_unwind_safe<T: std::panic::UnwindSafe>() {}
 /// The generic bound supplies the assertion, and the function performs no
 /// runtime work.
 pub const fn assert_ref_unwind_safe<T: std::panic::RefUnwindSafe>() {}
+
+/// Appends an optional item to an owned vector.
+///
+/// Returns the vector unchanged when the item is absent, preserving its storage.
+pub fn extended<T>(mut items: Vec<T>, item: Option<T>) -> Vec<T> {
+	items.extend(item);
+	items
+}
 
 /// Extracts the payload from any listed tuple variant into an `Option`.
 ///

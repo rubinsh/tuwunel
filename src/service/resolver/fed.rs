@@ -4,7 +4,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tuwunel_core::{arrayvec::ArrayString, smallstr::SmallString, utils::math::Expected};
+use tuwunel_core::{
+	arrayvec::ArrayString, format_small_string, smallstr::SmallString, utils::math::Expected,
+};
 
 use super::DestString;
 
@@ -27,11 +29,18 @@ pub(crate) fn get_ip_with_port(dest_str: &str) -> Option<FedDest> {
 		.parse()
 		.map(FedDest::Literal)
 		.or_else(|_| {
-			dest_str
+			unbracket(dest_str)
 				.parse()
 				.map(|ip_addr: IpAddr| FedDest::Literal(SocketAddr::new(ip_addr, 8448)))
 		})
 		.ok()
+}
+
+#[inline]
+pub(super) fn unbracket(host: &str) -> &str {
+	host.strip_prefix('[')
+		.and_then(|host| host.strip_suffix(']'))
+		.unwrap_or(host)
 }
 
 pub(crate) fn add_port_to_hostname(dest: &str) -> FedDest {
@@ -49,8 +58,8 @@ pub(crate) fn add_port_to_hostname(dest: &str) -> FedDest {
 impl FedDest {
 	pub(crate) fn https_string(&self) -> DestString {
 		match self {
-			| Self::Literal(addr) => format!("https://{addr}").into(),
-			| Self::Named(host, port) => format!("https://{host}{port}").into(),
+			| Self::Literal(addr) => format_small_string!("https://{addr}"),
+			| Self::Named(host, port) => format_small_string!("https://{host}{port}"),
 		}
 	}
 

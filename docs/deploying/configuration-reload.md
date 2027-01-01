@@ -7,11 +7,18 @@ connections. The packaged service units wire `systemctl reload` to that signal:
 systemctl reload tuwunel
 ```
 
-Sending the signal by hand does the same thing, and is the route to use in a
-container or when running the binary directly:
+If you run the binary directly, send the same signal by hand:
 
 ```bash
 kill -USR1 "$(pidof tuwunel)"
+```
+
+For a container deployment, send the signal from the host with `docker kill`.
+The release images have no shell, `kill` or `pidof` to run inside them. Their
+entrypoint is `tuwunel`, so it receives the signal directly:
+
+```bash
+docker kill --signal=USR1 <container>
 ```
 
 A reload rebuilds the configuration from the same sources the server started
@@ -31,6 +38,32 @@ ERROR Failed to reload config: ...
 ```
 
 Set `config_reload_signal = false` to make the server ignore `SIGUSR1`.
+
+## Check that a reload worked
+
+A reload that succeeds logs nothing of its own. The server logs
+`Received SIGUSR1` when the signal arrives, but that line does not show that a
+reload ran. Under systemd, the unit's status line reports the outcome (see
+below). In a container, or with the binary run directly, a reload that ran and
+a signal that was lost can leave the same log.
+
+To see the result, send this command in the admin room instead:
+
+```
+!admin server reload-config
+```
+
+It rebuilds the configuration the same way. It replies
+`Successfully reconfigured.`, or with the reason the configuration was
+rejected. It works even with `config_reload_signal = false`.
+
+### Signals sent during startup
+
+A signal sent before the server has opened the database and run any migrations
+is lost. The server logs `Received SIGUSR1` and never reloads. That part of
+startup can take a while after an upgrade. A signal sent later in startup
+reloads as usual. To be safe, wait until the log shows `Listening on` before
+you send the signal.
 
 ## How each package delivers the reload
 
@@ -60,10 +93,12 @@ a freshly started server reads `Running`.
 ## What a reload applies
 
 Options documented `reloadable: yes` in `tuwunel-example.toml` take effect
-immediately. Two are rejected outright, failing the whole reload:
+immediately. Three are rejected outright, failing the whole reload:
 
 - `server_name`
 - `ip_source`
+- any `[global.storage_provider.<ID>]` section, whether added, removed or
+  changed
 
 Two more are refused outright rather than merely ignored, because the server
 would refuse to start with them set in a file: `maintenance` and

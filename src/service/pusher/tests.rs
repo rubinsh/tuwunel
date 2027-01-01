@@ -1,30 +1,90 @@
-#![cfg(test)]
+mod activated;
+mod device;
+mod evict;
+mod push;
 
 use std::{
-	sync::{
-		Arc,
-		atomic::{AtomicUsize, Ordering},
-	},
+	iter::once,
+	pin::pin,
+	sync::{Arc, OnceLock},
+	task::{Wake, Waker},
 	time::Duration,
 };
 
 use ruma::{
-	EventId, RoomId, UserId,
-	api::client::push::{
-		EmailPusherData, Pusher, PusherIds, PusherKind,
-		set_pusher::v3::{PusherAction, PusherPostData},
+	DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId,
+	RoomId, UserId,
+	api::push_gateway::send_event_notification::v1::NotificationPriority,
+	device_id, event_id,
+	events::{
+		GlobalAccountDataEventType,
+		push_rules::{PushRulesEvent, PushRulesEventContent},
+		receipt::ReceiptThread,
+		room::{
+			member::{MembershipState, RoomMemberEventContent},
+			message::RoomMessageEventContent,
+		},
 	},
+	push::{Action, HighlightTweakValue, RuleKind, Ruleset, SoundTweakValue, Tweak},
+	room_id, user_id,
 };
-use serde_json::{from_value, json};
-use tokio::{sync::Barrier, time::sleep};
-use tuwunel_core::utils::MutexMap;
+use serde_json::{from_value, json, to_value};
+use tokio::time::timeout;
+use tuwunel_core::{Result, config::Figment};
 use tuwunel_database::{
-	Ignore, IgnoreAll, Interfix, SEP, deserialize_from_slice, serialize_to_vec,
+	Deserialized, Ignore, IgnoreAll, Interfix, Json, SEP, deserialize_from_slice,
+	serialize_to_vec,
+};
+use tuwunel_matrix::pdu::{PduBuilder, PduEvent, PduId, RawPduId};
+
+use super::{Data, ExtractRelatesTo, Notified, notification::is_thread_key, send::priority};
+use crate::{
+	Services,
+	rooms::read_receipt::PrivateRead,
+	test_utils::{Redaction, alice, fixture, invite, poll_once, redact, released_after, send},
 };
 
-use super::{
-	ExtractRelatesTo, notification::is_thread_key, registration_key, should_remove_for_append,
-};
+/// The pushkey these tests queue suppressed pushes under.
+const PUSHKEY: &str = "pushkey";
+
+/// Long enough for an append, short enough to fail a deadlock quickly.
+const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a watcher saw when the write carrying its key first notified it.
+#[derive(Debug)]
+struct Seen {
+	/// Whether the event's id mapping, written with its row, was readable.
+	mapped: bool,
+
+	/// The sender's room stamp.
+	stamp: Option<u64>,
+
+	/// The sender's room notification count.
+	count: Option<u64>,
+
+	/// The position of the sender's main timeline private marker.
+	marker: Option<u64>,
+
+	/// Whether the sender's notification counter was held.
+	held: bool,
+
+	/// The sender's suppressed pushes in the room.
+	queued: Vec<RawPduId>,
+}
+
+/// Records, as its watcher first notifies, what the event's write carried and
+/// which counters were held.
+///
+/// It then queues a suppressed push at the event, as the sender's dispatch
+/// could once that write is visible, so the test can tell a push the reset
+/// covers from one it does not.
+struct AtCommit {
+	services: Arc<Services>,
+	room: OwnedRoomId,
+	sender: OwnedUserId,
+	event: OwnedEventId,
+	seen: OnceLock<Seen>,
+}
 
 const ROOM: &str = "!room:example.com";
 const USER: &str = "@user:example.com";
@@ -35,20 +95,6 @@ fn room() -> &'static RoomId { ROOM.try_into().unwrap() }
 fn user() -> &'static UserId { USER.try_into().unwrap() }
 fn root_a() -> &'static EventId { THREAD_ROOT_A.try_into().unwrap() }
 fn root_b() -> &'static EventId { THREAD_ROOT_B.try_into().unwrap() }
-
-fn post_action(pushkey: &str, app_id: &str) -> PusherAction {
-	PusherAction::Post(PusherPostData {
-		pusher: Pusher {
-			ids: PusherIds::new(pushkey.to_owned(), app_id.to_owned()),
-			kind: PusherKind::Email(EmailPusherData::new()),
-			app_display_name: "Test App".into(),
-			device_display_name: "Test Device".into(),
-			profile_tag: None,
-			lang: "en".into(),
-		},
-		append: false,
-	})
-}
 
 fn main_key() -> Vec<u8> { serialize_to_vec((user(), room())).expect("serialize main key") }
 fn thread_key(root: &EventId) -> Vec<u8> {
@@ -92,7 +138,7 @@ fn distinct_threads_have_distinct_keys() {
 }
 
 /// Sweeping the 3-tuple prefix removes thread rows but not the main row,
-/// per `clear_all_thread_notification_counts`.
+/// as an unthreaded `stage_reset` sweeps them.
 #[test]
 fn thread_prefix_sweep_preserves_main() {
 	let prefix = interfix_prefix();
@@ -113,93 +159,6 @@ fn notification_key_room_survives_main_and_thread_tail() {
 
 		assert_eq!(room_id, room());
 	}
-}
-
-#[test]
-fn append_false_replaces_only_cross_user_matching_app_and_pushkey() {
-	let sender: &UserId = "@new:example.com".try_into().unwrap();
-	let other: &UserId = "@old:example.com".try_into().unwrap();
-	let matching = post_action("shared-token", "com.example.app");
-
-	assert!(should_remove_for_append(
-		false,
-		sender,
-		other,
-		"com.example.app",
-		"shared-token",
-		"shared-token",
-		&matching,
-	));
-	assert!(!should_remove_for_append(
-		true,
-		sender,
-		other,
-		"com.example.app",
-		"shared-token",
-		"shared-token",
-		&matching,
-	));
-	assert!(!should_remove_for_append(
-		false,
-		sender,
-		sender,
-		"com.example.app",
-		"shared-token",
-		"shared-token",
-		&matching,
-	));
-	assert!(!should_remove_for_append(
-		false,
-		sender,
-		other,
-		"other.app",
-		"shared-token",
-		"shared-token",
-		&matching,
-	));
-	assert!(!should_remove_for_append(
-		false,
-		sender,
-		other,
-		"com.example.app",
-		"other-token",
-		"shared-token",
-		&matching,
-	));
-}
-
-#[tokio::test]
-async fn matching_registration_claims_are_serialized() {
-	let locks = Arc::new(MutexMap::<(String, String), ()>::new());
-	let barrier = Arc::new(Barrier::new(3));
-	let active = Arc::new(AtomicUsize::new(0));
-	let max_active = Arc::new(AtomicUsize::new(0));
-	let mut workers = Vec::new();
-
-	for _ in 0..2 {
-		let locks = locks.clone();
-		let barrier = barrier.clone();
-		let active = active.clone();
-		let max_active = max_active.clone();
-		workers.push(tokio::spawn(async move {
-			barrier.wait().await;
-			let key = registration_key("com.example.app", "shared-token");
-			let _guard = locks.lock(&key).await;
-			let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-			max_active.fetch_max(current, Ordering::SeqCst);
-			sleep(Duration::from_millis(20)).await;
-			active.fetch_sub(1, Ordering::SeqCst);
-		}));
-	}
-
-	barrier.wait().await;
-	for worker in workers {
-		worker
-			.await
-			.expect("registration worker completes");
-	}
-
-	assert_eq!(max_active.load(Ordering::SeqCst), 1);
 }
 
 /// A reaction relates to the event it annotates, which is the relation
@@ -274,4 +233,464 @@ fn unrelated_message_resolves_no_relation() {
 	let content = json!({ "body": "Dinner at 7?", "msgtype": "m.text" });
 
 	assert!(from_value::<ExtractRelatesTo>(content).is_err(), "content carries no relation");
+}
+
+/// A notification is high priority for an encrypted event or one whose rules
+/// ask for a highlight or a sound, and low otherwise.
+///
+/// A Web Push notice's `Urgency` follows it in either format.
+#[test]
+fn priority_follows_encryption_and_tweaks() -> Result {
+	let encrypted = pdu("m.room.encrypted")?;
+	let message = pdu("m.room.message")?;
+	let highlight = [Tweak::Highlight(HighlightTweakValue::Yes)];
+	let sound = [Tweak::Sound(SoundTweakValue::Default)];
+	let quiet = [Tweak::Highlight(HighlightTweakValue::No)];
+
+	assert_eq!(priority(&encrypted, &[]), NotificationPriority::High);
+	assert_eq!(priority(&message, &highlight), NotificationPriority::High);
+	assert_eq!(priority(&message, &sound), NotificationPriority::High);
+	assert_eq!(priority(&message, &quiet), NotificationPriority::Low);
+	assert_eq!(priority(&message, &[]), NotificationPriority::Low);
+
+	Ok(())
+}
+
+fn pdu(kind: &str) -> Result<PduEvent> {
+	let pdu = from_value(json!({
+		"type": kind,
+		"content": {},
+		"event_id": "$event:example.org",
+		"room_id": ROOM,
+		"sender": USER,
+		"prev_events": [],
+		"auth_events": [],
+		"origin_server_ts": 1,
+		"depth": 1,
+		"hashes": { "sha256": "unchecked" },
+	}))?;
+
+	Ok(pdu)
+}
+
+/// An append stages its sender's marker and reset in the event's own write,
+/// under the sender's notification counter lock.
+///
+/// A message outside any thread reads the main timeline alone, so the sender's
+/// unread thread keeps its counts and stamp. It clears the suppressed pushes the reset covers only after that write,
+/// keeping the one queued at the event itself.
+#[tokio::test]
+async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (pusher, receipts) = (&services.pusher, &services.read_receipt);
+	let markers = &services.db["roomuserid_privateread"];
+	let Data {
+		userroomid_notificationcount: notifications,
+		userroomid_highlightcount: highlights,
+		roomuserid_lastnotificationread: last_reads,
+		..
+	} = &pusher.db;
+
+	let room = room_id!("!reset:localhost");
+	let sender = user_id!("@sender:localhost");
+	let root = event_id!("$root:localhost");
+
+	invite(services, room, sender, user_id!("@member:localhost")).await?;
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let older = json!({ "msgtype": "m.text", "body": "Older" });
+	let older = send(services, room, sender, older, &state_lock).await?;
+	let older = services.timeline.get_pdu_id(&older).await?;
+
+	seed_counts(&pusher.db, sender, room, root);
+	pusher.queue_suppressed_push(sender, PUSHKEY, room, older);
+
+	let read = PrivateRead {
+		room_id: room,
+		user_id: sender,
+		count: 1,
+		ts: MilliSecondsSinceUnixEpoch::now(),
+		thread: &ReceiptThread::Main,
+		announce: false,
+	};
+
+	receipts.private_read_set(read).await;
+
+	let gate = receipts
+		.last_privateread_update(sender, room)
+		.await;
+
+	let builder = PduBuilder::timeline(&RoomMessageEventContent::text_plain("Read"));
+	let (pdu, json) = services
+		.timeline
+		.build_pdu(builder, sender, room, &state_lock)
+		.await?;
+
+	let probe = || {
+		Arc::new(AtCommit {
+			services: services.clone(),
+			room: room.to_owned(),
+			sender: sender.to_owned(),
+			event: pdu.event_id.clone(),
+			seen: OnceLock::new(),
+		})
+	};
+
+	let (counts, marker, row) = (probe(), probe(), probe());
+	let counts_watcher =
+		pin!(services.db["userroomid_notificationcount"].watch_raw_prefix_once(sender));
+
+	let marker_watcher = pin!(services.db["roomuserid_privateread"].watch_raw_prefix_once(room));
+	let row_watcher = pin!(services.db["eventid_pduid"].watch_raw_prefix_once(&pdu.event_id));
+
+	assert!(poll_once(counts_watcher, &Waker::from(counts.clone())).is_pending());
+	assert!(poll_once(marker_watcher, &Waker::from(marker.clone())).is_pending());
+	assert!(poll_once(row_watcher, &Waker::from(row.clone())).is_pending());
+
+	services
+		.timeline
+		.append_pdu(&pdu, json, once(pdu.event_id.as_ref()), None, &state_lock)
+		.await?;
+
+	let event = services
+		.timeline
+		.get_pdu_id(&pdu.event_id)
+		.await?;
+
+	let count = event.pdu_count().into_unsigned();
+
+	for (name, probe) in [("counts", &counts), ("marker", &marker), ("row", &row)] {
+		let seen = probe.seen.get().expect("notified");
+
+		assert!(seen.mapped, "{name}: rode the event's write");
+		assert_eq!(seen.stamp, Some(count), "{name}: the stamp rode it too");
+		assert_eq!(seen.count, Some(0), "{name}: and the cleared count");
+		assert_eq!(seen.marker, Some(count), "{name}: and the marker");
+		assert!(seen.held, "{name}: the counter held through the commit");
+		assert!(seen.queued.contains(&older), "{name}: the covered push cleared after it");
+	}
+
+	let ts = u64::from(pdu.origin_server_ts);
+	let thread_notifications = notifications.qry(&(sender, room, root)).await;
+	let thread_highlights = highlights.qry(&(sender, room, root)).await;
+	let thread_stamp = last_reads.qry(&(room, sender, root)).await;
+	let thread_rows = [thread_notifications, thread_highlights, thread_stamp]
+		.map(|row| row.deserialized::<u64>().ok());
+
+	let stamp = pusher
+		.last_notification_read(sender, room)
+		.await?;
+
+	let marker: (u64, Option<u64>) = markers
+		.qry(&(room, sender, "main"))
+		.await
+		.deserialized()?;
+
+	let announced = receipts
+		.last_privateread_update(sender, room)
+		.await;
+
+	assert_eq!(pusher.notification_count(sender, room).await, 0, "the count is cleared");
+	assert_eq!(pusher.highlight_count(sender, room).await, 0, "and the highlights");
+	assert_eq!(thread_rows, [Some(2), Some(1), Some(1)], "the thread stays unread");
+	assert_eq!(stamp, count, "read through it");
+	assert_eq!(marker, (count, Some(ts)), "the marker is at the event");
+	assert_eq!(announced, gate, "unannounced");
+	assert_eq!(queued(services, sender, room), [event], "the event's own push stays");
+
+	Ok(())
+}
+
+/// A reset waits for the notification counter lock, for the whole room or one
+/// thread, and stamps a count taken after it acquired the lock.
+///
+/// The count taken while the lock is held bounds the stamp from below, so a
+/// reset that took its stamp before the lock fails.
+#[tokio::test]
+async fn a_reset_waits_for_the_notification_lock() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let pusher = &services.pusher;
+	let (user, room, root) = (user(), room(), root_a());
+	let counter = (room.to_owned(), user.to_owned());
+
+	for thread in [ReceiptThread::Unthreaded, ReceiptThread::Thread(root.to_owned())] {
+		let held = pusher
+			.notification_increment_mutex
+			.lock(&counter)
+			.await;
+
+		let taken = OnceLock::new();
+		let meanwhile = async {
+			taken.set(*services.globals.next_count()).ok();
+		};
+
+		let reset = pusher.reset_notification_counts_for_thread(user, room, None, &thread);
+
+		released_after(held, meanwhile, reset).await;
+
+		let taken = *taken
+			.get()
+			.expect("taken while the lock was held");
+
+		let stamp = match &thread {
+			| ReceiptThread::Thread(root) =>
+				pusher
+					.last_thread_notification_read(user, room, root)
+					.await?,
+			| _ => pusher.last_notification_read(user, room).await?,
+		};
+
+		assert!(stamp > taken, "{thread:?}: stamped after");
+	}
+
+	Ok(())
+}
+
+/// A self-membership update resets its sender's counts through itself, and
+/// push, which targets the sender for it, counts nothing for them.
+///
+/// The sender's rules notify on membership events, yet no rule matches an
+/// event its user sent, so the append's push never takes the sender's counters.
+#[tokio::test]
+async fn a_self_membership_update_resets_its_sender_and_counts_nothing() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let pusher = &services.pusher;
+	let room = room_id!("!rename:localhost");
+	let sender = user_id!("@sender:localhost");
+
+	services
+		.users
+		.create(sender, Some("password"), None)
+		.await?;
+
+	invite(services, room, sender, user_id!("@member:localhost")).await?;
+	notify_on_member_events(services, sender).await?;
+	pusher
+		.db
+		.userroomid_notificationcount
+		.put((sender, room), 3_u64);
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let renamed = RoomMemberEventContent {
+		displayname: Some("Renamed".to_owned()),
+		..RoomMemberEventContent::new(MembershipState::Join)
+	};
+
+	let builder = PduBuilder::state(sender.as_str(), &renamed);
+	let update = services
+		.timeline
+		.build_and_append_pdu(builder, sender, room, &state_lock)
+		.await?;
+
+	let count = services
+		.timeline
+		.get_pdu_count(&update)
+		.await?
+		.into_unsigned();
+
+	assert_eq!(pusher.notification_count(sender, room).await, 0, "reset, and not counted");
+	assert_eq!(
+		pusher
+			.last_notification_read(sender, room)
+			.await?,
+		count,
+		"reset through it"
+	);
+
+	Ok(())
+}
+
+/// A redactor with a notification for its target has it refunded after its
+/// own reset, once the append released its counters.
+///
+/// The reset alone zeroes both counts, so the deleted notification record is
+/// what shows the refund ran; a refund waiting on counters the append still
+/// held would never finish.
+#[tokio::test]
+async fn a_redactors_refund_follows_its_reset() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let pusher = &services.pusher;
+	let Data {
+		userroomid_notificationcount: notifications,
+		userroomid_highlightcount: highlights,
+		useridcount_notification: records,
+		..
+	} = &pusher.db;
+
+	let room = room_id!("!refund:localhost");
+	let sender = user_id!("@redactor:localhost");
+
+	invite(services, room, sender, user_id!("@member:localhost")).await?;
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let target = json!({ "msgtype": "m.text", "body": "Mention" });
+	let target = send(services, room, sender, target, &state_lock).await?;
+	let target_id = services.timeline.get_pdu_id(&target).await?;
+	let count = target_id.pdu_count().into_unsigned();
+	let highlight = Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes));
+	let actions = [Action::Notify, highlight].into_iter().collect();
+	let notified = Notified {
+		ts: 0,
+		sroomid: PduId::from(target_id).shortroomid,
+		tag: None,
+		actions,
+	};
+
+	notifications.put((sender, room), 1_u64);
+	highlights.put((sender, room), 1_u64);
+	records.put((sender, count), Json(notified));
+
+	let redaction = Redaction {
+		room,
+		sender,
+		target: &target,
+		content: json!({ "redacts": target }),
+	};
+
+	timeout(APPEND_TIMEOUT, redact(services, redaction, &state_lock))
+		.await
+		.expect("the refund ran after the append released its counters")?;
+
+	let record = records.qry(&(sender, count)).await;
+
+	assert_eq!(pusher.notification_count(sender, room).await, 0, "the count stays cleared");
+	assert_eq!(pusher.highlight_count(sender, room).await, 0, "and the highlights");
+	assert!(record.is_err(), "the notification is refunded");
+
+	Ok(())
+}
+
+impl Wake for AtCommit {
+	fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		let Self { services, room, sender, event, .. } = &**self;
+		let pusher = &services.pusher;
+		let counter = (room.clone(), sender.clone());
+		let roomuser = serialize_to_vec((room, sender)).expect("a room and user key");
+		let userroom = serialize_to_vec((sender, room)).expect("a user and room key");
+		let mapping = services.db["eventid_pduid"].get_blocking(event.as_bytes());
+		let read = |map: &str, key: &[u8]| services.db[map].get_blocking(key);
+		let stamp = read("roomuserid_lastnotificationread", &roomuser)
+			.deserialized()
+			.ok();
+
+		let count = read("userroomid_notificationcount", &userroom)
+			.deserialized()
+			.ok();
+
+		let main = serialize_to_vec((room, sender, "main")).expect("a room, user and thread key");
+		let marker = read("roomuserid_privateread", &main)
+			.deserialized()
+			.ok()
+			.map(|(position, _): (u64, Option<u64>)| position);
+
+		let held = pusher
+			.notification_increment_mutex
+			.try_lock(&counter)
+			.is_err();
+
+		let seen = Seen {
+			mapped: mapping.is_ok(),
+			stamp,
+			count,
+			marker,
+			held,
+			queued: queued(services, sender, room),
+		};
+
+		if let Ok(pdu_id) = mapping {
+			pusher.queue_suppressed_push(sender, PUSHKEY, room, RawPduId::from(&*pdu_id));
+		}
+
+		self.seen.set(seen).ok();
+	}
+}
+
+/// Gives the sender counts, thread counts and a thread stamp to clear.
+fn seed_counts(
+	Data {
+		userroomid_notificationcount: notifications,
+		userroomid_highlightcount: highlights,
+		roomuserid_lastnotificationread: last_reads,
+		..
+	}: &Data,
+	user: &UserId,
+	room: &RoomId,
+	root: &EventId,
+) {
+	notifications.put((user, room), 3_u64);
+	notifications.put((user, room, root), 2_u64);
+	highlights.put((user, room), 1_u64);
+	highlights.put((user, room, root), 1_u64);
+	last_reads.put((room, user, root), 1_u64);
+}
+
+fn queued(services: &Services, user: &UserId, room: &RoomId) -> Vec<RawPduId> {
+	services
+		.pusher
+		.suppressed_for_pushkey(user, PUSHKEY)
+		.filter(|(queued_room, _)| queued_room == room)
+		.map(|(_, pdu_id)| pdu_id)
+		.collect()
+}
+
+async fn notify_on_member_events(services: &Services, user: &UserId) -> Result {
+	let event = PushRulesEvent {
+		content: PushRulesEventContent {
+			global: notifying_member_events(Ruleset::server_default(user)),
+		},
+	};
+
+	let event_type = GlobalAccountDataEventType::PushRules
+		.to_string()
+		.into();
+
+	services
+		.account_data
+		.update(None, user, event_type, &to_value(event)?)
+		.await
+}
+
+fn notifying_member_events(mut ruleset: Ruleset) -> Ruleset {
+	ruleset
+		.set_actions(RuleKind::Override, ".m.rule.member_event", once(Action::Notify).collect())
+		.expect("a predefined rule");
+
+	ruleset
+}
+
+async fn has_pusher(services: &Services, user: &UserId, pushkey: &str) -> bool {
+	services
+		.pusher
+		.get_pusher(user, pushkey)
+		.await
+		.is_ok()
+}
+
+/// The one device each of the pusher tests' users registers from.
+///
+/// The tests name two users, Alice and Bob, so any user but Alice is Bob.
+fn device_for(user: &UserId) -> &'static DeviceId {
+	if user == alice() {
+		device_id!("ALICEDEVICE")
+	} else {
+		device_id!("BOBDEVICE")
+	}
 }

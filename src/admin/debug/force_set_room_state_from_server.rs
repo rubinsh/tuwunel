@@ -1,15 +1,24 @@
 use std::collections::HashMap;
 
+use futures::{StreamExt, TryStreamExt};
 use ruma::{
-	CanonicalJsonValue, OwnedEventId, OwnedRoomId, OwnedServerName,
-	api::federation::event::get_room_state,
+	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId,
+	api::{error::ErrorKind, federation::event::get_room_state},
 };
 use tuwunel_core::{
-	Err, Result, debug_error, err, info,
-	matrix::{Event, pdu::PduEvent},
-	warn,
+	Err, Error, Result, err, info,
+	utils::{
+		IterStream,
+		result::LogErr,
+		stream::{WidebandExt, automatic_width},
+	},
 };
-use tuwunel_service::rooms::state_compressor::HashSetCompressStateEvent;
+use tuwunel_matrix::{
+	Event, RoomVersionRules,
+	pdu::{PduEvent, from_incoming_federation},
+	room_version::rules as room_version_rules,
+};
+use tuwunel_service::Services;
 
 use crate::admin_command;
 
@@ -44,7 +53,7 @@ pub(super) async fn force_set_room_state_from_server(
 		.get_room_version(&room_id)
 		.await?;
 
-	let mut state: HashMap<u64, OwnedEventId> = HashMap::new();
+	let rules = room_version_rules(&room_version)?;
 
 	let remote_state_response = self
 		.services
@@ -55,115 +64,128 @@ pub(super) async fn force_set_room_state_from_server(
 		})
 		.await?;
 
-	for pdu in remote_state_response.pdus.clone() {
-		match self
-			.services
-			.event_handler
-			.parse_incoming_pdu(&pdu)
-			.await
-		{
-			| Ok(t) => t,
-			| Err(e) => {
-				warn!("Could not parse PDU, ignoring: {e}");
-				continue;
-			},
-		};
-	}
+	info!("Acquiring server signing keys for response events");
+	self.services
+		.server_keys
+		.acquire_events_pubkeys(
+			remote_state_response
+				.auth_chain
+				.iter()
+				.chain(remote_state_response.pdus.iter()),
+		)
+		.await;
 
-	info!("Going through room_state response PDUs");
-	for result in remote_state_response.pdus.iter().map(|pdu| {
+	let validate = |pdu| {
 		self.services
 			.server_keys
-			.validate_and_add_event_id(pdu, &room_version)
-	}) {
-		let Ok((event_id, mut value)) = result.await else {
-			continue;
-		};
+			.validate_and_add_event_id_no_fetch(pdu, &room_version)
+	};
 
-		let invalid_pdu_err = |e| {
-			debug_error!("Invalid PDU in fetching remote room state PDUs response: {value:#?}");
-			err!(BadServerResponse(debug_error!("Invalid PDU in send_join response: {e:?}")))
-		};
+	info!("Going through room_state response PDUs");
+	let state: HashMap<u64, OwnedEventId> = remote_state_response
+		.pdus
+		.iter()
+		.stream()
+		.wide_filter_map(async |pdu| {
+			let (event_id, value, _) = match validated(validate(pdu).await)? {
+				| Ok(event) => event,
+				| Err(error) => return Some(Err(error)),
+			};
 
-		let pdu = if value["type"] == "m.room.create" {
-			PduEvent::from_object_and_roomid_and_eventid(&room_id, &event_id, value.clone())
-				.map_err(invalid_pdu_err)?
-		} else {
-			PduEvent::from_object_and_eventid(&event_id, value.clone())
-				.map_err(invalid_pdu_err)?
-		};
-
-		if !value.contains_key("room_id") {
-			let room_id = CanonicalJsonValue::String(room_id.as_str().into());
-			value.insert("room_id".into(), room_id);
-		}
-
-		self.services
-			.timeline
-			.add_pdu_outlier(&event_id, &value);
-
-		if let Some(state_key) = &pdu.state_key {
-			let shortstatekey = self
-				.services
-				.short
-				.get_or_create_shortstatekey(&pdu.kind.to_string().into(), state_key)
-				.await;
-
-			state.insert(shortstatekey, pdu.event_id.clone());
-		}
-	}
+			ingest_state_pdu(self.services, &room_id, &event_id, value, &rules)
+				.await
+				.transpose()
+		})
+		.try_collect()
+		.await?;
 
 	info!("Going through auth_chain response");
-	for result in remote_state_response
+	remote_state_response
 		.auth_chain
 		.iter()
-		.map(|pdu| {
+		.stream()
+		.for_each_concurrent(automatic_width(), async |pdu| {
+			let Ok((event_id, value, _)) = validate(pdu).await else {
+				return;
+			};
+
+			let value = from_incoming_federation(&room_id, &event_id, value, &rules);
+
 			self.services
-				.server_keys
-				.validate_and_add_event_id(pdu, &room_version)
-		}) {
-		let Ok((event_id, value)) = result.await else {
-			continue;
-		};
-
-		self.services
-			.timeline
-			.add_pdu_outlier(&event_id, &value);
-	}
-
-	let new_room_state = self
-		.services
-		.event_handler
-		.resolve_state(&room_id, &room_version, state)
-		.await?;
+				.timeline
+				.add_outlier_unless_accepted(&event_id, &value)
+				.await
+				.log_err()
+				.ok();
+		})
+		.await;
 
 	info!("Forcing new room state");
-	let HashSetCompressStateEvent {
-		shortstatehash: short_state_hash,
-		added,
-		removed,
-	} = self
-		.services
-		.state_compressor
-		.save_state(room_id.clone().as_ref(), new_room_state)
-		.await?;
-
-	let state_lock = self.services.state.mutex.lock(&*room_id).await;
-
 	self.services
-		.state
-		.force_state(room_id.clone().as_ref(), short_state_hash, added, removed, &state_lock)
+		.event_handler
+		.resolve_and_force_state(&room_id, &room_version, state)
 		.await?;
-
-	info!(
-		"Updating joined counts for room just in case (e.g. we may have found a difference in \
-		 the room's m.room.member state"
-	);
-	self.services
-		.state_cache
-		.update_joined_count(&room_id)
-		.await;
 
 	self.write_str("Successfully forced the room state from the requested remote server.")
 		.await
+}
+
+fn validated<T>(result: Result<T>) -> Option<Result<T>> {
+	match result {
+		| Ok(event) => Some(Ok(event)),
+		| Err(error) if error.kind() == ErrorKind::TooLarge =>
+			Some(Err(invalid_pdu(None, &error))),
+		| Err(_) => None,
+	}
+}
+
+fn invalid_pdu(event_id: Option<&EventId>, error: &Error) -> Error {
+	err!(BadServerResponse(debug_error!(
+		?event_id,
+		?error,
+		"Invalid PDU in fetching remote room state PDUs response"
+	)))
+}
+
+async fn ingest_state_pdu(
+	services: &Services,
+	room_id: &RoomId,
+	event_id: &EventId,
+	value: CanonicalJsonObject,
+	rules: &RoomVersionRules,
+) -> Result<Option<(u64, OwnedEventId)>> {
+	let (pdu, value) = PduEvent::from_measured_federation(room_id, event_id, value, rules)
+		.map_err(|error| invalid_pdu(Some(event_id), &error))?;
+
+	services
+		.timeline
+		.add_outlier_unless_accepted(event_id, &value)
+		.await?;
+
+	let Some(state_key) = &pdu.state_key else {
+		return Ok(None);
+	};
+
+	let shortstatekey = services
+		.short
+		.get_or_create_shortstatekey(&pdu.kind.to_string().into(), state_key)
+		.await?;
+
+	Ok(Some((shortstatekey, pdu.event_id)))
+}
+
+#[cfg(test)]
+mod tests {
+	use tuwunel_core::{Err, Error, Result};
+
+	use super::validated;
+
+	#[test]
+	fn force_state_size_errors() {
+		let large: Result = Err!(Request(TooLarge("oversized")));
+		let invalid: Result = Err!(BadServerResponse("invalid signature"));
+
+		assert!(matches!(validated(large), Some(Err(Error::BadServerResponse(_)))));
+		assert!(validated(invalid).is_none());
+	}
 }

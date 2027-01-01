@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use axum::{
 	Json,
@@ -13,23 +13,16 @@ use http::{
 use ruma::{OwnedDeviceId, UserId};
 use serde::Deserialize;
 use serde_json::json;
-use tuwunel_core::{
-	Err, Error, Result, err, info,
-	utils::{
-		BoolExt,
-		future::OptionFutureExt,
-		time::{now, timepoint_has_passed},
-	},
-	warn,
-};
+use tuwunel_core::{Err, Error, Result, err, info, utils::time::now, warn};
 use tuwunel_service::{
 	Services,
+	antispam::Login,
 	oauth::server::{DeviceGrantPoll, IdTokenClaims, Server, narrow_scope},
-	users::device::{RefreshToken, generate_refresh_token},
+	users::{NewDevice, device::generate_refresh_token},
 };
 
-use super::oauth_error;
-use crate::ClientIp;
+use super::{oauth_error, require_account_usable};
+use crate::{ClientIp, UserAgent};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TokenRequest {
@@ -51,20 +44,37 @@ struct ApprovedGrant<'a> {
 	user_id: &'a UserId,
 	nonce: Option<String>,
 	idp_id: Option<String>,
+	requester: Requester<'a>,
+}
+
+/// Where a token request came from, for the antispam login check.
+///
+/// Neither field shapes a successful token response; they travel with the
+/// grant only so `issue_tokens` can send them to the receivers.
+#[derive(Clone, Copy)]
+struct Requester<'a> {
+	ip: IpAddr,
+	user_agent: Option<&'a str>,
 }
 
 pub(crate) async fn token_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
+	user_agent: UserAgent,
 	Form(body): Form<TokenRequest>,
 ) -> impl IntoResponse {
+	let requester = Requester {
+		ip: client,
+		user_agent: user_agent.as_str(),
+	};
+
 	// RFC 6749 §5.1 and §5.2 require Cache-Control: no-store and Pragma: no-cache
 	// on all token endpoint responses (success and error).
 	let inner = if services.oauth.check_rate_limit(client).is_err() {
 		oauth_error(StatusCode::TOO_MANY_REQUESTS, "slow_down", "Too many token requests")
 	} else {
 		match body.grant_type.as_str() {
-			| "authorization_code" => token_authorization_code(&services, &body)
+			| "authorization_code" => token_authorization_code(&services, &body, requester)
 				.await
 				.unwrap_or_else(token_error_response),
 
@@ -73,7 +83,7 @@ pub(crate) async fn token_route(
 				.unwrap_or_else(token_error_response),
 
 			| "urn:ietf:params:oauth:grant-type:device_code" =>
-				token_device_code(&services, &body)
+				token_device_code(&services, &body, requester)
 					.await
 					.unwrap_or_else(token_error_response),
 
@@ -94,6 +104,7 @@ pub(crate) async fn token_route(
 async fn token_authorization_code(
 	services: &Services,
 	body: &TokenRequest,
+	requester: Requester<'_>,
 ) -> Result<Response<Body>> {
 	let code = body
 		.code
@@ -110,6 +121,13 @@ async fn token_authorization_code(
 		.as_deref()
 		.ok_or_else(|| err!(Request(InvalidParam("client_id is required"))))?;
 
+	let require_pkce = services
+		.server
+		.config
+		.authentication
+		.oidc
+		.require_pkce;
+
 	let session = services
 		.oauth
 		.get_server()?
@@ -118,23 +136,29 @@ async fn token_authorization_code(
 			client_id,
 			redirect_uri,
 			body.code_verifier.as_deref(),
-			services.server.config.oidc_require_pkce,
+			require_pkce,
 		)
 		.await?;
 
-	issue_tokens(services, ApprovedGrant {
+	let grant = ApprovedGrant {
 		client_id: &session.client_id,
 		scope: &session.scope,
 		user_id: &session.user_id,
 		nonce: session.nonce,
 		idp_id: session.idp_id,
-	})
-	.await
+		requester,
+	};
+
+	issue_tokens(services, grant).await
 }
 
 /// RFC 8628 §3.4: poll the device-code grant; pending, denied and expired map
 /// to the §3.5 error codes.
-async fn token_device_code(services: &Services, body: &TokenRequest) -> Result<Response<Body>> {
+async fn token_device_code(
+	services: &Services,
+	body: &TokenRequest,
+	requester: Requester<'_>,
+) -> Result<Response<Body>> {
 	let device_code = body
 		.device_code
 		.as_deref()
@@ -169,31 +193,56 @@ async fn token_device_code(services: &Services, body: &TokenRequest) -> Result<R
 			"The device code has expired",
 		)),
 
-		| DeviceGrantPoll::Approved(grant) =>
-			issue_tokens(services, ApprovedGrant {
-				client_id: &grant.client_id,
-				scope: &grant.scope,
-				user_id: &grant.user_id,
+		| DeviceGrantPoll::Approved(approved) => {
+			let grant = ApprovedGrant {
+				client_id: &approved.client_id,
+				scope: &approved.scope,
+				user_id: &approved.user_id,
 				nonce: None,
-				idp_id: grant.idp_id,
-			})
-			.await,
+				idp_id: approved.idp_id,
+				requester,
+			};
+
+			issue_tokens(services, grant).await
+		},
 	}
 }
 
 /// Mint the access token, refresh token and device for an authenticated grant,
 /// honoring the MSC2967 device scope and emitting the OAuth token response.
 async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<Response<Body>> {
-	let ApprovedGrant { client_id, scope, user_id, nonce, idp_id } = grant;
+	let ApprovedGrant {
+		client_id,
+		scope,
+		user_id,
+		nonce,
+		idp_id,
+		requester,
+	} = grant;
 
-	let (granted_scope, requested_device_id) =
-		narrow_scope(scope, services.server.config.oidc_strict_scope)?;
+	require_account_usable(services, user_id).await?;
+
+	let strict_scope = services
+		.server
+		.config
+		.authentication
+		.oidc
+		.strict_scope;
+
+	let (granted_scope, requested_device_id) = narrow_scope(scope, strict_scope)?;
 
 	let requested_device: Option<OwnedDeviceId> = requested_device_id
 		.as_deref()
 		.map(OwnedDeviceId::from);
 
-	if requested_device.is_none() && services.server.config.oidc_require_device_scope {
+	if requested_device.is_none()
+		&& services
+			.server
+			.config
+			.authentication
+			.oidc
+			.require_device_scope
+	{
 		return Err!(Request(InvalidParam(
 			"a device scope (urn:matrix:client:device:<id>) is required"
 		)));
@@ -209,7 +258,25 @@ async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<R
 		.ok()
 		.and_then(|c| c.client_name);
 
-	let device_display_name = client_name.as_deref().unwrap_or("OIDC Client");
+	// A native grant carries an empty provider, which is no provider.
+	let idp_id = idp_id.filter(|idp| !idp.is_empty());
+	let device_id = requested_device.as_deref();
+	let display_name = client_name.as_deref();
+	let login = Login {
+		user_id,
+		device_id,
+		initial_display_name: display_name,
+		user_agent: requester.user_agent,
+		ip: requester.ip,
+		auth_provider_id: idp_id.as_deref(),
+	};
+
+	services
+		.antispam
+		.check_login_for_spam(login, require_account_usable(services, user_id))
+		.await?;
+
+	let device_display_name = display_name.unwrap_or("OIDC Client");
 
 	let iss = services.oauth.get_server()?.issuer_url()?;
 	let id_token = granted_scope
@@ -233,21 +300,23 @@ async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<R
 		})
 		.transpose()?;
 
+	let new_device = NewDevice {
+		device_id,
+		access_token: Some(&access_token),
+		expires_in,
+		refresh_token: Some(&refresh_token),
+		initial_device_display_name: Some(device_display_name),
+		..Default::default()
+	};
+
 	let device_id = services
 		.users
-		.create_device(
-			user_id,
-			requested_device.as_deref(),
-			(Some(&access_token), expires_in),
-			Some(&refresh_token),
-			Some(device_display_name),
-			None,
-		)
+		.create_device(user_id, new_device)
 		.await?;
 
 	// Tag the device with the IdP that authenticated it; a native (local
 	// account) grant carries no provider, so the device stays untagged.
-	if let Some(idp_id) = idp_id.filter(|idp| !idp.is_empty()) {
+	if let Some(idp_id) = idp_id {
 		services
 			.users
 			.mark_oidc_device(user_id, &device_id, &idp_id);
@@ -290,74 +359,25 @@ async fn token_refresh(services: &Services, body: &TokenRequest) -> Result<Respo
 		.as_deref()
 		.ok_or_else(|| err!(Request(InvalidParam("refresh_token is required"))))?;
 
-	match services
+	let token = services
 		.users
 		.classify_refresh_token(presented)
-		.await
-	{
-		| RefreshToken::Current { user_id, device_id, expires_at } => {
-			if expires_at.is_some_and(timepoint_has_passed) {
-				services
-					.server
-					.config
-					.refresh_token_hard_logout
-					.then_async(|| services.users.remove_device(&user_id, &device_id))
-					.unwrap_or_else_async(async || {
-						services
-							.users
-							.remove_refresh_token(&user_id, &device_id)
-							.await
-							.ok();
-					})
-					.await;
+		.await;
 
-				return Err!(Request(Forbidden("Refresh token has expired")));
-			}
+	let (user_id, _) = token.recognized_owner()?;
 
-			let (access_token, expires_in) = services.users.generate_access_token(true);
-			let refresh_token = generate_refresh_token();
-			services
-				.users
-				.set_access_token(
-					&user_id,
-					&device_id,
-					&access_token,
-					expires_in,
-					Some(&refresh_token),
-				)
-				.await?;
+	let (access_token, expires_in) = services.users.generate_access_token(true);
+	let refresh_token = services
+		.users
+		.rotate_refresh_token(
+			&token,
+			presented,
+			(&access_token, expires_in),
+			services.users.deactivated_check(user_id),
+		)
+		.await?;
 
-			token_refresh_response(&access_token, &refresh_token, expires_in)
-		},
-
-		| RefreshToken::Replayed { user_id, device_id, current, grace } if grace => {
-			// Benign double-submit: re-issue an access token for the unchanged
-			// refresh token rather than rotating it.
-			let (access_token, expires_in) = services.users.generate_access_token(true);
-			services
-				.users
-				.set_access_token(&user_id, &device_id, &access_token, expires_in, None)
-				.await?;
-
-			token_refresh_response(&access_token, &current, expires_in)
-		},
-
-		| RefreshToken::Replayed { user_id, device_id, .. } => {
-			let revoke = services.server.config.refresh_token_reuse_revoke;
-			warn!(%user_id, %device_id, revoke, "OIDC refresh token reused after rotation");
-
-			if revoke {
-				services
-					.users
-					.remove_device(&user_id, &device_id)
-					.await;
-			}
-
-			Err!(Request(Forbidden("Refresh token has already been used")))
-		},
-
-		| RefreshToken::Unknown => Err!(Request(Forbidden("Invalid refresh token"))),
-	}
+	token_refresh_response(&access_token, &refresh_token, expires_in)
 }
 
 fn token_refresh_response(

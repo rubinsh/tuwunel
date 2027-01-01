@@ -1,53 +1,67 @@
 use std::{collections::HashMap, sync::Arc};
 
-use futures::StreamExt;
+use futures::TryStreamExt;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
-use tuwunel_core::{debug_warn, implement};
+use tuwunel_core::{Result, debug_warn, implement, result::NotFound};
 use tuwunel_database::Deserialized;
 
 use crate::rooms::{short::ShortStateHash, state_compressor::CompressedState};
 
-/// State resolved for an event not in our timeline, keyed by event id, held
-/// only to spare a repeat `/state_ids` fetch on the next walk. The value is a
-/// `shortstatehash` into the shared compressor tables, never the authoritative
-/// `shorteventid_shortstatehash`, so no authoritative state read observes it.
+type StateIds = HashMap<u64, OwnedEventId>;
+
+/// Loads state resolved for an event outside the timeline by event id.
+///
+/// The value is a non-authoritative compressor pointer that avoids a repeat
+/// `/state_ids` fetch. A successful positional check can later promote the
+/// materialized state into the event's authoritative state row.
+///
+/// A hit requires strict state materialization and a live create-event canary.
+/// Missing cache data remains a miss; materialization failures remain errors.
 #[implement(super::Service)]
-pub(super) async fn cached_resolved_state(
-	&self,
-	event_id: &EventId,
-) -> Option<HashMap<u64, OwnedEventId>> {
-	let shortstatehash: ShortStateHash = self
+pub(super) async fn cached_resolved_state(&self, event_id: &EventId) -> Result<Option<StateIds>> {
+	let Some(shortstatehash): Option<ShortStateHash> = self
 		.db
 		.eventid_resolvedstate
 		.get(event_id)
 		.await
 		.deserialized()
-		.ok()?;
+		.optional()?
+	else {
+		return Ok(None);
+	};
 
-	let state: HashMap<u64, OwnedEventId> = self
+	let state: StateIds = self
 		.services
 		.state_accessor
-		.state_full_ids(shortstatehash)
-		.collect()
-		.await;
+		.state_full_ids_strict(shortstatehash)
+		.try_collect()
+		.await?;
 
 	// A room purge drops the events this map names; the create event goes only in
 	// a full purge, so reject the hit when it is gone and let the caller refetch.
-	let create_shortstatekey = self
+	let Some(create_shortstatekey) = self
 		.services
 		.short
 		.get_shortstatekey(&StateEventType::RoomCreate, "")
 		.await
-		.ok()?;
+		.optional()?
+	else {
+		return Ok(None);
+	};
 
-	let create_event_id = state.get(&create_shortstatekey)?;
+	let Some(create_event_id) = state.get(&create_shortstatekey) else {
+		return Ok(None);
+	};
+
 	let create_present = self
 		.services
 		.timeline
 		.pdu_exists(create_event_id)
 		.await;
 
-	create_present.then_some(state)
+	let state = create_present.then_some(state);
+
+	Ok(state)
 }
 
 /// Persist the state resolved for `event_id` over federation so a later walk of

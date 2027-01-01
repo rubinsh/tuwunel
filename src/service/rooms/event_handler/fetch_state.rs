@@ -1,14 +1,19 @@
 use std::collections::{HashMap, hash_map};
 
 use futures::FutureExt;
-use ruma::{EventId, OwnedEventId, RoomId, RoomVersionId, ServerName, events::StateEventType};
+use ruma::{OwnedEventId, RoomId, ServerName, events::StateEventType};
 use serde::Deserialize;
-use tuwunel_core::{Err, Result, debug, debug_warn, err, implement, matrix::Event};
+use tuwunel_core::{Err, Result, debug, debug_warn, err, implement};
+use tuwunel_matrix::{Event, PduEvent, pdu::check_room_id};
 
+use super::eval::Eval;
 use crate::{
 	fetcher::{Op, Opts},
 	rooms::short::ShortStateKey,
 };
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Deserialize)]
 struct StateIdsResponse {
@@ -26,12 +31,7 @@ struct StateIdsResponse {
 )]
 pub(super) async fn fetch_state(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
-	event_id: &EventId,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
-	create_event_id: &EventId,
+	eval @ Eval { origin, room_id, event_id, .. }: Eval<'_>,
 ) -> Result<Option<HashMap<u64, OwnedEventId>>> {
 	let opts = Opts::new(Op::StateIds, room_id.to_owned())
 		.event_id(event_id.to_owned())
@@ -49,24 +49,44 @@ pub(super) async fn fetch_state(
 	let StateIdsResponse { pdu_ids } = serde_json::from_slice(&outcome.bytes)
 		.map_err(|e| err!(BadServerResponse("malformed state_ids response: {e}")))?;
 
+	self.assemble_state(pdu_ids, eval, &outcome.origin)
+		.await
+		.map(Some)
+}
+
+/// Walks each distinct state ID and keys the events by type and state key.
+///
+/// A repeated ID names the same event again, so it is dropped before the walks;
+/// two different events for one type and state key still refuse the state.
+#[implement(super::Service)]
+async fn assemble_state(
+	&self,
+	pdu_ids: Vec<OwnedEventId>,
+	eval @ Eval { room_id, create_event_id, .. }: Eval<'_>,
+	responder: &ServerName,
+) -> Result<HashMap<ShortStateKey, OwnedEventId>> {
+	let (pdu_ids, repeated) = distinct(pdu_ids);
+
+	if repeated > 0 {
+		debug_warn!(%responder, %room_id, repeated, "Dropped repeated state IDs");
+	}
+
 	debug!("Fetching state events");
 	let state_ids = pdu_ids.iter().map(AsRef::as_ref);
 	let state_vec = self
-		.fetch_auth(origin, room_id, state_ids, room_version, recursion_level)
-		.boxed()
+		.fetch_auth(eval, state_ids)
+		.boxed() // cold arm: federation fallback
 		.await;
 
 	let mut state: HashMap<ShortStateKey, OwnedEventId> = HashMap::with_capacity(state_vec.len());
 	for (pdu, _) in state_vec {
-		let state_key = pdu
-			.state_key()
-			.ok_or_else(|| err!(Database("Found non-state pdu in state events.")))?;
-
+		let state_key = room_state_key(&pdu, room_id)?;
+		let event_type = pdu.event_type().to_cow_str().into();
 		let shortstatekey = self
 			.services
 			.short
-			.get_or_create_shortstatekey(&pdu.kind().to_string().into(), state_key)
-			.await;
+			.get_or_create_shortstatekey(&event_type, state_key)
+			.await?;
 
 		match state.entry(shortstatekey) {
 			| hash_map::Entry::Vacant(v) => {
@@ -76,8 +96,7 @@ pub(super) async fn fetch_state(
 				return Err!(Request(InvalidParam(
 					"State event's type and state_key ({:?},{:?}) exists multiple times.",
 					pdu.event_type(),
-					pdu.state_key()
-						.expect("all state events have state_key"),
+					state_key,
 				)));
 			},
 		}
@@ -98,5 +117,22 @@ pub(super) async fn fetch_state(
 		return Err!(Database("Incoming event refers to wrong create event."));
 	}
 
-	Ok(Some(state))
+	Ok(state)
+}
+
+fn distinct(mut pdu_ids: Vec<OwnedEventId>) -> (Vec<OwnedEventId>, usize) {
+	let received = pdu_ids.len();
+
+	pdu_ids.sort_unstable();
+	pdu_ids.dedup();
+
+	let repeated = received.saturating_sub(pdu_ids.len());
+
+	(pdu_ids, repeated)
+}
+
+fn room_state_key<'a>(pdu: &'a PduEvent, room_id: &RoomId) -> Result<&'a str> {
+	check_room_id(pdu, room_id)?;
+	pdu.state_key()
+		.ok_or_else(|| err!(Database("Found non-state pdu in state events.")))
 }

@@ -49,11 +49,11 @@ cargo_profile="release" docker/bake.sh complement-tester complement-testee && \
   cargo_profile="release" docker/complement.sh
 ```
 
-##### Release build with stable Rust toolchain
+##### Release build with the msrv toolchain
 
 ```bash
 export cargo_profile="release"
-export rust_toolchain="stable"
+export rust_toolchain="msrv"
 docker/bake.sh complement-tester complement-testee && docker/complement.sh
 ```
 
@@ -164,25 +164,54 @@ baked self-signed certificate.
 A heterogeneous run does not match the homogeneous baseline in
 `tests/complement/results.jsonl`, so any interop selector switches the run to
 report-only: results land under `tests/complement/interop/` and the baseline
-gate is skipped. The run prints a pass/fail/skip summary instead. A dedicated
-interop baseline (to gate the Synapse-vs-Tuwunel matrix on regressions) is a
-natural follow-up.
+gate is skipped. The run prints a pass/fail/skip summary instead.
+
+The CI boards still diff each run against that homogeneous baseline, but with a
+list of expected differences laid over it, one file per direction:
+`tests/complement/interop/expected-forward.jsonl` and `expected-inverse.jsonl`.
+Each uses the row format of `results.jsonl`. It lists the tests whose result
+against Synapse reliably differs from Tuwunel against itself, with the result
+they reach against the peer. The board then shows a listed failure as known and
+a listed pass as stable, so its diff holds only changes from either.
+
+Add an entry only once a test differs the same way run after run. Remove it when
+the homogeneous result catches up. The job log warns about any entry that
+already matches the homogeneous baseline. Gating the interop runs on regressions
+remains a follow-up.
 
 ##### In CI
 
-CI carries an `Interop (synapse)` job that reuses the homogeneous run's
-`complement-tester` and `complement-testee` images and runs them against the
-published Synapse image as `hs2`. Because the run is report-only it never gates
-the pipeline; its outcome is the per-run step summary plus the uploaded
-`complement_interop_*` artifacts. It is off by default and runs only when
-requested, either way:
+CI carries two interop jobs, both reusing the homogeneous run's
+`complement-tester` and `complement-testee` images. `Interoperability (synapse)`
+runs them against the published Synapse image as `hs2`;
+`Interoperability Inverted (synapse)` swaps the roles so Synapse drives as `hs1`
+and Tuwunel answers as `hs2`, exercising the responder side. The peer name in
+both titles comes from `complement_interop_peer`, which defaults to `synapse`.
+Because the runs are report-only they never gate the pipeline; their outcome is
+the per-run step summary plus the uploaded `complement_interop_*` artifacts.
+`complement_interop_board` and `complement_interop_inverse_board` are the
+forward and inverted jobs' board artifacts. Each holds that job's board as a
+small JSON digest: the tally, the regressed and progressed tests, and the
+top-level tests scored as having deployed a peer. You can recover a run's tally
+and diff from the digest without downloading the large log artifact that the
+peer filter reads.
 
-- put `[ci interop]` in the commit message of a pushed branch, or
-- dispatch the `Main` workflow with `enable_test_interop` set (and optionally
-  `interop_run` to narrow the selector).
+The Synapse image is pulled by a floating tag (`latest`), so the job log
+records the image ID and repository digest that each pull resolved to. Use them
+to tell which Synapse build a run tested.
 
-The job builds on the same `complement` images, so it does not run when the
-Complement stage is disabled.
+**Both run by default, on every pipeline.** The `Main` workflow exposes
+`enable_test_complement_interop` and `enable_test_complement_interop_inverse` as
+dispatch inputs, plus `complement_interop_run` to narrow the selector. Those two
+inputs are declared `default: false`, but the default is **inert**: they are
+consumed as `fromJSON(inputs.<name> || 'true')`, and a false boolean is falsy in
+a GitHub expression, so the `|| 'true'` branch is taken whether the box is ticked
+or not. There is no commit-message directive for interop.
+
+To actually skip them, disable the Complement stage: both jobs additionally
+require `enable_complement` and `enable_complement_debug`, so neither runs when
+Complement is off. The inverted job also requires the forward job's
+`enable_complement_interop`, so it cannot run alone.
 
 ##### Known limitation: blueprint construction
 

@@ -62,7 +62,7 @@ struct Seen {
 	/// The sender's room notification count.
 	count: Option<u64>,
 
-	/// The position of the sender's unthreaded private marker.
+	/// The position of the sender's main timeline private marker.
 	marker: Option<u64>,
 
 	/// Whether the sender's notification counter was held.
@@ -270,7 +270,8 @@ fn pdu(kind: &str) -> Result<PduEvent> {
 /// An append stages its sender's marker and reset in the event's own write,
 /// under the sender's notification counter lock.
 ///
-/// It clears the suppressed pushes the reset covers only after that write,
+/// A message outside any thread reads the main timeline alone, so the sender's
+/// unread thread keeps its counts and stamp. It clears the suppressed pushes the reset covers only after that write,
 /// keeping the one queued at the event itself.
 #[tokio::test]
 async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
@@ -371,15 +372,17 @@ async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
 	let thread_notifications = notifications.qry(&(sender, room, root)).await;
 	let thread_highlights = highlights.qry(&(sender, room, root)).await;
 	let thread_stamp = last_reads.qry(&(room, sender, root)).await;
-	let thread_marker = markers.qry(&(room, sender, "main")).await;
-	let thread_rows = [thread_notifications, thread_highlights, thread_stamp, thread_marker];
+	let thread_rows = [thread_notifications, thread_highlights, thread_stamp]
+		.map(|row| row.deserialized::<u64>().ok());
+
 	let stamp = pusher
 		.last_notification_read(sender, room)
 		.await?;
 
-	let marker = receipts
-		.private_read_get_count(room, sender)
-		.await?;
+	let marker: (u64, Option<u64>) = markers
+		.qry(&(room, sender, "main"))
+		.await
+		.deserialized()?;
 
 	let announced = receipts
 		.last_privateread_update(sender, room)
@@ -387,7 +390,7 @@ async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
 
 	assert_eq!(pusher.notification_count(sender, room).await, 0, "the count is cleared");
 	assert_eq!(pusher.highlight_count(sender, room).await, 0, "and the highlights");
-	assert!(thread_rows.iter().all(Result::is_err), "every thread row is swept");
+	assert_eq!(thread_rows, [Some(2), Some(1), Some(1)], "the thread stays unread");
 	assert_eq!(stamp, count, "read through it");
 	assert_eq!(marker, (count, Some(ts)), "the marker is at the event");
 	assert_eq!(announced, gate, "unannounced");
@@ -586,7 +589,8 @@ impl Wake for AtCommit {
 			.deserialized()
 			.ok();
 
-		let marker = read("roomuserid_privateread", &roomuser)
+		let main = serialize_to_vec((room, sender, "main")).expect("a room, user and thread key");
+		let marker = read("roomuserid_privateread", &main)
 			.deserialized()
 			.ok()
 			.map(|(position, _): (u64, Option<u64>)| position);

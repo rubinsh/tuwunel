@@ -432,6 +432,14 @@ where
 		.into_iter()
 		.chain(install.departed());
 
+	// A send reads only its own scope: a reply in a thread reads that thread,
+	// anything else the main timeline. Push resolves the thread only for an
+	// event with recipients, so it is resolved here for the sender.
+	let sender_scope = match self.services.threads.get_thread_id(pdu).await {
+		| Some(root) => ReceiptThread::Thread(root),
+		| None => ReceiptThread::Main,
+	};
+
 	// Push and a redaction's refund select the counter locks, which precede the
 	// replay's staging, so both read the members the replay changes from its
 	// preparation.
@@ -486,7 +494,7 @@ where
 	let reset = Reset {
 		user_id,
 		room_id,
-		thread: &ReceiptThread::Unthreaded,
+		thread: &sender_scope,
 		stamp: *next_count,
 	};
 
@@ -745,8 +753,11 @@ async fn replaced_join(&self, pdu: &PduEvent, prev_state: Option<&PduEvent>) -> 
 }
 
 /// Stages the sender's own read of its event: the private marker at the event,
-/// unannounced, and the reset of the sender's counts in the room, every
-/// thread's included, read through the event.
+/// unannounced, and the reset of the sender's counts in the event's own scope,
+/// its thread or the main timeline, read through the event.
+///
+/// Unread counts in the room's other scopes stay, so writing in a room does not
+/// read its threads.
 ///
 /// The sending client then gets no notification for what it sent. The caller
 /// holds the sender's counters through the commit.

@@ -12,7 +12,7 @@ use tuwunel_core::{
 	warn,
 };
 use tuwunel_database::{
-	Deserialized, Ignore, IgnoreAll, Interfix, KeyBuf, Map, Txn,
+	Deserialized, Ignore, IgnoreAll, Interfix, KeyBuf, Map, SEP, Txn,
 	deserialize_from_slice as deserialize_key,
 };
 use tuwunel_matrix::{
@@ -452,11 +452,31 @@ pub async fn notification_count(&self, user_id: &UserId, room_id: &RoomId) -> u6
 #[implement(super::Service)]
 #[tracing::instrument(level = "trace", skip(self), ret)]
 pub async fn global_notification_count(&self, user_id: &UserId) -> u64 {
+	self.joined_notification_count(user_id, false)
+		.await
+}
+
+/// Return the user's account-wide unread count without thread replies.
+///
+/// Joined main rows contribute to a saturating total.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip(self), ret)]
+pub async fn global_main_notification_count(&self, user_id: &UserId) -> u64 {
+	self.joined_notification_count(user_id, true)
+		.await
+}
+
+#[implement(super::Service)]
+async fn joined_notification_count(&self, user_id: &UserId, main_only: bool) -> u64 {
 	self.db
 		.userroomid_notificationcount
 		.stream_prefix_raw(&(user_id, Interfix))
 		.ignore_err()
 		.ready_filter_map(|(key, count)| {
+			if main_only && is_thread_key(key) {
+				return None;
+			}
+
 			let count = u64_from_bytes(count)
 				.inspect_err(|error| warn_unreadable(key, error))
 				.ok()?;
@@ -476,6 +496,15 @@ pub async fn global_notification_count(&self, user_id: &UserId) -> u64 {
 		})
 		.ready_fold(0_u64, u64::saturating_add)
 		.await
+}
+
+/// Whether a count row is `(user, room, root)` rather than `(user, room)`.
+/// `SEP` is never a UTF-8 byte, so it only occurs between key parts.
+pub(super) fn is_thread_key(key: &[u8]) -> bool {
+	key.iter()
+		.filter(|&&byte| byte == SEP)
+		.nth(1)
+		.is_some()
 }
 
 fn warn_unreadable(key: &[u8], error: &Error) {

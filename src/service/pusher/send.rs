@@ -125,7 +125,7 @@ pub async fn send_badge_notice(&self, user_id: &UserId, pusher: &Pusher) -> Resu
 		return Ok(());
 	};
 
-	let unread = UInt::new_saturating(self.global_notification_count(user_id).await);
+	let unread = self.badge_count(user_id, route).await;
 
 	if self.sent_badge(user_id, &pusher.ids.pushkey) == Some(unread) {
 		return Ok(());
@@ -239,6 +239,15 @@ fn counted(&self) -> bool {
 		})
 }
 
+/// Whether the pusher asked for a badge without thread replies.
+#[implement(Route, params = "<'_>")]
+fn main_only(&self) -> bool {
+	self.data()
+		.get("com.chat-harness.badge_main_only")
+		.and_then(JsonValue::as_bool)
+		.eq(&Some(true))
+}
+
 #[implement(Route, params = "<'_>")]
 fn data(&self) -> &JsonObject {
 	match self {
@@ -255,6 +264,19 @@ fn event_id_only(&self) -> bool {
 	};
 
 	format == Some(&PushFormat::EventIdOnly)
+}
+
+/// The unread total this pusher shows: every joined room's main timeline and
+/// threads, or main timelines alone when its data asks for that.
+#[implement(super::Service)]
+async fn badge_count(&self, user_id: &UserId, route: Route<'_>) -> UInt {
+	let unread = if route.main_only() {
+		self.global_main_notification_count(user_id).await
+	} else {
+		self.global_notification_count(user_id).await
+	};
+
+	UInt::new_saturating(unread)
 }
 
 /// Builds the notification an event sends to a pusher, without its devices.
@@ -274,7 +296,7 @@ async fn event_notification<Pdu: Event>(
 	let room_id = event.room_id();
 	let unread = route
 		.counted()
-		.then_async(async || UInt::new_saturating(self.global_notification_count(user_id).await));
+		.then_async(|| self.badge_count(user_id, route));
 
 	let ids = Notification {
 		event_id: event.event_id().to_owned().into(),

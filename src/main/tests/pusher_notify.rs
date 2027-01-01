@@ -24,6 +24,7 @@ use tuwunel_core::{
 			error::ErrorKind,
 		},
 		device_id,
+		events::receipt::ReceiptThread,
 		presence::PresenceState,
 		push::{HttpPusherData, PushFormat, Ruleset},
 	},
@@ -57,6 +58,7 @@ struct StubPusherConfig<'a> {
 	path: &'a str,
 	event_id_only: bool,
 	disable_badge_count: bool,
+	badge_main_only: bool,
 	response_body: &'a str,
 }
 
@@ -79,6 +81,7 @@ impl<'a> StubPusherConfig<'a> {
 			path: NOTIFY_PATH,
 			event_id_only: false,
 			disable_badge_count: false,
+			badge_main_only: false,
 			response_body,
 		}
 	}
@@ -735,6 +738,7 @@ async fn run_cases(services: &Services) -> Result {
 	counts_only_delivery(&fixture, &room_id, &other_room_id).await?;
 	account_wide_count_delivery(&fixture, &room_id).await?;
 	badge_count_opt_out(&fixture).await?;
+	badge_main_only(&fixture, &room_id).await?;
 	badge_delivery_memo(&fixture, &room_id).await?;
 	badge_bypasses_suppression(&fixture).await?;
 	corrupt_count_rows_skipped(&fixture, &room_id).await
@@ -1082,6 +1086,70 @@ async fn badge_count_opt_out(fixture: &Fixture<'_>) -> Result {
 	}
 }
 
+/// A pusher that asks for main timelines alone gets no thread replies in its
+/// count, in an event notification and in a badge refresh. Reading the last
+/// main message sends an explicit zero while threads are still unread. A
+/// pusher that doesn't ask keeps the whole total.
+async fn badge_main_only(fixture: &Fixture<'_>, room_id: &RoomId) -> Result {
+	let pusher_service = &fixture.services.pusher;
+	let unread = fixture
+		.services
+		.db
+		.get("userroomid_notificationcount")?;
+
+	let root = EventId::parse(EVENT_ID)?;
+
+	unread.put((fixture.user, room_id), 2_u64);
+	unread.put((fixture.user, room_id, &root), 7_u64);
+
+	let config = StubPusherConfig {
+		badge_main_only: true,
+		..StubPusherConfig::new(r#"{"rejected":[]}"#)
+	};
+	let (main_only, _action, mut main_only_rx, _main_only_stub) =
+		stub_pusher(fixture, "pk-badge-main-only", config).await?;
+
+	let config = StubPusherConfig::new(r#"{"rejected":[]}"#);
+	let (whole, _action, mut whole_rx, _whole_stub) =
+		stub_pusher(fixture, "pk-badge-whole", config).await?;
+
+	for pusher in [&main_only, &whole] {
+		pusher_service
+			.send_push_notice(fixture.user, pusher, fixture.ruleset, fixture.pdu)
+			.await?;
+	}
+
+	assert_eq!(recv_counts(&mut main_only_rx).await?, json!({"unread": 2}));
+	assert_eq!(recv_counts(&mut whole_rx).await?, json!({"unread": 9}));
+
+	// The main timeline's receipt; the thread stays unread.
+	pusher_service
+		.reset_notification_counts_for_thread(fixture.user, room_id, None, &ReceiptThread::Main)
+		.await;
+
+	for pusher in [&main_only, &whole] {
+		pusher_service
+			.send_badge_notice(fixture.user, pusher)
+			.await?;
+	}
+
+	assert_eq!(recv_counts(&mut main_only_rx).await?, json!({"unread": 0}));
+	assert_eq!(recv_counts(&mut whole_rx).await?, json!({"unread": 7}));
+
+	Ok(())
+}
+
+async fn recv_counts(rx: &mut CaptureRx) -> Result<Value> {
+	let (_, body) = recv(rx).await?;
+	let body: Value = serde_json::from_slice(&body)
+		.map_err(|e| err!("push notification body was not json: {e}"))?;
+
+	notification(&body)?
+		.get("counts")
+		.cloned()
+		.ok_or_else(|| err!("push notification has no counts"))
+}
+
 /// Covers the badge delivery memo.
 ///
 /// An unchanged total is not re-sent, a changed total is, an event
@@ -1314,7 +1382,16 @@ async fn stub_pusher(
 ) -> Result<StubPusher> {
 	let listener = TcpListener::bind("127.0.0.1:0").await?;
 	let url = format!("http://{}{}", listener.local_addr()?, config.path);
-	let action = pusher_action(pushkey, url, config.event_id_only, config.disable_badge_count);
+	let mut action =
+		pusher_action(pushkey, url, config.event_id_only, config.disable_badge_count);
+
+	if config.badge_main_only
+		&& let PusherAction::Post(post) = &mut action
+		&& let PusherKind::Http(http) = &mut post.pusher.kind
+	{
+		http.data
+			.insert("com.chat-harness.badge_main_only".into(), Value::Bool(true));
+	}
 
 	fixture
 		.services

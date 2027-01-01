@@ -37,7 +37,7 @@ use tuwunel_database::{
 };
 use tuwunel_matrix::pdu::{PduBuilder, PduEvent, PduId, RawPduId};
 
-use super::{Data, ExtractRelatesTo, Notified, send::priority};
+use super::{Data, ExtractRelatesTo, Notified, notification::is_thread_key, send::priority};
 use crate::{
 	Services,
 	rooms::read_receipt::PrivateRead,
@@ -102,6 +102,12 @@ fn thread_key(root: &EventId) -> Vec<u8> {
 }
 fn interfix_prefix() -> Vec<u8> {
 	serialize_to_vec((user(), room(), Interfix)).expect("serialize prefix")
+}
+
+#[test]
+fn thread_key_is_told_from_main_key() {
+	assert!(!is_thread_key(&main_key()));
+	assert!(is_thread_key(&thread_key(root_a())));
 }
 
 /// Main `(user, room)` and thread `(user, room, root)` rows share a CF.

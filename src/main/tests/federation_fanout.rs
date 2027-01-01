@@ -148,8 +148,7 @@ struct Peer {
 /// in the room. A join, a repeated join, a leave and a knock submitted through
 /// the membership routes reach the room's servers, as does a countersigned
 /// invite. The invitee's server receives no second copy of the invite. A
-/// threaded reply to an unknown root reaches them although its thread effect
-/// fails, and its retry sends no other event.
+/// threaded reply to an unknown root is refused and reaches none of them.
 #[test]
 fn events_reach_the_servers_their_producers_name() -> Result {
 	boot("federation-fanout", OPTIONS, fan_out)
@@ -189,7 +188,7 @@ async fn fan_out(services: &Services, base: &str) -> Result {
 	a_kick_reaches_the_kicked_members_server(&alice, [&room_peer, &other], &room_id).await?;
 	the_membership_routes_reach_the_room(&alice, &room_peer, &carol_id, &room_id).await?;
 	an_invite_reaches_the_room_alone(&alice, [&room_peer, &other], &room_id).await?;
-	a_reply_whose_thread_fails_is_sent_once(&alice, &room_peer, &room_id).await
+	a_reply_to_an_unknown_thread_is_not_sent(&alice, &room_peer, &room_id).await
 }
 
 /// A peer's join, delivered in its transaction, is stored and queued for no
@@ -325,12 +324,9 @@ async fn an_invite_reaches_the_room_alone(
 	Ok(())
 }
 
-/// A threaded reply to an unknown root is stored and reaches the room's
-/// servers although its thread effect fails.
-///
-/// A retry under its transaction ID answers the stored event and sends no
-/// other.
-async fn a_reply_whose_thread_fails_is_sent_once(
+/// A threaded reply to an unknown root is refused before it is stored, so
+/// neither it nor its retry reaches the room's servers.
+async fn a_reply_to_an_unknown_thread_is_not_sent(
 	alice: &Client<'_>,
 	peer: &Peer,
 	room_id: &RoomId,
@@ -345,27 +341,27 @@ async fn a_reply_whose_thread_fails_is_sent_once(
 
 	let path = format!("rooms/{room_id}/send/m.room.message/orphan");
 	let mark = peer.mark();
-	let response = alice
-		.request(Method::PUT, &alice.url(&path), &orphan)
+	let before = latest(services, room_id).await?;
+
+	for _ in 0..2 {
+		let response = alice
+			.request(Method::PUT, &alice.url(&path), &orphan)
+			.await?;
+
+		refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
+
+		assert_eq!(latest(services, room_id).await?, before, "the reply was stored");
+	}
+
+	// A later message bounds the wait: the peer gets it and nothing else.
+	let after = alice
+		.send_text(room_id, "after-orphan", "after the orphan")
 		.await?;
 
-	let stored = latest(services, room_id).await?;
-	let error = refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
-	let thread_error = error["error"]
-		.as_str()
-		.is_some_and(|text| text.contains("thread message"));
+	peer.delivered(&after, 1).await?;
+	handed_off(services, &after, DELIVERY_TIMEOUT).await?;
 
-	assert!(thread_error, "not the thread error: {error}");
-
-	peer.delivered(&stored, 1).await?;
-
-	let retry = alice.put_event(&path, &orphan).await?;
-
-	handed_off(services, &stored, DELIVERY_TIMEOUT).await?;
-
-	assert_eq!(retry, stored, "the retry answered another event");
-	assert_eq!(peer.count(&stored), 1, "the peer got the reply more than once");
-	assert_eq!(peer.distinct_since(mark), [stored], "the peer got another event");
+	assert_eq!(peer.distinct_since(mark), [after], "the peer got another event");
 
 	Ok(())
 }

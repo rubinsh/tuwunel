@@ -325,9 +325,10 @@ fn highlights(reply: &Value, event_id: &EventId) -> Option<bool> {
 
 /// A send's retry returns the event ID recorded for its transaction.
 ///
-/// A send stored with an error, a reaction now a duplicate of itself, and a
-/// response recorded under the unscoped key each answer a retry with the event
-/// first stored, and append nothing.
+/// A reaction now a duplicate of itself and a response recorded under the
+/// unscoped key each answer a retry with the event first stored, and append
+/// nothing. A reply refused for its thread root stores nothing and records no
+/// response.
 async fn sends(services: &Services, base: &str) -> Result {
 	let author = register(services, "author", TOKEN).await?;
 	let (_, device, _) = services.users.find_from_token(TOKEN).await?;
@@ -340,8 +341,7 @@ async fn sends(services: &Services, base: &str) -> Result {
 		room_id: &room,
 	};
 
-	// An unknown thread root passes the send's checks and fails the thread
-	// effect after the event is stored.
+	// An unknown thread root is refused before the event is stored.
 	let orphan = json!({
 		"msgtype": "m.text",
 		"body": "orphan",
@@ -349,29 +349,24 @@ async fn sends(services: &Services, base: &str) -> Result {
 	});
 
 	let path = format!("rooms/{room}/send/m.room.message/orphan");
-	let response = client
-		.request(Method::PUT, &client.url(&path), &orphan)
-		.await?;
+	let before = latest(services, &room).await?;
 
-	let stored = latest(services, &room).await?;
-	let event = client.event(&room, &stored).await?;
-	let error = refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
-	let thread_error = error["error"]
-		.as_str()
-		.is_some_and(|text| text.contains("thread message"));
+	for _ in 0..2 {
+		let response = client
+			.request(Method::PUT, &client.url(&path), &orphan)
+			.await?;
 
-	assert!(thread_error, "not the thread error: {error}");
-	assert_eq!(event["content"]["body"], "orphan", "the send was not stored: {event}");
+		refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
 
-	let retry = client.put_event(&path, &orphan).await?;
+		assert_eq!(latest(services, &room).await?, before, "the refused send was stored");
+	}
+
 	let recorded = services
 		.transaction_ids
 		.existing_room_txnid(txn("orphan"), RoomScope::Send("m.room.message"))
-		.await?;
+		.await;
 
-	assert_eq!(retry, stored, "the retry answered another event");
-	assert_eq!(&*recorded, stored.as_bytes(), "the transaction records another event");
-	assert_eq!(latest(services, &room).await?, stored, "the retry appended an event");
+	assert!(recorded.is_err(), "the refused send recorded a response");
 
 	let target = client
 		.send_text(&room, "target", "target")

@@ -511,16 +511,13 @@ async fn failed_sends_are_kept(
 
 /// A send stored before a later step fails still stands as sent.
 ///
-/// The reply names a thread root this server lacks, so thread indexing fails
-/// once the event is already in the room.
+/// The body is no string, so the step looking for an admin command fails once
+/// the event is already in the room.
 async fn stored_send_stands(alice: &Client<'_>, room: &RoomId) -> Result {
-	let content = json!({
-		"body": "x",
-		"m.relates_to": { "rel_type": "m.thread", "event_id": "$absent:localhost" },
-	});
+	let content = json!({ "body": 5 });
 
 	let delay_id = alice
-		.schedule_dedicated(room, "m.room.message", "orphan", &content)
+		.schedule_dedicated(room, "m.room.message", "unreadable", &content)
 		.await?;
 
 	alice.act(&delay_id, "send").await?;

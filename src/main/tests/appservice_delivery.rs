@@ -224,8 +224,8 @@ async fn pushed_orphan(&self, transactions: &mut Transactions) -> Result {
 
 /// Sends a local reply to a thread root the server lacks, then retries it.
 ///
-/// The first send returns the thread error and the retry the stored event's
-/// ID, and the appservice receives the event once.
+/// Both sends are refused before anything is stored, and the appservice never
+/// receives the reply.
 #[implement(Bridged, params = "<'_>")]
 #[tracing::instrument(level = "debug", skip_all)]
 async fn retried_orphan(&self, transactions: &mut Transactions) -> Result {
@@ -236,36 +236,32 @@ async fn retried_orphan(&self, transactions: &mut Transactions) -> Result {
 	});
 
 	let path = format!("rooms/{}/send/m.room.message/orphan", self.room_id);
-	let response = self
-		.author
-		.request(Method::PUT, &self.author.url(&path), &orphan)
-		.await?;
+	let before = latest(self.services, self.room_id).await?;
 
-	let stored = latest(self.services, self.room_id).await?;
+	for _ in 0..2 {
+		let response = self
+			.author
+			.request(Method::PUT, &self.author.url(&path), &orphan)
+			.await?;
 
-	let error = refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
+		refused(response, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
 
-	assert_eq!(error["error"], THREAD_ERROR, "not the thread error: {error}");
+		assert_eq!(latest(self.services, self.room_id).await?, before, "it was stored");
+	}
 
-	let retry = self.author.put_event(&path, &orphan).await?;
-
-	assert_eq!(retry, stored, "the retry answered another event");
-
-	// With no record failing, an appservice's events go out in room order, so
-	// the later message arrives after any copy of the reply.
+	// An appservice's events go out in room order, so the later message arrives
+	// after any copy of the reply.
 	let after = self
 		.author
 		.send_text(self.room_id, "after", "after the orphan")
 		.await?;
 
 	let events = delivered(transactions, &after).await?;
-	let copies: Vec<_> = events
+	let arrived = events
 		.iter()
-		.filter(|event| event["content"]["body"] == "local orphan")
-		.filter_map(|event| event["event_id"].as_str())
-		.collect();
+		.any(|event| event["content"]["body"] == "local orphan");
 
-	assert_eq!(copies, [stored.as_str()], "the reply did not arrive once");
+	assert!(!arrived, "the refused reply arrived");
 
 	Ok(())
 }

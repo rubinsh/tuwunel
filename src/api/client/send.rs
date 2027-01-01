@@ -6,9 +6,8 @@ use ruma::{
 		send_message_event, send_message_event::v3::Response as SendMessageResponse,
 	},
 	events::{
-		AnyMessageLikeEventContent, MessageLikeEventType,
-		reaction::ReactionEventContent,
-		room::{encrypted::Relation, redaction::RoomRedactionEventContent},
+		AnyMessageLikeEventContent, MessageLikeEventType, reaction::ReactionEventContent,
+		room::redaction::RoomRedactionEventContent,
 	},
 	serde::Raw,
 };
@@ -30,7 +29,15 @@ use crate::{
 #[derive(Deserialize)]
 struct ExtractRelatesTo {
 	#[serde(rename = "m.relates_to")]
-	relates_to: Relation,
+	relates_to: ThreadRelation,
+}
+
+/// A relation read leniently, so a thread relation naming no valid event is
+/// told from no thread relation.
+#[derive(Deserialize)]
+struct ThreadRelation {
+	rel_type: Option<String>,
+	event_id: Option<String>,
 }
 
 /// The sender's policy verdict on a message event it admits.
@@ -237,9 +244,10 @@ async fn check_suspended_send(
 /// Applies the room's content rules for sending a message event, under the
 /// room lock.
 ///
-/// Refuses a duplicate reaction, a call invite in a public room, a thread
-/// rooted at an event that itself carries a relation, and a suspended sender's
-/// message to the server's admins once the room no longer qualifies.
+/// Refuses a duplicate reaction, a call invite in a public room, a thread whose
+/// root is missing, in another room or itself carries a relation, and a
+/// suspended sender's message to the server's admins once the room no longer
+/// qualifies.
 #[tracing::instrument(level = "debug", skip_all)]
 pub(crate) async fn check_send_content(
 	services: &Services,
@@ -254,7 +262,7 @@ pub(crate) async fn check_send_content(
 	try_join3(
 		check_duplicate_reaction(services, event_type, sender_user, content),
 		check_public_call_invite(services, event_type, room_id),
-		check_nested_thread(services, content),
+		check_thread_root(services, room_id, content),
 	)
 	.await
 	.map(|((), (), ())| ())
@@ -307,21 +315,44 @@ async fn check_duplicate_reaction(
 	Err!(Request(DuplicateAnnotation("Duplicate reactions are not allowed.")))
 }
 
+// A client's send in a thread names a root already in this room's timeline. The
+// append checks the root only as it stores the event, so a reply to an unknown
+// root, or to one in another room, would stay in the room beside its error.
+//
 // MSC3440/Matrix 1.4: a thread may not target an event whose `m.relates_to`
 // names a rel_type or cannot be read; the spec assigns this 400 M_UNKNOWN.
-async fn check_nested_thread(
+async fn check_thread_root(
 	services: &Services,
+	room_id: &RoomId,
 	body: &Raw<AnyMessageLikeEventContent>,
 ) -> Result {
-	let Ok(ExtractRelatesTo { relates_to: Relation::Thread(thread) }) =
-		body.deserialize_as_unchecked()
-	else {
+	let Ok(ExtractRelatesTo { relates_to }) = body.deserialize_as_unchecked() else {
 		return Ok(());
 	};
 
-	let Ok(root) = services.timeline.get_pdu(&thread.event_id).await else {
+	if relates_to.rel_type.as_deref() != Some("m.thread") {
 		return Ok(());
+	}
+
+	let Some(root_id) = relates_to
+		.event_id
+		.as_deref()
+		.and_then(|id| EventId::parse(id).ok())
+	else {
+		return Err!(Request(InvalidParam("Thread relation has no valid root event_id.")));
 	};
+
+	let Ok(root) = services
+		.timeline
+		.get_non_outlier_pdu(&root_id)
+		.await
+	else {
+		return Err!(Request(InvalidParam("Thread root not found.")));
+	};
+
+	if root.room_id() != room_id {
+		return Err!(Request(InvalidParam("Thread root is not in this room.")));
+	}
 
 	if !root.is_relation_child() {
 		return Ok(());

@@ -21,7 +21,7 @@ use tuwunel_core::{
 use tuwunel_matrix::Event;
 use url::Url;
 
-use super::{Evaluate, webpush::Notice};
+use super::{Evaluate, guard::Verdict, webpush::Notice};
 
 /// Where a pusher's notices go.
 ///
@@ -83,20 +83,31 @@ where
 		"Push notice decision",
 	);
 
-	if notify || self.services.config.push.everything {
-		let tweaks: Vec<Tweak> = actions
-			.iter()
-			.filter_map(|action| match action {
-				| Action::SetTweak(tweak) => Some(tweak.clone()),
-				| _ => None,
-			})
-			.collect();
-
-		self.send_notice(user_id, pusher, tweaks, event)
-			.await?;
+	if !notify && !self.services.config.push.everything {
+		return Ok(());
 	}
 
-	Ok(())
+	let Verdict::Send { burst } = self.guard_notice(user_id, pusher, event).await else {
+		return Ok(());
+	};
+
+	let tweaks: Vec<Tweak> = actions
+		.iter()
+		.filter_map(|action| match action {
+			| Action::SetTweak(tweak) => Some(tweak.clone()),
+			| _ => None,
+		})
+		.collect();
+
+	let sent = self
+		.send_notice(user_id, pusher, tweaks, event)
+		.await;
+
+	if sent.is_err() && burst {
+		self.guard_send_failed(user_id, pusher, event);
+	}
+
+	sent
 }
 
 /// Send an account-wide counts-only notification to a pusher.

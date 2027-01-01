@@ -7,6 +7,7 @@ mod append;
 mod badge;
 mod counters;
 mod email;
+mod guard;
 mod notification;
 mod redact;
 mod request;
@@ -61,6 +62,7 @@ pub use self::{
 	append::{Notified, Placed, Push, Pushed},
 	counters::Counters,
 	email::Outcome as EmailOutcome,
+	guard::ACTIVITY_TTL_MS,
 	notification::Reset,
 	suppressed::{SuppressedPushes, SuppressedRooms},
 	webpush::Answer,
@@ -155,6 +157,7 @@ pub struct Service {
 	db: Data,
 	suppressed: suppressed::SuppressedQueue,
 	sent_badges: SentBadges,
+	guard: guard::Guard,
 	email_wakes: email::Wakes,
 	email_locks: email::Locks,
 	/// Serializes eviction through registration across users, with one entry
@@ -200,6 +203,7 @@ impl crate::Service for Service {
 			},
 			suppressed: suppressed::SuppressedQueue::default(),
 			sent_badges: SentBadges::default(),
+			guard: guard::Guard::default(),
 			email_wakes: email::Wakes::default(),
 			email_locks: MutexMap::new(),
 			registration_locks: MutexMap::new(),
@@ -598,6 +602,7 @@ async fn remove_pusher(&self, sender: &UserId, pushkey: &str) {
 	self.erase_pusher(sender, pushkey);
 	self.clear_suppressed_pushkey(sender, pushkey);
 	self.forget_sent_badge(sender, pushkey);
+	self.guard_forget_pusher(sender, pushkey);
 
 	// Last: a cancelled removal leaves only email rows, cleared at boot or by a new email pusher.
 	self.forget_email_state(sender, pushkey).await;

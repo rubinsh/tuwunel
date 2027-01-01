@@ -26,6 +26,7 @@ pub(crate) mod media_legacy;
 pub(crate) mod membership;
 pub(crate) mod message;
 pub(crate) mod notice;
+pub(crate) mod notify_activity;
 pub(crate) mod openid;
 pub(crate) mod presence;
 pub(crate) mod profile;
@@ -134,6 +135,7 @@ pub(crate) use self::{
 		leave_room_route, unban_user_route,
 	},
 	message::{get_message_events_route, ignored_filter, is_ignored_pdu},
+	notify_activity::notify_activity_route,
 	openid::create_openid_token_route,
 	presence::{get_presence_route, set_presence_route},
 	profile::{

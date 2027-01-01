@@ -17,6 +17,7 @@ pub(crate) mod dehydrated_device;
 pub(crate) mod delayed_events;
 pub(crate) mod device;
 pub(crate) mod directory;
+pub(crate) mod ephemeral;
 pub(crate) mod events;
 pub(crate) mod filter;
 pub(crate) mod keys;
@@ -109,6 +110,7 @@ pub(crate) use self::{
 		get_public_rooms_filtered_route, get_public_rooms_route, get_room_visibility_route,
 		set_room_visibility_route,
 	},
+	ephemeral::put_ephemeral_event_route,
 	events::events_route,
 	filter::{create_filter_route, get_filter_route},
 	keys::{

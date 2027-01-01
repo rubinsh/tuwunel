@@ -213,6 +213,8 @@ pub fn clear_covered_pushes(&self, Reset { user_id, room_id, thread, stamp }: Re
 /// receipt, so a later receipt already stored for a scope still holds. An
 /// unknown position (`None`) resets the scope.
 ///
+/// A thread receipt acknowledging the thread's own root changes nothing.
+///
 /// `Unthreaded` covers the main timeline and every thread, `Main` the main
 /// timeline, and `Thread(root)` that thread. The last-read stamps gate sync
 /// output, so they take a new count like a reset's; callers dispatch the badge
@@ -228,6 +230,11 @@ pub async fn read_notification_counts(
 	thread: &ReceiptThread,
 	read_up_to: Option<u64>,
 ) {
+	// The root sits before its replies, so a receipt on it reads none of them.
+	if matches!(thread, ReceiptThread::Thread(root) if acknowledged == Some(root)) {
+		return;
+	}
+
 	let Some(read_up_to) = read_up_to else {
 		self.reset_notification_counts_for_thread(user_id, room_id, acknowledged, thread)
 			.await;

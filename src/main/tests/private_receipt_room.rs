@@ -42,6 +42,10 @@ async fn foreign_room_receipts(services: &Services, base: &str) -> Result {
 
 	let foreign_event = message(&client, &foreign).await?;
 
+	// A send reads only its own scope, so the unthreaded markers start here.
+	assert_receipt_status(&client, &room, &local_event, 200).await?;
+	assert_receipt_status(&client, &foreign, &foreign_event, 200).await?;
+
 	let before = private_count(services, &room, &user).await?;
 
 	assert!(private_count(services, &foreign, &user).await? > before);

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
-use futures::{StreamExt, stream::select};
-use ruma::{EventId, OwnedEventId, RoomId, UserId, events::receipt::ReceiptThread};
+use futures::{StreamExt, future::join, stream::select};
+use ruma::{EventId, OwnedEventId, RoomId, UserId, events::receipt::ReceiptThread, push::Action};
 use serde::Serialize;
 use tuwunel_core::{
 	Error, Result, implement, trace,
@@ -15,12 +15,26 @@ use tuwunel_database::{
 	Deserialized, Ignore, IgnoreAll, Interfix, KeyBuf, Map, Txn,
 	deserialize_from_slice as deserialize_key,
 };
-use tuwunel_matrix::{Event, pdu::PduCount};
+use tuwunel_matrix::{
+	Event,
+	pdu::{Count, PduCount, PduId, RawPduId},
+};
 
-use super::Counters;
+use super::{
+	Counters, Notified,
+	counters::{counted_value, counter_key},
+};
 
 /// Per-thread unread counts: `(notification, highlight)` keyed by thread root.
 type ThreadCounts = BTreeMap<OwnedEventId, (u64, u64)>;
+
+/// Notified events past a read position: `(notification, highlight)` for the
+/// main timeline and for each thread.
+#[derive(Debug, Default)]
+struct Unread {
+	main: (u64, u64),
+	threads: ThreadCounts,
+}
 
 /// Per-thread last-read counts keyed by thread root.
 ///
@@ -188,6 +202,235 @@ pub fn clear_covered_pushes(&self, Reset { user_id, room_id, thread, stamp }: Re
 	if removed > 0 {
 		trace!(?user_id, ?room_id, removed, "Cleared suppressed push events after read");
 	}
+}
+
+/// Marks a receipt's thread scope read up to the receipt's event.
+///
+/// The counts keep the notified events after `read_up_to`, the receipt
+/// event's PDU count, instead of dropping to zero: a user who read part of a
+/// room still has the rest unread. Each scope's count can only go down; it
+/// becomes the smaller of its stored value and the events counted after the
+/// receipt, so a later receipt already stored for a scope still holds. An
+/// unknown position (`None`) resets the scope.
+///
+/// `Unthreaded` covers the main timeline and every thread, `Main` the main
+/// timeline, and `Thread(root)` that thread. The last-read stamps gate sync
+/// output, so they take a new count like a reset's; callers dispatch the badge
+/// refresh. An event still unread here sits behind that stamp, so a redaction
+/// of it leaves it counted until the next read.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+pub async fn read_notification_counts(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	acknowledged: Option<&EventId>,
+	thread: &ReceiptThread,
+	read_up_to: Option<u64>,
+) {
+	let Some(read_up_to) = read_up_to else {
+		self.reset_notification_counts_for_thread(user_id, room_id, acknowledged, thread)
+			.await;
+
+		return;
+	};
+
+	// The append records and counts an event in one write under both classes, so
+	// the recount sees each event either both recorded and counted or neither.
+	let pair = (room_id.to_owned(), user_id.to_owned());
+	let counters = self
+		.lock_counter_classes([pair.clone()], [pair])
+		.await;
+
+	let unread = self
+		.unread_after(user_id, room_id, read_up_to)
+		.await;
+
+	let stamp = self.services.globals.next_count();
+	let reset = Reset { user_id, room_id, thread, stamp: *stamp };
+	let after = |root: &EventId| {
+		unread
+			.threads
+			.get(root)
+			.copied()
+			.unwrap_or_default()
+	};
+
+	let txn = self.db.db.txn();
+	let txn = match thread {
+		| ReceiptThread::Main =>
+			self.stage_read_counts(txn, &counters, reset, None, unread.main)
+				.await,
+		| ReceiptThread::Thread(root) =>
+			self.stage_read_counts(txn, &counters, reset, Some(root), after(root))
+				.await,
+		| _ => {
+			let mut txn = self
+				.stage_read_counts(txn, &counters, reset, None, unread.main)
+				.await;
+
+			for root in self
+				.thread_notification_counts(user_id, room_id)
+				.await
+				.into_keys()
+			{
+				txn = self
+					.stage_read_counts(txn, &counters, reset, Some(&root), after(&root))
+					.await;
+			}
+
+			txn
+		},
+	};
+
+	txn.execute();
+	drop(counters);
+
+	self.clear_read_pushes(user_id, room_id, thread, read_up_to)
+		.await;
+}
+
+/// Stages one scope's counts lowered to `after`, the notified events past the
+/// receipt, and its last-read stamp.
+///
+/// The scope is `thread_root`'s thread, or the main timeline without one. The
+/// stamp makes sync send the new counts, zero included.
+#[implement(super::Service)]
+async fn stage_read_counts(
+	&self,
+	mut txn: Txn,
+	counters: &Counters,
+	Reset { user_id, room_id, stamp, .. }: Reset<'_>,
+	thread_root: Option<&EventId>,
+	after: (u64, u64),
+) -> Txn {
+	debug_assert!(counters.covers(room_id, user_id), "the read holds its counters");
+
+	let (notifications, highlights) =
+		(&self.db.userroomid_notificationcount, &self.db.userroomid_highlightcount);
+
+	let key = counter_key(user_id, room_id, thread_root);
+	let (notified, highlighted) = join(notifications.get(&key), highlights.get(&key)).await;
+	let notified = counted_value(notified).min(after.0);
+	let highlighted = counted_value(highlighted).min(after.1);
+
+	match thread_root {
+		| None => {
+			txn.put(notifications, (user_id, room_id), notified);
+			txn.put(highlights, (user_id, room_id), highlighted);
+			txn.put(&self.db.roomuserid_lastnotificationread, (room_id, user_id), stamp);
+		},
+		| Some(root) => {
+			txn.put(notifications, (user_id, room_id, root), notified);
+			txn.put(highlights, (user_id, room_id, root), highlighted);
+			txn.put(&self.db.roomuserid_lastnotificationread, (room_id, user_id, root), stamp);
+		},
+	}
+
+	txn
+}
+
+/// Drops the deferred pushes a receipt reads: those at or before its event,
+/// in its scope. An unthreaded receipt covers the whole room, a main receipt
+/// the main timeline, and a thread receipt that thread; pushes past the
+/// receipt or in another scope are still unread and stay queued.
+#[implement(super::Service)]
+async fn clear_read_pushes(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	thread: &ReceiptThread,
+	read_up_to: u64,
+) {
+	let mut read = Vec::new();
+	for pdu_id in self.suppressed_room_pdus(user_id, room_id) {
+		if matches!(pdu_id.pdu_count(), Count::Normal(count) if count > read_up_to) {
+			continue;
+		}
+
+		let in_scope = match thread {
+			| ReceiptThread::Main => self.thread_of(&pdu_id).await.is_none(),
+			| ReceiptThread::Thread(root) => self.thread_of(&pdu_id).await.as_ref() == Some(root),
+			| _ => true,
+		};
+
+		if in_scope {
+			read.push(pdu_id);
+		}
+	}
+
+	let removed = self.clear_suppressed_room_pdus(user_id, room_id, &read);
+	if removed > 0 {
+		trace!(?user_id, ?room_id, removed, "Cleared suppressed push events after read");
+	}
+}
+
+/// The thread an event belongs to; `None` for the main timeline, or when its
+/// PDU is gone.
+#[implement(super::Service)]
+async fn thread_of(&self, pdu_id: &RawPduId) -> Option<OwnedEventId> {
+	let pdu = self
+		.services
+		.timeline
+		.get_pdu_from_id(pdu_id)
+		.await
+		.ok()?;
+
+	self.services.threads.get_thread_id(&pdu).await
+}
+
+/// Counts the user's notified events in the room after PDU count
+/// `read_up_to`, by thread scope.
+///
+/// Every notified event is recorded for `/notifications` with its push
+/// actions, keyed by user and PDU count, so the events after a position are a
+/// forward scan from it. An event whose PDU is gone counts in the main
+/// timeline. The room missing a short id yields nothing unread.
+#[implement(super::Service)]
+async fn unread_after(&self, user_id: &UserId, room_id: &RoomId, read_up_to: u64) -> Unread {
+	let Ok(shortroomid) = self.services.short.get_shortroomid(room_id).await else {
+		return Unread::default();
+	};
+
+	let notified: Vec<(u64, Notified)> = self
+		.get_notifications_after(user_id, read_up_to)
+		.ready_filter(|(_, notified)| notified.sroomid == shortroomid)
+		.collect()
+		.await;
+
+	let mut unread = Unread::default();
+	for (count, notified) in notified {
+		let pdu_id = PduId { shortroomid, count: count.into() };
+		let thread = self.thread_of(&pdu_id.into()).await;
+		let counts = match thread {
+			| Some(root) => unread.threads.entry(root).or_default(),
+			| None => &mut unread.main,
+		};
+
+		let raises = |raises: fn(&Action) -> bool| u64::from(notified.actions.iter().any(raises));
+		counts.0 = counts
+			.0
+			.saturating_add(raises(Action::should_notify));
+		counts.1 = counts
+			.1
+			.saturating_add(raises(Action::is_highlight));
+	}
+
+	unread
+}
+
+/// The room's unread notification count, main timeline and threads together.
+#[implement(super::Service)]
+pub async fn room_notification_count(&self, user_id: &UserId, room_id: &RoomId) -> u64 {
+	let (main, threads) = join(
+		self.notification_count(user_id, room_id),
+		self.thread_notification_counts(user_id, room_id),
+	)
+	.await;
+
+	threads
+		.values()
+		.fold(main, |total, &(notifications, _)| total.saturating_add(notifications))
 }
 
 #[implement(super::Service)]

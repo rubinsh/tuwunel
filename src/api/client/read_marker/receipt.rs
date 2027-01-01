@@ -9,9 +9,7 @@ use ruma::{
 use tuwunel_core::{Err, Result};
 use tuwunel_service::presence::Ping;
 
-use super::{
-	ensure_receipt_visible, reset_and_refresh_badge, set_fully_read, set_private_marker,
-};
+use super::{ensure_receipt_visible, read_and_refresh_badge, set_fully_read, set_private_marker};
 use crate::{ClientIp, RumaInline};
 
 /// # `POST /_matrix/client/r0/rooms/{roomId}/receipt/{receiptType}/{eventId}`
@@ -144,12 +142,13 @@ pub(crate) async fn create_receipt_route(
 	};
 
 	if advanced {
-		reset_and_refresh_badge(
+		read_and_refresh_badge(
 			&services,
 			sender_user,
 			&body.room_id,
 			Some(&body.event_id),
 			&body.thread,
+			&[&body.event_id],
 		)
 		.await;
 	}

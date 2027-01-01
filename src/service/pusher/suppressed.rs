@@ -4,7 +4,7 @@
 //! intentionally in-memory only: suppressed events are discarded on restart.
 
 use std::{
-	collections::{HashMap, VecDeque},
+	collections::{HashMap, HashSet, VecDeque},
 	sync::{Mutex, MutexGuard},
 	time::{Duration, Instant},
 };
@@ -274,35 +274,65 @@ pub fn clear_suppressed_room(
 	room_id: &RoomId,
 	before: PduCount,
 ) -> usize {
-	let mut inner = self.suppressed.lock();
+	self.suppressed
+		.clear_room(user_id, room_id, |pdu_id| pdu_id.pdu_count() < before)
+}
+
+/// The room's suppressed PDUs, across all pushkeys, each once.
+#[implement(super::Service)]
+pub fn suppressed_room_pdus(&self, user_id: &UserId, room_id: &RoomId) -> Vec<RawPduId> {
+	let inner = self.suppressed.lock();
+	let mut seen = HashSet::new();
+
+	inner
+		.get(user_id)
+		.into_iter()
+		.flat_map(HashMap::values)
+		.filter_map(|push_entry| push_entry.rooms.get(room_id))
+		.flatten()
+		.map(|event| event.pdu_id)
+		.filter(|pdu_id| seen.insert(*pdu_id))
+		.collect()
+}
+
+/// Clear the given suppressed PDUs of a room, across all pushkeys, keeping the
+/// rest.
+#[implement(super::Service)]
+pub fn clear_suppressed_room_pdus(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	read: &[RawPduId],
+) -> usize {
+	self.suppressed
+		.clear_room(user_id, room_id, |pdu_id| read.contains(pdu_id))
+}
+
+/// Removes the room's PDUs that `covered` selects from every pushkey.
+///
+/// A pushkey left with no room is pruned, and the count returned is of the
+/// PDUs removed.
+#[implement(SuppressedQueue)]
+fn clear_room(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	covered: impl Fn(&RawPduId) -> bool,
+) -> usize {
+	let mut inner = self.lock();
 	let Some(user_entry) = inner.get_mut(user_id) else {
 		return 0;
 	};
 
-	let removed = clear_rooms_before(user_entry, room_id, before);
+	let mut removed: usize = 0;
+	user_entry.retain(|_, push_entry| {
+		removed = removed.saturating_add(push_entry.clear_room(room_id, &covered));
+		!push_entry.rooms.is_empty()
+	});
 
 	if user_entry.is_empty() {
 		inner.remove(user_id);
 	}
-
-	removed
-}
-
-/// Clears the room's PDUs older than `before` from every pushkey.
-///
-/// A pushkey left with no room is pruned, and the count returned is of the
-/// PDUs removed.
-fn clear_rooms_before(
-	pushkeys: &mut HashMap<String, PushkeyQueue>,
-	room_id: &RoomId,
-	before: PduCount,
-) -> usize {
-	let mut removed: usize = 0;
-
-	pushkeys.retain(|_, push_entry| {
-		removed = removed.saturating_add(push_entry.clear_room_before(room_id, before));
-		!push_entry.rooms.is_empty()
-	});
 
 	removed
 }
@@ -314,14 +344,14 @@ fn held(&self, now: Instant) -> bool { self.held_until.is_some_and(|until| until
 /// The pushkey-wide total drops with the room's queue, since it caps every
 /// room's queue for the pushkey together.
 #[implement(PushkeyQueue)]
-fn clear_room_before(&mut self, room_id: &RoomId, before: PduCount) -> usize {
+fn clear_room(&mut self, room_id: &RoomId, covered: impl Fn(&RawPduId) -> bool) -> usize {
 	let Some(queue) = self.rooms.get_mut(room_id) else {
 		return 0;
 	};
 
 	let held = queue.len();
 
-	queue.retain(|event| event.pdu_id.pdu_count() >= before);
+	queue.retain(|event| !covered(&event.pdu_id));
 
 	let removed = held.saturating_sub(queue.len());
 
@@ -375,4 +405,101 @@ pub fn suppressed_for_pushkey(
 		})
 		.collect::<Vec<_>>()
 		.into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::{RoomId, UserId};
+	use tuwunel_matrix::pdu::{Count, PduId, RawPduId};
+
+	use super::{SuppressedEvent, SuppressedQueue};
+
+	const ROOM: &str = "!room:example.org";
+	const OTHER_ROOM: &str = "!other:example.org";
+	const USER: &str = "@reader:example.org";
+
+	fn pdu_id(count: u64) -> RawPduId {
+		PduId {
+			shortroomid: 7,
+			count: Count::Normal(count),
+		}
+		.into()
+	}
+
+	fn queued(pushkeys: &[&str], rooms: &[(&str, &[u64])]) -> SuppressedQueue {
+		let queue = SuppressedQueue::default();
+		{
+			let mut inner = queue.lock();
+			let user_entry = inner
+				.entry(UserId::parse(USER).unwrap())
+				.or_default();
+
+			for pushkey in pushkeys {
+				let push_entry = user_entry
+					.entry((*pushkey).to_owned())
+					.or_default();
+				for (room, counts) in rooms {
+					let events = counts.iter().map(|&count| SuppressedEvent {
+						pdu_id: pdu_id(count),
+						_inserted_at_ms: 0,
+					});
+
+					push_entry
+						.rooms
+						.entry(RoomId::parse(*room).unwrap())
+						.or_default()
+						.extend(events);
+
+					push_entry.total_events = push_entry
+						.total_events
+						.saturating_add(counts.len());
+				}
+			}
+		}
+
+		queue
+	}
+
+	fn remaining(queue: &SuppressedQueue, pushkey: &str, room: &str) -> Vec<RawPduId> {
+		queue
+			.lock()
+			.get(&UserId::parse(USER).unwrap())
+			.and_then(|user_entry| user_entry.get(pushkey))
+			.and_then(|push_entry| {
+				push_entry
+					.rooms
+					.get(&RoomId::parse(room).unwrap())
+			})
+			.map(|events| events.iter().map(|event| event.pdu_id).collect())
+			.unwrap_or_default()
+	}
+
+	/// A read drops only the pushes it covers, on every pushkey; the rest of
+	/// the room, and other rooms, stay queued.
+	#[test]
+	fn partial_read_keeps_later_pushes() {
+		let queue = queued(&["phone", "laptop"], &[(ROOM, &[10, 20, 30]), (OTHER_ROOM, &[15])]);
+		let user = UserId::parse(USER).unwrap();
+		let room = RoomId::parse(ROOM).unwrap();
+
+		let read = [pdu_id(10), pdu_id(20)];
+		let removed = queue.clear_room(&user, &room, |id| read.contains(id));
+
+		assert_eq!(removed, 4);
+		for pushkey in ["phone", "laptop"] {
+			assert_eq!(remaining(&queue, pushkey, ROOM), vec![pdu_id(30)]);
+			assert_eq!(remaining(&queue, pushkey, OTHER_ROOM), vec![pdu_id(15)]);
+		}
+	}
+
+	/// A full read leaves nothing of the room, and no empty entries behind.
+	#[test]
+	fn full_read_clears_the_room() {
+		let queue = queued(&["phone"], &[(ROOM, &[10, 20])]);
+		let user = UserId::parse(USER).unwrap();
+		let room = RoomId::parse(ROOM).unwrap();
+
+		assert_eq!(queue.clear_room(&user, &room, |_| true), 2);
+		assert!(queue.lock().is_empty());
+	}
 }

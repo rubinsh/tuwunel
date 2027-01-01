@@ -112,7 +112,7 @@ async fn flush_suppressed_for_pushkey(
 }
 
 #[implement(Service)]
-async fn flush_suppressed_for_user(&self, user_id: &UserId, reason: &'static str) {
+pub async fn flush_suppressed_for_user(&self, user_id: &UserId, reason: &'static str) {
 	let suppressed = self
 		.services
 		.pusher
@@ -175,10 +175,12 @@ async fn flush_suppressed_room(
 	room_id: OwnedRoomId,
 	pdu_ids: Vec<RawPduId>,
 ) -> usize {
+	// Threads included: a receipt keeps a thread's deferred pushes while its
+	// main timeline is read.
 	let unread = self
 		.services
 		.pusher
-		.notification_count(flush.user_id, &room_id)
+		.room_notification_count(flush.user_id, &room_id)
 		.await;
 
 	if unread == 0 {
